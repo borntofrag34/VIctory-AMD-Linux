@@ -304,3 +304,54 @@ phase's p90 being the frame time 10 % of its frames are slower than.
   than 3 fps between two runs says nothing, only turns inside a run or several runs a side do.
 
 Not measured with the clamps removed: town, the boat save, a long session.
+
+## Our own clock and the map of dynamic slots: the processor's side of the car park (issue #111, runs 954-966; 2026-12-06)
+
+With the clamps removed the card waits 2 to 3 ms a frame for our side. A timeline (run 954) and a
+sampling profile (`VICTORY_PROFILE`, run 955; `tools/profile-sym.py`, `profile-callers.py` and
+`tl-gantt.py` in the logs folder) of the build `play.sh` launches (`diag`, with `diagnostics`):
+the eight threads that translate list calls take 95 to 105 ms of thread time a frame for 48,700
+calls and are all busy at the frame's peaks; the submitting thread works 12 to 14 ms. Three things
+in them were ours to remove:
+
+- **The clock.** `std::time::Instant::now` is `QueryPerformanceCounter`, which Proton's Wine
+  answers with a call into its Unix side (`ZwQueryPerformanceCounter`, about 76 ns): the
+  diagnostics' counts read it about twice a list call, 5.6 % of the list threads' samples and
+  2.8 % of the submitting thread's. `clock.rs`: an `Instant` of the same calls that reads the
+  processor's time stamp counter under Wine when it runs at one rate (CPUID 8000_0007h EDX bit
+  8), scaled by a rate measured once over 10 ms; the standard clock anywhere else and with
+  `VICTORY_TSC_CLOCK=0`. Every timing of the graphics crate reads it (the timeline keeps its own
+  ticks).
+- **The submitting thread's processor time**, `GetThreadTimes` twice a submission (11 us a call
+  under Wine, 4.3 % of that thread's samples): read in one frame of eight, the report scaled.
+- **The map of dynamic descriptor slots.** 17,500 tables a frame each took the heap's one lock:
+  three quarters of the list threads' waits for locks (3.3 % of their samples). A thread now
+  takes 512 slots at once and serves its tables from them without the lock
+  (`VICTORY_SLOT_RUNS`, on unless 0; a table longer than 128 slots is taken alone as before, and
+  every table when no such run is free; what a run has left goes back when the thread takes the
+  next). Of a heap's 262,144 to 1,048,576 dynamic slots the eight threads hold 4,096 at most.
+
+Measured at the car park, 1080p output, FSR pilote quality, clamps removed, mean of the phases
+after 55 s and the p90 beside it:
+
+| | mean | p90 low |
+|---|---|---|
+| before (commit d01911136; runs 960, 962) | 54.1 and 51.9 fps | 46.1 and 44.1 fps |
+| the clock and the thread times (runs 961, 963, by turns with those) | **56.3 and 56.8 fps** | 48.5 and 51.5 fps |
+| slot runs off / on by turns of 10 s (run 964) | 57.8 -> **58.7 fps** | 52.1 -> 52.8 fps |
+| the same, the other order (run 966) | 54.7 -> **55.7 fps** | 47.7 -> 49.3 fps |
+
+The list calls take 90.1 and 89.3 ms of thread time a frame for 98.9 and 100.8; the submitting
+thread runs 4.2 to 4.9 ms user inside its submissions for 7.6 to 7.9; the search for dynamic
+slots 0.5 to 0.6 ms a frame over the threads for 3.5 to 3.8, no table refused. The slot runs by
+pairs of phases: -0.19 +- 0.07 ms (run 964) and -0.38 +- 0.08 ms (run 966). In the profile of
+run 965 the clock's call is gone (1 sample of 74,000 on the list threads) and their waits for
+locks are 1.4 % of the samples for 4.4 %. The picture is whole (captures of run 966), the
+warnings the same as before.
+
+Left on the submitting thread (run 965): `GetWriteWatch` is 11.2 % of its samples (409 watches a
+frame over 10.9 GB for 24 MB changed), `watch::guards` 4.7 %. The list threads wait for work a
+third of the time over the frame and are all busy at its peaks.
+
+Not measured: town, the boat save, a long session; the `release` build (no scripted keys
+without `diagnostics`: runs 957 and 959 sat at the start screen).

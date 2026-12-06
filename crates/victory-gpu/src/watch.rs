@@ -187,7 +187,7 @@ impl Notes {
         if let Ok(s) = self.shards[shard].try_read() {
             return s;
         }
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         let s = self.shards[shard].read().unwrap_or_else(|e| e.into_inner());
         port7_waited(P7_PART_WAITS, began);
         s
@@ -323,7 +323,7 @@ impl Notes {
                 let guard = match lock.try_write() {
                     Ok(g) => g,
                     Err(_) => {
-                        let began = std::time::Instant::now();
+                        let began = crate::clock::Instant::now();
                         let g = lock.write().unwrap_or_else(|e| e.into_inner());
                         port7_waited(P7_PART_WAITS, began);
                         g
@@ -540,7 +540,7 @@ fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
     if let Ok(j) = JOURNAL.try_read() {
         return j;
     }
-    let began = std::time::Instant::now();
+    let began = crate::clock::Instant::now();
     let j = waited(1, || JOURNAL.read().unwrap_or_else(|e| e.into_inner()));
     port7_waited(P7_READ_WAITS, began);
     j
@@ -551,7 +551,7 @@ fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
     if let Ok(j) = JOURNAL.try_write() {
         return j;
     }
-    let began = std::time::Instant::now();
+    let began = crate::clock::Instant::now();
     let j = waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()));
     port7_waited(P7_ALONE_WAITS, began);
     j
@@ -644,7 +644,7 @@ fn port7_count(what: usize, n: u64) {
 }
 
 /// A wait of kind `what` (a count, its nanoseconds next) that began then.
-fn port7_waited(what: usize, began: std::time::Instant) {
+fn port7_waited(what: usize, began: crate::clock::Instant) {
     let ns = began.elapsed().as_nanos() as u64;
     port7_count(what, 1);
     port7_count(what + 1, ns);
@@ -694,7 +694,7 @@ static WAITS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { std::sy
 #[cfg(feature = "diagnostics")]
 fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
     use std::sync::atomic::Ordering::Relaxed;
-    let began = std::time::Instant::now();
+    let began = crate::clock::Instant::now();
     let got = f();
     WAITS[what][0].fetch_add(1, Relaxed);
     WAITS[what][1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
@@ -1020,7 +1020,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let mut granularity = 0;
         let allocations = keep_ref.then(|| ALLOCATIONS_TOLD.load(SeqCst));
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let keep = no_reset();
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
@@ -1326,7 +1326,7 @@ fn ask_early(every: std::time::Duration) {
             most.sort_unstable_by(|a, b| b.cmp(a));
             most.into_iter().take(EARLY_MOST).map(|(_, p)| p).collect()
         };
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         let mut asked = 0;
         for piece in pieces {
             // (A submission's asking stands: what it holds is answered from
@@ -1652,7 +1652,7 @@ fn ask_one_wave(merged: &[(usize, usize)], ranges: &[(usize, usize)]) {
             Task::Run(range) => ask_run(&pieces[range.clone()], &mut a, &mut w),
             &Task::Chunk(first, last, res_base) => {
                 #[cfg(feature = "diagnostics")]
-                let asking = std::time::Instant::now();
+                let asking = crate::clock::Instant::now();
                 let found = kernel_written(first, last);
                 #[cfg(feature = "diagnostics")]
                 alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
@@ -1732,7 +1732,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     let answers = spread_each(alone_ranges.len(), |r| {
         let (first, last) = alone_ranges[r];
         #[cfg(feature = "diagnostics")]
-        let asking = std::time::Instant::now();
+        let asking = crate::clock::Instant::now();
         let found = kernel_written(first, last);
         #[cfg(feature = "diagnostics")]
         alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
@@ -2011,7 +2011,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                 return None;
             }
             #[cfg(feature = "diagnostics")]
-            let guarding = std::time::Instant::now();
+            let guarding = crate::clock::Instant::now();
             let mut written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
             if written.is_none() && viewed {
                 // Not a view after all (other memory there now): forgotten as
@@ -2813,7 +2813,7 @@ pub(crate) fn opened_for_writing(at: usize) {
 /// is changed by nobody else meanwhile, and other faults go on beside this.
 fn open_faulted(at: usize) -> (usize, std::time::Duration) {
     let block = at / BLOCK;
-    let began = std::time::Instant::now();
+    let began = crate::clock::Instant::now();
     if !port_guard() {
         let g = guards();
         let waited = began.elapsed();
@@ -3096,7 +3096,7 @@ pub(crate) fn asks() -> [u64; 13] {
 /// The guards' lock, the wait for it counted.
 fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let g = guards();
     #[cfg(feature = "diagnostics")]
     tally(7, started.elapsed().as_nanos() as u64);
@@ -3106,7 +3106,7 @@ fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
 /// [`guards_shared`], the wait for it counted.
 fn guards_timed_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let g = guards_shared();
     #[cfg(feature = "diagnostics")]
     tally(7, started.elapsed().as_nanos() as u64);
@@ -3356,7 +3356,7 @@ fn left_alone_any(from: usize, to: usize) -> bool {
 /// soon after it was taken ([`hot_rest`]).
 #[derive(Clone, Copy)]
 struct Opened {
-    at: std::time::Instant,
+    at: crate::clock::Instant,
     hot: u8,
 }
 
@@ -3436,7 +3436,7 @@ impl Guards {
             }
         }
         put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
-        let now = std::time::Instant::now();
+        let now = crate::clock::Instant::now();
         let hot = match opened.get(&block) {
             // Written again within its rest and a little more: hotter.
             Some(o) if !hot_rest().is_zero() && now.duration_since(o.at) < o.rest(rest) + std::time::Duration::from_millis(50) => {
@@ -3489,7 +3489,7 @@ fn spun<T>(take: impl Fn() -> Option<T>) -> Option<T> {
     if most == 0 {
         return None;
     }
-    let began = std::time::Instant::now();
+    let began = crate::clock::Instant::now();
     loop {
         for _ in 0..32 {
             std::hint::spin_loop();
@@ -4059,7 +4059,7 @@ fn guard_ahead_now(ranges: &[(usize, usize)]) {
     let blocks = joined_ranges(pieces);
     let _held = Askings::hold_or_all(&blocks);
     #[cfg(feature = "diagnostics")]
-    let guarding = std::time::Instant::now();
+    let guarding = crate::clock::Instant::now();
 
     // First pass under GUARDS: drop already-clean ranges and gather unsure holes.
     let mut active: Vec<(usize, usize)> = Vec::with_capacity(blocks.len());
@@ -4434,7 +4434,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
         return false;
     }
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let got = set_protection(block, block + 1, false);
     let (done, mut old) = (got.is_some(), got.unwrap_or(0));
     #[cfg(feature = "diagnostics")]
@@ -4487,7 +4487,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             return false;
         }
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let got = set_protection(from, to, false);
         let (mut done, mut old) = (got.is_some(), got.unwrap_or(0));
         if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
@@ -4613,7 +4613,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
         return;
     }
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     // All of them before the first can be written: a write through one is a
     // write of the others' bytes.
     for &block in blocks {
@@ -5047,7 +5047,7 @@ pub(crate) fn change_over() {
     if now.is_multiple_of(2) {
         return;
     }
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     while changes() == now && started.elapsed().as_millis() < 2 {
         for _ in 0..50 {
             std::hint::spin_loop();
@@ -5069,7 +5069,7 @@ fn change_done() -> u64 {
             std::hint::spin_loop();
             continue;
         }
-        if started.get_or_insert_with(std::time::Instant::now).elapsed().as_secs() >= 1 {
+        if started.get_or_insert_with(crate::clock::Instant::now).elapsed().as_secs() >= 1 {
             return now;
         }
         // SAFETY: gives the processor to another thread.
@@ -5594,7 +5594,7 @@ pub(crate) fn install() {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             #[cfg(feature = "diagnostics")]
-            let began = std::time::Instant::now();
+            let began = crate::clock::Instant::now();
             // (Let go again before the next look: the runtime wants the
             // guards to end a change.)
             let (opened, _waited) = open_faulted(at);
@@ -7280,7 +7280,7 @@ mod tests {
     }
 
     fn put_beside_once(block: usize, byte: u8) {
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         loop {
             // SAFETY: a byte of the view's first page.
             let done = put_beside(block, 1, |delta| unsafe {

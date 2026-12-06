@@ -206,6 +206,9 @@ pub(crate) struct HostHeap {
     /// 45), under the lock all of them need. (A free run that lies across
     /// the place the search starts from is seen by neither.)
     too_long: std::sync::atomic::AtomicU32,
+    /// This heap's number among all made, for the runs of dynamic slots
+    /// threads hold of it ([`SLOT_RUNS`]): an address would come again.
+    number: u64,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -1947,6 +1950,10 @@ impl HostHeap {
             next: Mutex::new(DynamicSlots::new(extra as usize)),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            number: {
+                static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             strides,
             strides_nonzero: Slots::new(if sampler { 0 } else { (count + extra) as usize }),
             buffers: Slots::new(count as usize),
@@ -1974,7 +1981,7 @@ impl HostHeap {
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
         // null instead.
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
@@ -2209,6 +2216,61 @@ impl DynamicSlots {
     }
 }
 
+/// How many dynamic slots a thread takes from a heap's map at once
+/// ([`slot_runs`]).
+const SLOT_RUN: u32 = 512;
+
+thread_local! {
+    /// The runs of dynamic slots this thread holds, by heap: the heap's
+    /// number, the next slot of the run and its end (dynamic slots, from 0).
+    static SLOT_RUNS: std::cell::RefCell<Vec<(u64, u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// How many tables this thread takes alone before it looks for a run
+    /// again, after a search that found none.
+    static SLOT_RUN_WAIT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// `n` slots from the run held of the heap `number`, if it has them.
+fn take_held(runs: &mut [(u64, u32, u32)], number: u64, n: u32) -> Option<u32> {
+    let run = runs.iter_mut().find(|e| e.0 == number)?;
+    (run.2 - run.1 >= n).then(|| {
+        let first = run.1;
+        run.1 += n;
+        first
+    })
+}
+
+/// Whether a thread takes dynamic slots from a heap's map a run of
+/// [`SLOT_RUN`] at a time and serves its tables from that run without the
+/// map's lock (`VICTORY_SLOT_RUNS`, on unless 0; A/B-able).
+///
+/// At the car park the eight threads that translate list calls ask for
+/// 17,700 tables a frame, each under the one lock of the heap's map: three
+/// quarters of the time they wait for locks is there, 3.3 % of their
+/// samples (`VICTORY_PROFILE`, run 955; issue #111). With runs the lock is
+/// taken once in some tens of tables. A table longer than a quarter of a
+/// run is taken alone, as before, and so is every table when no run of that
+/// length is free.
+///
+/// The slots of a run not yet given out count as taken: a thread that goes
+/// on to another run gives the rest back, a thread that ends keeps at most
+/// one run of each heap (the threads that record are made once).
+fn slot_runs() -> bool {
+    // (The tests of the map itself take each table alone.)
+    #[cfg(test)]
+    {
+        RUNS_IN_TEST.with(|r| r.get())
+    }
+    #[cfg(not(test))]
+    {
+        crate::toggled!("VICTORY_SLOT_RUNS")
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static RUNS_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -2217,21 +2279,67 @@ impl HostHeap {
             return None;
         }
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
+        static NEXT_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        thread_local! {
+            static TID: u32 = NEXT_TID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // From the run this thread holds, without the lock.
+        let runs = slot_runs() && n <= SLOT_RUN / 4;
+        if runs && let Some(first) = SLOT_RUNS.with(|r| take_held(&mut r.borrow_mut(), self.number, n)) {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+            return Some(self.count + first);
+        }
         let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        if runs {
+            // What is left of the run it held goes back; a new run is taken
+            // whole, and the table is its beginning.
+            let left = SLOT_RUNS.with(|r| {
+                let mut r = r.borrow_mut();
+                r.iter().position(|e| e.0 == self.number).map(|at| r.swap_remove(at))
+            });
+            if let Some((_, next, end)) = left
+                && next < end
+            {
+                let given = slots.clear_range(next as usize, end as usize);
+                self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            }
+            // (After a search that found no run of that length, the next
+            // tables are taken alone without another: it walks the whole map.)
+            let search = SLOT_RUN_WAIT.with(|w| {
+                let left = w.get();
+                w.set(left.saturating_sub(1));
+                left == 0
+            });
+            let run = if search
+                && self.free.load(std::sync::atomic::Ordering::Relaxed) >= SLOT_RUN
+                && SLOT_RUN < self.too_long.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let run = slots.take_shard(SLOT_RUN as usize, TID.with(|&id| id));
+                if run.is_none() {
+                    SLOT_RUN_WAIT.with(|w| w.set(256));
+                }
+                run
+            } else {
+                None
+            };
+            if let Some(first) = run {
+                self.free.fetch_sub(SLOT_RUN, std::sync::atomic::Ordering::Relaxed);
+                let first = first as u32;
+                SLOT_RUNS.with(|r| r.borrow_mut().push((self.number, first + n, first + SLOT_RUN)));
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+                return Some(self.count + first);
+            }
+            // (No run of that length is free: the table alone, as before.)
+        }
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let found = if enough {
-            static NEXT_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-            thread_local! {
-                static TID: u32 = NEXT_TID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            slots.take_shard(n as usize, TID.with(|&id| id))
-        } else {
-            None
-        };
+        let found = if enough { slots.take_shard(n as usize, TID.with(|&id| id)) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
@@ -2984,7 +3092,7 @@ impl HostHeap {
         if LAST.swap(frame, Relaxed) == frame {
             return;
         }
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         let heap = std::ptr::from_ref(self) as usize;
         let (frames, remake) = kept_sweep();
         // (Taken out under the map's lock, looked at under each slot's.)
@@ -8082,6 +8190,46 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    #[test]
+    fn tables_come_from_a_run_and_its_rest_goes_back() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        RUNS_IN_TEST.with(|r| r.set(true));
+        let free = || heap.free.load(std::sync::atomic::Ordering::Relaxed);
+        let all = free();
+        // One run taken whole; the tables follow one another in it.
+        assert_eq!((heap.dynamic(3), heap.dynamic(100), heap.dynamic(1)), (Some(4), Some(7), Some(107)));
+        assert_eq!(free(), all - SLOT_RUN);
+        // A table longer than a quarter of a run is taken alone, after it.
+        assert_eq!(heap.dynamic(SLOT_RUN / 4 + 1), Some(4 + SLOT_RUN));
+        assert_eq!(free(), all - SLOT_RUN - (SLOT_RUN / 4 + 1));
+        // What the run has left is too short for these: it goes back, the
+        // next run begins where the search goes on, and no slot is given twice.
+        let mut taken = vec![(4, 3), (7, 100), (107, 1), (4 + SLOT_RUN, SLOT_RUN / 4 + 1)];
+        for _ in 0..8 {
+            let first = heap.dynamic(SLOT_RUN / 4).unwrap();
+            assert!(taken.iter().all(|&(at, n)| first + SLOT_RUN / 4 <= at || at + n <= first), "{first} {taken:?}");
+            taken.push((first, SLOT_RUN / 4));
+        }
+        // Given back, with the run this thread still holds counted as taken.
+        heap.release_many(&taken);
+        let held = SLOT_RUNS.with(|r| r.borrow().iter().find(|e| e.0 == heap.number).map(|e| e.2 - e.1)).unwrap();
+        assert_eq!(free(), all - held);
+        RUNS_IN_TEST.with(|r| r.set(false));
+    }
+
+    #[test]
+    fn a_held_run_gives_each_slot_once_and_only_of_its_heap() {
+        let mut runs = vec![(7, 10, 20), (9, 0, 512)];
+        assert_eq!(take_held(&mut runs, 7, 4), Some(10));
+        assert_eq!(take_held(&mut runs, 7, 6), Some(14));
+        assert_eq!(take_held(&mut runs, 7, 1), None);
+        assert_eq!(take_held(&mut runs, 8, 1), None);
+        assert_eq!(take_held(&mut runs, 9, 128), Some(0));
+        assert_eq!(runs, [(7, 20, 20), (9, 128, 512)]);
     }
 
     #[test]

@@ -1030,8 +1030,8 @@ pub(crate) fn bound_alone() -> bool {
 
 /// Milliseconds since the first call, for [`DEPTH_RAN_MS`].
 fn clock_ms() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+    static START: OnceLock<crate::clock::Instant> = OnceLock::new();
+    START.get_or_init(crate::clock::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
 /// [`clock_ms`] when a dispatch of the miss program with a depth was last
@@ -1117,9 +1117,9 @@ pub(crate) fn note_miss(note: MissNote) {
             s.beside.fetch_add(1, Relaxed);
         }
     }
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static LAST: Mutex<Option<crate::clock::Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let now = std::time::Instant::now();
+    let now = crate::clock::Instant::now();
     let Some(since) = *last else {
         *last = Some(now);
         return;

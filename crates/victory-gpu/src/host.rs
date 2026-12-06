@@ -111,8 +111,8 @@ unsafe impl Send for Retired {}
 
 /// Milliseconds since the first call.
 pub(crate) fn now_ms() -> u64 {
-    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    static EPOCH: OnceLock<crate::clock::Instant> = OnceLock::new();
+    EPOCH.get_or_init(crate::clock::Instant::now).elapsed().as_millis() as u64
 }
 
 /// [`now_ms`] to the system's tick (16 ms): a few nanoseconds, where the
@@ -374,7 +374,7 @@ fn mapped_with(device: &ID3D12Device, batch: bool) -> windows::core::Result<()> 
     if covered() {
         return Ok(());
     }
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
     if covered() {
         return Ok(());
@@ -486,7 +486,7 @@ pub(crate) fn mapped_barrier() {
         let Some(a) = aside.as_ref() else { return };
         a.fence.clone()
     };
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let _waiting = crate::timeline::span("new card memory: its mapping waited for");
     // SAFETY: a live fence of ours; the value was signalled on its queue
     // (noted after the `Signal`); a null event waits until it is reached.
@@ -562,7 +562,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     if !wait_resident() {
         return Ok(());
     }
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let object: ID3D12Pageable = object.cast()?;
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
@@ -1054,8 +1054,8 @@ fn trail_on() -> bool {
 
 /// Microseconds since the first call.
 pub(crate) fn now_us() -> u64 {
-    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+    static EPOCH: OnceLock<crate::clock::Instant> = OnceLock::new();
+    EPOCH.get_or_init(crate::clock::Instant::now).elapsed().as_micros() as u64
 }
 
 /// The calling thread, as the log's other lines name threads.
@@ -1189,7 +1189,7 @@ fn worked() -> u64 {
 
 /// The thread that holds the submission lock stood waiting for the card
 /// from `since` until now ([`CARD_CLOCK_US`]).
-fn stood(since: std::time::Instant) {
+fn stood(since: crate::clock::Instant) {
     CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
@@ -1198,7 +1198,7 @@ struct CardClock {
     fence: ID3D12Fence,
     /// Signals sent so far; and, while the card has reached the last of
     /// them, since when and what [`worked`] said then.
-    state: Mutex<(u64, Option<(std::time::Instant, u64)>)>,
+    state: Mutex<(u64, Option<(crate::clock::Instant, u64)>)>,
     sent: std::sync::Condvar,
 }
 
@@ -1232,7 +1232,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.0 == target && state.1.is_none() {
-            state.1 = Some((std::time::Instant::now(), worked()));
+            state.1 = Some((crate::clock::Instant::now(), worked()));
         }
     }
 }
@@ -4313,7 +4313,7 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     // Where each copy is in it, if shaders may be writing it (none begins to
     // while this runs): a frame has 20,000 refreshes of some 4,500 copies.
     let mut places: ByCopy<Option<usize>> = ByCopy::default();
-    let scanning = std::time::Instant::now();
+    let scanning = crate::clock::Instant::now();
     for list in runs {
         let mut deferred = list.deferred();
         let summary = deferred.ensure_summary();
@@ -4678,7 +4678,7 @@ fn land() {
 /// the submitting thread, 1 the helper thread.
 fn land_by(who: usize) {
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     land();
     #[cfg(feature = "diagnostics")]
     LAND_US[who].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -4821,7 +4821,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
     let was_working = working(false);
-    let waiting = std::time::Instant::now();
+    let waiting = crate::clock::Instant::now();
     let _waiting = crate::timeline::span(match why {
         WHY_SYNC => "waiting for landings: everything (a present, the sweep)",
         WHY_VALUE => "waiting for landings: a memory value",
@@ -4933,7 +4933,7 @@ fn relay_worker() {
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
             Err(target) => {
-                let waiting = std::time::Instant::now();
+                let waiting = crate::clock::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
@@ -4986,7 +4986,7 @@ impl RelayBack {
         if self.work.is_empty() || self.found.is_some() {
             return;
         }
-        let scanning = std::time::Instant::now();
+        let scanning = crate::clock::Instant::now();
         // Looked through without a lock: a piece that changes meanwhile (a
         // later flight writing, the title's bytes going in) is found now or
         // by that flight's landing, and the merge looks again under the
@@ -5004,7 +5004,7 @@ impl RelayBack {
         let Some(found) = self.found else {
             return;
         };
-        let merging = std::time::Instant::now();
+        let merging = crate::clock::Instant::now();
         let mut written: Vec<u64> = Vec::new();
         if land::on() {
             // Pieces in the same block of title memory in one job, in order.
@@ -5017,7 +5017,7 @@ impl RelayBack {
             let jobs = land::jobs(&cut);
             let put: Vec<std::sync::atomic::AtomicU64> = self.work.iter().map(|_| Default::default()).collect();
             land::each(jobs.len(), &|j| {
-                let working = std::time::Instant::now();
+                let working = crate::clock::Instant::now();
                 let mut notes = land::Notes::default();
                 for &p in &order[jobs[j].clone()] {
                     let (i, at, n) = pieces[p];
@@ -5462,7 +5462,7 @@ fn hand_back(back: &[Declared]) {
             work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
         }
         #[cfg(feature = "diagnostics")]
-        let scanning = std::time::Instant::now();
+        let scanning = crate::clock::Instant::now();
         let found = crate::shadow::find_all(&work);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
@@ -5588,7 +5588,7 @@ impl Host {
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
         let list = self.make_list();
@@ -6323,7 +6323,7 @@ impl Host {
     /// there is one.
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
-        let gathering = std::time::Instant::now();
+        let gathering = crate::clock::Instant::now();
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
@@ -6444,7 +6444,7 @@ impl Host {
         f.sent += 1;
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
         let copy_queue = f.queue.clone();
-        let waiting = std::time::Instant::now();
+        let waiting = crate::clock::Instant::now();
         // The flights the fetch runs behind: those in the line by now have
         // been given to the queue. On the copy queue, those landed here.
         let ahead = match copy_queue {
@@ -6506,7 +6506,7 @@ impl Host {
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
         }
-        let merging = std::time::Instant::now();
+        let merging = crate::clock::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
         let mut written = 0;
         if land::on() {
@@ -6515,7 +6515,7 @@ impl Host {
             let jobs = land::jobs(&titles);
             let put = std::sync::atomic::AtomicU64::new(0);
             land::each(jobs.len(), &|j| {
-                let working = std::time::Instant::now();
+                let working = crate::clock::Instant::now();
                 if let Some(check) = &check {
                     for i in jobs[j].clone() {
                         // SAFETY: as below.
@@ -6578,7 +6578,7 @@ impl Host {
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
-        let landing = std::time::Instant::now();
+        let landing = crate::clock::Instant::now();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
             let flights: Vec<&Flight> = items
@@ -6627,7 +6627,7 @@ impl Host {
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
                 stage.next("landing: ranges done with");
-                let finishing = std::time::Instant::now();
+                let finishing = crate::clock::Instant::now();
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.
                 for flight in &flights {
@@ -6658,7 +6658,7 @@ impl Host {
         let mut landed = Vec::new();
         let mut all_dynamic: Vec<(usize, u32, u32)> = Vec::new();
         let mut all_kept: Vec<ID3D12Resource> = Vec::new();
-        let mut telling = std::time::Instant::now();
+        let mut telling = crate::clock::Instant::now();
         for item in items {
             telling = match item {
                 Late::Run(mut flight) => {
@@ -6793,7 +6793,7 @@ impl Host {
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
-            let waiting = std::time::Instant::now();
+            let waiting = crate::clock::Instant::now();
             let (allocator, list) = &work.fetch;
             // SAFETY: the list's last run was waited for; live buffers; the
             // fence and event are ours, under the submission lock.
@@ -7080,7 +7080,7 @@ impl Host {
             LATE_STATS[11].fetch_add(flights as u64, Ordering::Relaxed);
             if flights > 0 {
                 submitting(2, flights);
-                let waiting = std::time::Instant::now();
+                let waiting = crate::clock::Instant::now();
                 // SAFETY: the fence and event are ours, under the
                 // submission lock; `submitted` is the last value signalled.
                 unsafe {
@@ -7122,7 +7122,7 @@ impl Host {
                     ));
                 }
                 submitting(3, flights);
-                let copying = std::time::Instant::now();
+                let copying = crate::clock::Instant::now();
                 let mut seen = std::collections::HashSet::new();
                 let mut back: Vec<Declared> = Vec::new();
                 for item in &items {
@@ -7244,7 +7244,7 @@ impl Host {
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
-        let called = std::time::Instant::now();
+        let called = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
         // One submission at a time from preparation to copy-back: snapshots
@@ -7339,7 +7339,7 @@ impl Host {
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
         ahead.part(14);
         #[cfg(feature = "diagnostics")]
@@ -7367,7 +7367,7 @@ impl Host {
         if crate::watch::once() {
             let mut stale_candidates: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
             let (ranges, guarded_ranges) = if runs.len() == 1 {
-                let scanning = std::time::Instant::now();
+                let scanning = crate::clock::Instant::now();
                 let mut deferred = runs[0].deferred();
                 let summary = deferred.ensure_summary();
                 let mut ranges = Vec::with_capacity(summary.refresh_spans.len());
@@ -7393,7 +7393,7 @@ impl Host {
                     scratch.stale_places.clear();
                     let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(256);
                     let mut guarded: Vec<(usize, usize)> = Vec::new();
-                    let scanning = std::time::Instant::now();
+                    let scanning = crate::clock::Instant::now();
                     for list in runs {
                         let mut deferred = list.deferred();
                         let summary = deferred.ensure_summary();
@@ -7445,12 +7445,12 @@ impl Host {
             }
             let stale = if behind { filter_stale_spans(stale_candidates) } else { Vec::new() };
             if !stale.is_empty() {
-                let settling = std::time::Instant::now();
+                let settling = crate::clock::Instant::now();
                 self.settle_stale(&mut submitted, runs, stale, &ranges);
                 settled += settling.elapsed();
             }
         } else if behind && !stale_under_flights(runs).is_empty() {
-            let settling = std::time::Instant::now();
+            let settling = crate::clock::Instant::now();
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
         }
@@ -7503,7 +7503,7 @@ impl Host {
         // lists have not gone to the card.
         {
             #[cfg(feature = "diagnostics")]
-            let snapshots = std::time::Instant::now();
+            let snapshots = crate::clock::Instant::now();
             crate::shadow::take_snapshots();
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
@@ -7516,7 +7516,7 @@ impl Host {
         // write follows them in the same submission.
         let flown = late && relay();
         if flown && self.card_results_low() {
-            let settling = std::time::Instant::now();
+            let settling = crate::clock::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
@@ -7552,7 +7552,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
-        let heaps_began = std::time::Instant::now();
+        let heaps_began = crate::clock::Instant::now();
         drop(heaps_synced);
         crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
         // The slots that waited for a texture's host copy, before the
@@ -7560,7 +7560,7 @@ impl Host {
         crate::descriptor::make_waiting();
         #[cfg(feature = "diagnostics")]
         split.part(15);
-        let prepared = std::time::Instant::now();
+        let prepared = crate::clock::Instant::now();
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
@@ -7654,7 +7654,7 @@ impl Host {
         submitting(2, runs.len());
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
@@ -7749,7 +7749,7 @@ impl Host {
         // which tell the title the GPU is done; each range once per
         // submission, however many dispatches declared it (the world's
         // passes declare the same big ranges dozens of times).
-        let copying = std::time::Instant::now();
+        let copying = crate::clock::Instant::now();
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
@@ -8251,7 +8251,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         self.changed_something();
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -8845,7 +8845,7 @@ impl HostList {
             return;
         }
         {
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
             if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
                 // SAFETY: an open list and our query heap.
@@ -9565,7 +9565,7 @@ impl HostList {
             }
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
-                    let started = std::time::Instant::now();
+                    let started = crate::clock::Instant::now();
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
@@ -9604,12 +9604,12 @@ impl HostList {
                         crate::wc::up(src, len as u64);
                         continue;
                     }
-                    let started = std::time::Instant::now();
+                    let started = crate::clock::Instant::now();
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                     (started, len)
                 }
                 Step::Placed(p) => {
-                    let started = std::time::Instant::now();
+                    let started = crate::clock::Instant::now();
                     if crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::port_journal::prep_wrote();
                     }
@@ -9640,7 +9640,7 @@ impl HostList {
                 Step::Run(work) | Step::Host(work, _) => {
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
-                    let started = std::time::Instant::now();
+                    let started = crate::clock::Instant::now();
                     if matches!(step, Step::Run(_)) {
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
@@ -9671,7 +9671,7 @@ impl HostList {
                     // askings a frame).
                     batch.flush_one(shadow);
                     #[cfg(feature = "diagnostics")]
-                    let snapshot = std::time::Instant::now();
+                    let snapshot = crate::clock::Instant::now();
                     shadow.writing(*address, *len);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -9794,12 +9794,12 @@ static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::
 
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
-struct Split(std::cell::Cell<std::time::Instant>);
+struct Split(std::cell::Cell<crate::clock::Instant>);
 
 #[cfg(feature = "diagnostics")]
 impl Split {
     fn begin() -> Split {
-        Split(std::cell::Cell::new(std::time::Instant::now()))
+        Split(std::cell::Cell::new(crate::clock::Instant::now()))
     }
 
     /// Nanoseconds since the last part.
@@ -9809,7 +9809,7 @@ impl Split {
 
     /// What came since the last part was part `i`.
     fn part(&self, i: usize) {
-        let now = std::time::Instant::now();
+        let now = crate::clock::Instant::now();
         SPLIT[i].fetch_add((now - self.0.replace(now)).as_nanos() as u64, Ordering::Relaxed);
     }
 }
@@ -10502,7 +10502,7 @@ impl Batch {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
             Self::update(&shadow, from, to);
         }
@@ -10517,7 +10517,7 @@ impl Batch {
 
     /// Brings `[from, to)` of a copy up to date, timed.
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
         crate::wc::up(from, copied as u64);
@@ -10729,7 +10729,7 @@ impl Batch {
     ) {
         planning.end();
         let _flush = crate::timeline::span("refreshes of copies");
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         if due.is_empty() && spans.is_empty() {
             let took = started.elapsed().as_micros() as u64;
@@ -10774,7 +10774,7 @@ impl Batch {
             FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         }
         let _flush = crate::timeline::span("refreshes of copies");
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others. Small batches (<= 32 spans with no
@@ -10919,8 +10919,8 @@ impl Batch {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
         #[cfg(feature = "diagnostics")]
-        let began = std::time::Instant::now();
-        let started = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
+        let started = crate::clock::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
@@ -10947,7 +10947,7 @@ impl Batch {
         if self.fills.is_empty() {
             return;
         }
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         if self.fills.len() < FEW {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
@@ -10974,7 +10974,7 @@ impl Batch {
         }
         let _textures = crate::timeline::span("textures brought up to date");
         // The time counted is the time it took, not the threads' sum.
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
         let due = std::mem::take(&mut self.due);
         crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
@@ -10989,7 +10989,7 @@ impl Batch {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        let (began, all) = (std::time::Instant::now(), self.refreshes.len());
+        let (began, all) = (crate::clock::Instant::now(), self.refreshes.len());
         let _flush = crate::timeline::span("refreshes of copies");
         self.flush_all();
         #[cfg(feature = "diagnostics")]
@@ -11010,7 +11010,7 @@ impl Batch {
         // Renderer port #6: looked at on the threads beside, below.
         let beside = light && crate::watch::port_guard_plan() && wide_refresh() && self.refreshes.len() >= 4;
         if light && self.refreshes.len() <= FEW && !beside {
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
             if !self.refreshes.is_empty() {
@@ -11029,7 +11029,7 @@ impl Batch {
         // not one per copy.
         let ahead = self.refreshes.len() > 1 && !crate::watch::ask_once_kept();
         if ahead {
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             let ranges: Vec<(usize, usize)> = self
                 .refreshes
                 .iter()
@@ -11043,7 +11043,7 @@ impl Batch {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             let before = PREPARING[0].load(Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
@@ -11159,7 +11159,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         crate::watch::writing(dst as usize, len);
     }
     #[cfg(feature = "diagnostics")]
-    let moved = std::time::Instant::now();
+    let moved = crate::clock::Instant::now();
     let since = crate::watch::changes();
     // (A title destination that is away only while the runtime changes a
     // mapping beside it is written when that is done.)
@@ -11179,7 +11179,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
     #[cfg(feature = "diagnostics")]
-    let sparse = std::time::Instant::now();
+    let sparse = crate::clock::Instant::now();
     if !title_dst && len >= 64 << 10 {
         read_sparse(src, dst, len);
     } else {
@@ -11568,7 +11568,7 @@ impl Presenter {
         let mut showing = crate::timeline::span("the host's Present");
         // SAFETY: our own live swap chain, under the presenter's lock.
         let status = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
-        self.pace.shown(std::time::Instant::now());
+        self.pace.shown(crate::clock::Instant::now());
         showing.next("the frame meter");
         if status == windows::Win32::Foundation::S_OK {
             self.panel.frame(self.meter.line_due());
@@ -11622,19 +11622,19 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
 
 struct Meter {
     last_present: windows::core::HRESULT,
-    since: std::time::Instant,
+    since: crate::clock::Instant,
     frames: u32,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
-    logged: std::time::Instant,
+    logged: crate::clock::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
 
 impl Meter {
     fn new() -> Self {
-        let now = std::time::Instant::now();
+        let now = crate::clock::Instant::now();
         Meter {
             last_present: windows::Win32::Foundation::S_OK,
             since: now,
@@ -11670,8 +11670,8 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         static TRACE: OnceLock<bool> = OnceLock::new();
         if *TRACE.get_or_init(|| std::env::var_os("VICTORY_FRAME_TRACE").is_some_and(|value| value == "1")) {
-            static FIRST: OnceLock<std::time::Instant> = OnceLock::new();
-            let now = std::time::Instant::now();
+            static FIRST: OnceLock<crate::clock::Instant> = OnceLock::new();
+            let now = crate::clock::Instant::now();
             let origin = FIRST.get_or_init(|| now);
             tracing::info!(target: "victory_bench", since_first_us = now.duration_since(*origin).as_micros() as u64, "accepted present");
         }
@@ -11693,7 +11693,7 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
-        (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        (self.since, self.frames, self.drawn) = (crate::clock::Instant::now(), 0, drawn);
         // The lines (every second, and more every 5 s: sorting, system
         // calls, some forty lines written) are made by a thread of ours
         // ([`meter_lines`]), not by the presenting thread, the lane: about
@@ -11701,7 +11701,7 @@ impl Meter {
         // Their counters are taken there, a moment after the frames counted.
         let five = self.logged.elapsed() >= std::time::Duration::from_secs(5);
         if five {
-            self.logged = std::time::Instant::now();
+            self.logged = crate::clock::Instant::now();
         }
         #[cfg(feature = "diagnostics")]
         let copy_stats_frames = if five { std::mem::take(&mut self.copy_stats_frames) as f64 } else { 0.0 };
@@ -12319,7 +12319,7 @@ impl Host {
             crate::replay::record::present(texture, state);
             // Ready early: held back for an even pace ([`pace`]); the
             // frame's copy is sent already, only the call that shows it waits.
-            let now = std::time::Instant::now();
+            let now = crate::clock::Instant::now();
             let due = p.pace.ready(now).filter(|_| pace::on());
             let presented = match due {
                 Some(due) if pace::wake_at(due) => {
@@ -12339,11 +12339,11 @@ impl Host {
     /// The present held back for an even pace ([`pace`]) is shown if its
     /// time has come; when it is due, if that is later. For the thread
     /// that shows them.
-    fn show_held(&self) -> Option<std::time::Instant> {
+    fn show_held(&self) -> Option<crate::clock::Instant> {
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let p = presenter.as_mut()?;
         let (_, due) = p.pace.held?;
-        if std::time::Instant::now() < due {
+        if crate::clock::Instant::now() < due {
             return Some(due);
         }
         if p.pace.take(false).is_some() {
@@ -13486,7 +13486,7 @@ mod refresh_tests {
             for i in 0..12 {
                 unsafe { ((big + (i * 211 + round) % 2700 * PAGE + 64) as *mut u8).write_volatile(round as u8) };
             }
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             let mut runs = usize::MAX;
             assert!(!copy.merge_under_writes(big, BIG, &mut runs));
             best = best.min(started.elapsed().as_secs_f64() * 1e3);
@@ -13642,7 +13642,7 @@ mod refresh_tests {
                 let lands = lands.clone();
                 let land = std::thread::spawn(move || {
                     let now = vec![frame as u8 ^ i as u8 ^ 0x55; PAGE];
-                    let started = std::time::Instant::now();
+                    let started = crate::clock::Instant::now();
                     for pieces in (first..first + 55).collect::<Vec<_>>().chunks(4) {
                         let pieces: Vec<_> =
                             pieces.iter().map(|p| (p * PAGE + 8, (p + 1) * PAGE - 8, now.as_ptr() as usize)).collect();
@@ -13658,7 +13658,7 @@ mod refresh_tests {
                 } else {
                     (0..60).map(|_| small[random.below(4400)].clone()).chain([heap.clone()]).collect()
                 };
-                let started = std::time::Instant::now();
+                let started = crate::clock::Instant::now();
                 submission(&ranges, 3);
                 took[usize::from(i != 0)] += started.elapsed().as_secs_f64() * 1e3;
                 let put = land.join().unwrap();
@@ -13789,7 +13789,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         let submit = |dedupe: bool| {
             let mut batch = Batch::default();
             let mut hashed = 0usize;
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             for _ in 0..LISTS {
                 for t in &textures {
                     if !dedupe || batch.texture_due(t) {

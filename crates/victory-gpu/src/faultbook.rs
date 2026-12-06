@@ -79,10 +79,10 @@ pub(crate) fn note(what: What, a: usize, b: usize, c: u64) {
 pub(crate) fn frame() {
     const FRAMES: u64 = 40;
     static SETTINGS: OnceLock<Option<(String, Vec<u64>)>> = OnceLock::new();
-    static BEGAN: OnceLock<std::time::Instant> = OnceLock::new();
+    static BEGAN: OnceLock<crate::clock::Instant> = OnceLock::new();
     static LEFT: AtomicU64 = AtomicU64::new(0);
     static MADE: AtomicU64 = AtomicU64::new(0);
-    let began = *BEGAN.get_or_init(std::time::Instant::now);
+    let began = *BEGAN.get_or_init(crate::clock::Instant::now);
     let Some((file, times)) = SETTINGS.get_or_init(|| {
         let file = std::env::var("VICTORY_FAULT_BOOK").ok().filter(|f| !f.is_empty())?;
         let times = std::env::var("VICTORY_FAULT_BOOK_AT").unwrap_or_else(|_| "150,210,270".into());

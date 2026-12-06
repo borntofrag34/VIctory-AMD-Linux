@@ -983,7 +983,7 @@ mod tests {
                 let held = lock.lock().unwrap();
                 let working = span("the work of a test");
                 std::thread::sleep(std::time::Duration::from_millis(5));
-                let spun = std::time::Instant::now();
+                let spun = crate::clock::Instant::now();
                 while spun.elapsed().as_millis() < 30 {
                     std::hint::spin_loop();
                 }

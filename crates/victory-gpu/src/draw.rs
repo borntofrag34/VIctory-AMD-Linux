@@ -1063,7 +1063,7 @@ mod heap_range_tests {
         let best = |f: &mut dyn FnMut() -> usize| {
             (0..30)
                 .map(|_| {
-                    let t = std::time::Instant::now();
+                    let t = crate::clock::Instant::now();
                     assert_eq!(f(), 4400);
                     t.elapsed().as_secs_f64() * 1e3
                 })
@@ -1215,7 +1215,7 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
 fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) -> Vec<crate::host::aside::Refresh> {
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     // Per host heap: the host copy and range each slot's buffer view
     // reads, kept from pass to pass. Only the slots written since the
     // last pass are looked at again (83,000 slots a pass otherwise, 0.1 s
@@ -1311,7 +1311,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         crate::picked::shown(unordered, all);
     }
     #[cfg(feature = "diagnostics")]
-    let looked = std::time::Instant::now();
+    let looked = crate::clock::Instant::now();
     // Per host copy, the span its picked views cover.
     spans.clear();
     if spans.capacity() < 4096 {
@@ -1374,7 +1374,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     drop(kept);
     #[cfg(feature = "diagnostics")]
-    let refreshed = std::time::Instant::now();
+    let refreshed = crate::clock::Instant::now();
     crate::watch::look_at_holes();
     #[cfg(feature = "diagnostics")]
     for (sum, time) in HEAP_SPLIT.iter().zip([looked - started, refreshed - looked]) {
@@ -2575,7 +2575,7 @@ impl State {
         if last.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
@@ -2596,7 +2596,7 @@ impl State {
             }
         }
         #[cfg(feature = "diagnostics")]
-        let refreshed = std::time::Instant::now();
+        let refreshed = crate::clock::Instant::now();
         stage.next("the heap pass: textures");
         self.heap_textures(list, heap, host);
         stage.end();
@@ -2669,7 +2669,7 @@ impl State {
                 "a draw of the title's decoration bake: textures picked by index are uploaded first (VICTORY_BAKE_TEXTURES_MS=0: not)"
             );
         }
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         PASS_BUDGET.set(Some((budget.0, budget.1, bake)));
         crate::texture::BAKING.set(bake && bake_exact());
         self.heap_textures(list, heap, host);
@@ -2922,7 +2922,7 @@ impl State {
                 crate::texture::live_staging_bytes(),
             )
         };
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
         for (index, write) in due {

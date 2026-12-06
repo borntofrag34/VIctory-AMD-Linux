@@ -442,7 +442,7 @@ struct Asked {
     /// Seconds after which a recording begins, for each.
     after: Vec<f64>,
     frames: u64,
-    started: std::time::Instant,
+    started: crate::clock::Instant,
 }
 
 /// `<from s>[+<from s>..],<frames>,<file>`, or a file alone.
@@ -478,7 +478,7 @@ fn asked() -> Option<&'static Asked> {
                 file: file.into(),
                 after,
                 frames: frames.clamp(1, 60),
-                started: std::time::Instant::now(),
+                started: crate::clock::Instant::now(),
             })
         })
         .as_ref()

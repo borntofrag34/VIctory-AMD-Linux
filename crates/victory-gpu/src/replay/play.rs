@@ -8,7 +8,7 @@ use std::fs::File;
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use crate::clock::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Foundation::RECT;

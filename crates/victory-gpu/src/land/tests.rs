@@ -411,12 +411,12 @@ fn what_landing_costs() {
                         card[a..a + PAGE].copy_from_slice(&held[b..b + PAGE]);
                     }
                 }
-                let t = std::time::Instant::now();
+                let t = crate::clock::Instant::now();
                 if guarded > 0 {
                     assert!(crate::watch::writes(title.at, title.at + HEAP, true).is_some());
                 }
                 guards = guards.min(t.elapsed().as_secs_f64() * 1e3);
-                let t = std::time::Instant::now();
+                let t = crate::clock::Instant::now();
                 if guarded == 1 {
                     pieces.iter().for_each(|block| crate::watch::landing(title.at + block * BLOCK, BLOCK));
                 }
@@ -428,7 +428,7 @@ fn what_landing_costs() {
                         (title.at + block * BLOCK, card.as_ptr() as usize + k * BLOCK, held.as_mut_ptr() as usize + block * BLOCK)
                     })
                     .collect();
-                let t = std::time::Instant::now();
+                let t = crate::clock::Instant::now();
                 for landing in all.chunks(COUNT / 15 + 1) {
                     land(landing);
                 }

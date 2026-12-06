@@ -230,7 +230,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 }
             }
             // Between the rounds asked for, while submissions come.
-            let mut last = std::time::Instant::now();
+            let mut last = crate::clock::Instant::now();
             loop {
                 let mut r = rounds();
                 let mut asked = r.0 != r.1;
@@ -249,7 +249,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 }
                 drop(r);
                 let _over = asked.then(|| {
-                    last = std::time::Instant::now();
+                    last = crate::clock::Instant::now();
                     Over
                 });
                 let _round =
@@ -354,7 +354,7 @@ impl Drop for SyncedHeaps {
         let Some(mine) = self.0 else {
             return;
         };
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
         while rounds.1 < mine {
             rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
@@ -379,11 +379,11 @@ pub(crate) fn sync_heaps() {
     if !sync_on() {
         return;
     }
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
     let mut spent = [0u64; 3];
-    let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
+    let since = |at: crate::clock::Instant| at.elapsed().as_nanos() as u64;
     let mut kinds = [0u64; 5];
     let mut job_ns = [0u64; 3];
     let mut short = 0u64;
@@ -439,7 +439,7 @@ pub(crate) fn sync_heaps() {
             }
             phase.end();
             if crate::port_descriptors::ask_due(frame) {
-                let began = std::time::Instant::now();
+                let began = crate::clock::Instant::now();
                 let phase = crate::timeline::span("the heaps' records: asking (renderer port 2's fallback)");
                 let taken = written.take(start as usize, end as usize);
                 phase.end();
@@ -450,7 +450,7 @@ pub(crate) fn sync_heaps() {
                 parts.push((page.max(start as usize), (page + crate::watch::PAGE).min(end as usize), true));
             }
         } else {
-            let began = std::time::Instant::now();
+            let began = crate::clock::Instant::now();
             let phase = crate::timeline::span("the heaps' records: asking");
             let taken = written.take(start as usize, end as usize);
             phase.end();
@@ -468,7 +468,7 @@ pub(crate) fn sync_heaps() {
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
@@ -480,7 +480,7 @@ pub(crate) fn sync_heaps() {
             let mut changed: Vec<u32> = Vec::new();
             let mut bits: Vec<u64> = Vec::new();
             for &(from, to, check) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
-                let checking = check.then(std::time::Instant::now);
+                let checking = check.then(crate::clock::Instant::now);
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
                 // A record that straddles the range's ends is left
                 // to the range that holds its first byte.
@@ -489,7 +489,7 @@ pub(crate) fn sync_heaps() {
                 let records: &[u8] = if in_place {
                     // Read where they are, each record once, and compared
                     // as it is read (`host::Copied::changes_in_place`).
-                    let at = std::time::Instant::now();
+                    let at = crate::clock::Instant::now();
                     let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
                     changed.clear();
                     // SAFETY: as below; title memory is read by a copy that
@@ -513,7 +513,7 @@ pub(crate) fn sync_heaps() {
                     // The page's records are read through the kernel, into a
                     // copy: a page the title unmaps meanwhile fails the read
                     // where 2,048 reads in place would fault.
-                    let at = std::time::Instant::now();
+                    let at = crate::clock::Instant::now();
                     page_bytes.resize(to - from, 0);
                     if !crate::host::read_into(from as *const u8, &mut page_bytes) {
                         continue;
@@ -530,14 +530,14 @@ pub(crate) fn sync_heaps() {
                     // Only the records that are not the ones last seen
                     // there (`host::Copied::changes`).
                     changed.clear();
-                    let at = std::time::Instant::now();
+                    let at = crate::clock::Instant::now();
                     // SAFETY: the parts are ranges of the heap apart from one
                     // another, and only records that lie whole in one are its.
                     unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
                     out.ns[1] += since(at);
                     records
                 };
-                let at = std::time::Instant::now();
+                let at = crate::clock::Instant::now();
                 for &index in &changed {
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
@@ -614,7 +614,7 @@ pub(crate) fn sync_heaps() {
             }
         }
         spent[1] += since(began);
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         let phase = crate::timeline::span("the heaps' records: made");
         crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
             for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {

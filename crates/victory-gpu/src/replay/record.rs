@@ -327,7 +327,7 @@ pub(super) struct Recorder {
     pub(super) settings: Settings,
     /// Where this process' capture goes.
     pub(super) folder: PathBuf,
-    pub(super) began: std::time::Instant,
+    pub(super) began: crate::clock::Instant,
     next: AtomicU32,
     ids: Ids,
     pub(super) resources: RwLock<HashMap<u32, Arc<Res>>>,
@@ -419,7 +419,7 @@ impl Recorder {
         Ok(Recorder {
             settings,
             folder,
-            began: std::time::Instant::now(),
+            began: crate::clock::Instant::now(),
             next: AtomicU32::new(1),
             ids: Ids::default(),
             resources: RwLock::default(),

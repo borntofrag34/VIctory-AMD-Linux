@@ -321,7 +321,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     for n in which {
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         let made = parse(entry, &mut read)
             .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
             .is_some();

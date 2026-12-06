@@ -58,7 +58,7 @@ pub(crate) fn listed(n: u64) -> bool {
 /// frames saved before; the time of a cutscene's shot does not.
 fn in_seconds() -> bool {
     static SPAN: std::sync::OnceLock<Option<(f64, f64)>> = std::sync::OnceLock::new();
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static START: std::sync::OnceLock<crate::clock::Instant> = std::sync::OnceLock::new();
     let Some((from, to)) = *SPAN.get_or_init(|| {
         let set = std::env::var("VICTORY_CAPTURE_SECONDS").ok()?;
         let (a, b) = set.split_once('-')?;
@@ -66,7 +66,7 @@ fn in_seconds() -> bool {
     }) else {
         return false;
     };
-    let at = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
+    let at = START.get_or_init(crate::clock::Instant::now).elapsed().as_secs_f64();
     (from..to).contains(&at)
 }
 
@@ -197,7 +197,7 @@ fn fps_counter() -> bool {
 }
 
 /// Present times of the last second, for [`fps_counter`].
-static PRESENTS: std::sync::Mutex<std::collections::VecDeque<std::time::Instant>> =
+static PRESENTS: std::sync::Mutex<std::collections::VecDeque<crate::clock::Instant>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
 /// Notes a present of the title's (called at every present while capturing
@@ -206,7 +206,7 @@ pub(crate) fn note_present() {
     if folder().is_none() || !fps_counter() {
         return;
     }
-    let now = std::time::Instant::now();
+    let now = crate::clock::Instant::now();
     let mut q = PRESENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     q.push_back(now);
     while q.front().is_some_and(|t| now.duration_since(*t).as_secs_f64() > 1.0) {

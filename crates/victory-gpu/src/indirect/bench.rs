@@ -377,7 +377,7 @@ fn bench_indirect_draw_barriers() {
         let mut frame = |barriers: Barriers, clamp: &Clamp, window: u32, card: bool| -> [f64; 3] {
             allocator.Reset().unwrap();
             list.Reset(&allocator, None).unwrap();
-            let recording = std::time::Instant::now();
+            let recording = crate::clock::Instant::now();
             list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -430,7 +430,7 @@ fn bench_indirect_draw_barriers() {
             list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &back, 0);
             list.Close().unwrap();
             let recorded = recording.elapsed().as_secs_f64() * 1e3;
-            let running = std::time::Instant::now();
+            let running = crate::clock::Instant::now();
             queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
             submitted += 1;
             queue.Signal(&fence, submitted).unwrap();

@@ -77,10 +77,10 @@ pub(crate) fn named(bits: u32) -> Option<String> {
 
 /// What the run has seen of the phase under way.
 struct Phase {
-    started: std::time::Instant,
+    started: crate::clock::Instant,
     number: u64,
-    began: std::time::Instant,
-    last: std::time::Instant,
+    began: crate::clock::Instant,
+    last: crate::clock::Instant,
     drawn: u64,
     frames: Vec<f32>,
     draws: u64,
@@ -116,7 +116,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         return;
     };
     static PHASE: Mutex<Option<Phase>> = Mutex::new(None);
-    let now = std::time::Instant::now();
+    let now = crate::clock::Instant::now();
     let drawn = crate::draw::drawn();
     let mut phase = PHASE.lock().unwrap_or_else(|e| e.into_inner());
     let bits = |number: u64| (number % (1 << asked.switches.len())) as u32;

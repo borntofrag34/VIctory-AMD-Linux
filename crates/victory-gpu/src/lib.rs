@@ -33,6 +33,7 @@ pub mod console;
 mod wc;
 #[cfg(windows)]
 mod census;
+mod clock;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(feature = "mimalloc")]

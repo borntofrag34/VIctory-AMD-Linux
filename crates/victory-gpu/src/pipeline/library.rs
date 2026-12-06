@@ -336,7 +336,7 @@ pub(crate) fn removal_note() -> String {
         let _ = write!(text, "; its pages were last let go {:.1} s ago", ago(TRIMMED_AT.load(Ordering::Relaxed)));
     }
     // Within two seconds: pages not in memory come from the disk.
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     // SAFETY: the view lives as long as the library, which is never dropped.
     let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
     let (mut zero, mut looked, mut first) = (0u64, 0u64, None);
@@ -569,7 +569,7 @@ pub(crate) fn pipeline(
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
-    let began = std::time::Instant::now();
+    let began = crate::clock::Instant::now();
     let loaded = {
         let mut loading = crate::timeline::span("pipeline: acquire library load guards");
         let _all = one_call();
@@ -621,7 +621,7 @@ pub(crate) fn pipeline(
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static LAST: Mutex<Option<crate::clock::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
@@ -629,7 +629,7 @@ pub(crate) fn save(now: bool) {
         if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
             return;
         }
-        *last = Some(std::time::Instant::now());
+        *last = Some(crate::clock::Instant::now());
     }
     let _saving = crate::timeline::span("pipeline: save the library and early list");
     if let Err(e) = std::fs::create_dir_all(dir) {

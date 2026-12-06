@@ -50,7 +50,7 @@ pub(crate) fn on() -> bool {
 pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
-    asked: std::time::Instant,
+    asked: crate::clock::Instant,
     /// What to do when it has run; `None`: it has.
     then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
 }
@@ -137,7 +137,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job { staging, copy, asked: crate::clock::Instant::now(), then: Mutex::new(Some(Vec::new())) });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner()).push((job.copy.serial, job.clone()));
     Some(Taken::New(job))
@@ -166,7 +166,7 @@ pub(crate) fn listed(copy: &HostTexture) {
     }
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     while copy.ahead.load(Relaxed) == PENDING {
         if started.elapsed().as_secs() >= 10 {
             tracing::warn!("an upload ahead of the lists did not run in 10 s: the list's own goes beside it");
@@ -389,7 +389,7 @@ mod tests {
             }
             _ => false,
         });
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         while copy.ahead.load(Relaxed) != PENDING {
             assert!(started.elapsed().as_secs() < 10, "the claim never began");
             std::thread::sleep(std::time::Duration::from_millis(1));

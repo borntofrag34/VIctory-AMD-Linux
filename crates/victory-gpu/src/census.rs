@@ -214,7 +214,7 @@ pub(crate) fn arm() {
     HANDLER.call_once(|| unsafe {
         windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(on_guard));
     });
-    let began = std::time::Instant::now();
+    let began = crate::clock::Instant::now();
     let ranges: Vec<(usize, usize)> = owned().read().unwrap_or_else(|e| e.into_inner()).iter().collect();
     let mut armed = 0u64;
     crate::watch::census_arm(|busy| {
@@ -330,12 +330,12 @@ pub(crate) fn log() {
     if !on() {
         return;
     }
-    static LAST: OnceLock<std::sync::Mutex<std::time::Instant>> = OnceLock::new();
-    let last = LAST.get_or_init(|| std::sync::Mutex::new(std::time::Instant::now()));
+    static LAST: OnceLock<std::sync::Mutex<crate::clock::Instant>> = OnceLock::new();
+    let last = LAST.get_or_init(|| std::sync::Mutex::new(crate::clock::Instant::now()));
     let secs = {
         let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
         let secs = last.elapsed().as_secs_f64().max(0.001);
-        *last = std::time::Instant::now();
+        *last = crate::clock::Instant::now();
         secs
     };
     let c: Vec<f64> = COUNT.iter().map(|c| c.swap(0, Relaxed) as f64 * PAGE as f64 / 1e6 / secs).collect();

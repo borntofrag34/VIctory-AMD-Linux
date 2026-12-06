@@ -7,7 +7,7 @@ use std::fs::File;
 use std::os::windows::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use crate::clock::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;

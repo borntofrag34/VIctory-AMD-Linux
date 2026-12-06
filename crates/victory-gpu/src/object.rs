@@ -482,7 +482,7 @@ mod tests {
     #[ignore = "synthetic release benchmark; run with --release --ignored --nocapture"]
     fn benchmark_private_data_release() {
         use std::hint::black_box;
-        use std::time::Instant;
+        use crate::clock::Instant;
 
         const RELEASES: usize = 50_000;
         for count in [128, 512, 1024] {

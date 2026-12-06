@@ -683,7 +683,7 @@ fn log_memory_map() {
     const HOST: usize = 1 << 40;
     /// One page asked about stands for this much.
     const STEP: usize = 64 << 10;
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     // Allocation, start, bytes, committed, type, protection.
     type Region = (usize, usize, usize, bool, u32, u32);
     let mut regions: Vec<Region> = Vec::new();
@@ -1065,8 +1065,8 @@ fn log_memory() {
 
 /// Microseconds since the first call.
 fn now_us() -> u64 {
-    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+    static EPOCH: std::sync::OnceLock<crate::clock::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(crate::clock::Instant::now).elapsed().as_micros() as u64
 }
 
 /// When the last frame was presented and when the last submission returned
@@ -1102,9 +1102,9 @@ static RECORDERS: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
 thread_local! {
     /// This thread's last submission: when it returned ([`now_us`]) and the
     /// thread's processor time then (user, kernel).
-    static LEFT: std::cell::Cell<Option<(u64, u64, u64)>> = const { std::cell::Cell::new(None) };
+    static LEFT: std::cell::Cell<Option<(u64, Option<(u64, u64)>)>> = const { std::cell::Cell::new(None) };
     /// The thread's processor time when its running submission was called.
-    static ENTERED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    static ENTERED: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
     /// List-call nanoseconds of this thread since its last submission.
     static OURS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// List-call time not yet added to `RECORDERS` (nanoseconds, calls).
@@ -1120,15 +1120,28 @@ fn micros(t: windows_sys::Win32::Foundation::FILETIME) -> u64 {
     (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10
 }
 
-/// This thread's processor time so far (user, kernel), in microseconds.
-fn thread_times() -> (u64, u64) {
+/// The frames in which a submitting thread's processor time is read: one in
+/// so many. Under Wine `GetThreadTimes` reads the thread's line of `/proc`,
+/// about 11 us a call, twice a submission: 4.3 % of the submitting thread's
+/// samples at the car park when read in every frame (`VICTORY_PROFILE`, run
+/// 955; issue #111).
+const TIMED_EVERY: u64 = 8;
+/// The frames presented so far.
+static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// This thread's processor time so far (user, kernel), in microseconds, in
+/// the frames it is read in ([`TIMED_EVERY`]).
+fn thread_times() -> Option<(u64, u64)> {
+    if !FRAME.load(Relaxed).is_multiple_of(TIMED_EVERY) {
+        return None;
+    }
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
     let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
     // SAFETY: our own thread and four valid out pointers.
     unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
-    (micros(user), micros(kernel))
+    Some((micros(user), micros(kernel)))
 }
 
 /// The process's processor time so far (user, kernel), in microseconds.
@@ -1154,7 +1167,7 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
 }
 
 /// A list call on this thread that began at `started` has returned.
-pub(crate) fn recorded(started: std::time::Instant) {
+pub(crate) fn recorded(started: crate::clock::Instant) {
     let took = started.elapsed();
     let ns = took.as_nanos() as u64;
     crate::timeline::called(took);
@@ -1189,15 +1202,17 @@ pub(crate) fn submission_begins() {
     if !SUBMITTED_SINCE.load(Relaxed) && !SUBMITTED_SINCE.swap(true, Relaxed) {
         add(C::UntilSubmitUs, now.saturating_sub(PRESENTED_AT.load(Relaxed)));
     }
-    let (user, kernel) = thread_times();
-    ENTERED.with(|e| e.set((user, kernel)));
+    let times = thread_times();
+    ENTERED.with(|e| e.set(times));
     let ours = OURS.with(|o| o.replace(0));
-    if let Some((left, u, k)) = LEFT.with(|l| l.get()) {
+    if let Some((left, was)) = LEFT.with(|l| l.get()) {
         let mut all = SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner());
         let s = submitter(&mut all, thread_id());
         s.between += now.saturating_sub(left);
-        s.between_user += user.saturating_sub(u);
-        s.between_kernel += kernel.saturating_sub(k);
+        if let (Some((user, kernel)), Some((u, k))) = (times, was) {
+            s.between_user += user.saturating_sub(u);
+            s.between_kernel += kernel.saturating_sub(k);
+        }
         s.between_ours += ours;
     }
 }
@@ -1208,16 +1223,18 @@ pub(crate) fn submission_ends(lock: u64) {
     let now = now_us();
     INSIDE.fetch_sub(1, Relaxed);
     SUBMITTED_AT.store(now, Relaxed);
-    let (user, kernel) = thread_times();
-    let (u, k) = ENTERED.with(|e| e.get());
-    LEFT.with(|l| l.set(Some((now, user, kernel))));
+    let times = thread_times();
+    let was = ENTERED.with(|e| e.get());
+    LEFT.with(|l| l.set(Some((now, times))));
     OURS.with(|o| o.set(0));
     let mut all = SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner());
     let s = submitter(&mut all, thread_id());
     s.submissions += 1;
     s.lock += lock;
-    s.inside_user += user.saturating_sub(u);
-    s.inside_kernel += kernel.saturating_sub(k);
+    if let (Some((user, kernel)), Some((u, k))) = (times, was) {
+        s.inside_user += user.saturating_sub(u);
+        s.inside_kernel += kernel.saturating_sub(k);
+    }
 }
 
 /// The submissions being prepared now.
@@ -1244,6 +1261,7 @@ pub(crate) fn present_begins() {
 /// A frame was presented.
 pub(crate) fn presented() {
     add(C::Frames, 1);
+    FRAME.fetch_add(1, Relaxed);
     PRESENTED_AT.store(now_us(), Relaxed);
     RECORDED_SINCE.store(false, Relaxed);
     SUBMITTED_SINCE.store(false, Relaxed);
@@ -1536,17 +1554,20 @@ pub(crate) fn log(frames: f64) {
     submitters.sort_by_key(|s| std::cmp::Reverse(s.1.submissions));
     for (id, s) in submitters.into_iter().take(4) {
         let per = |v: u64| v as f64 / 1e3 / frames;
+        // (read in one frame of `TIMED_EVERY`)
+        let timed = |v: u64| per(v) * TIMED_EVERY as f64;
         tracing::info!(
             "  thread {id} submitted {:.1}x/frame: between its submissions {:.1} ms (running \
              {:.1} ms user + {:.1} ms kernel; {:.1} ms in list calls), in them running {:.1} ms \
-             user + {:.1} ms kernel, {:.1} ms waiting for the submission lock",
+             user + {:.1} ms kernel, {:.1} ms waiting for the submission lock (the running times \
+             from one frame in {TIMED_EVERY})",
             s.submissions as f64 / frames,
             per(s.between),
-            per(s.between_user),
-            per(s.between_kernel),
+            timed(s.between_user),
+            timed(s.between_kernel),
             s.between_ours as f64 / 1e6 / frames,
-            per(s.inside_user),
-            per(s.inside_kernel),
+            timed(s.inside_user),
+            timed(s.inside_kernel),
             per(s.lock),
         );
     }

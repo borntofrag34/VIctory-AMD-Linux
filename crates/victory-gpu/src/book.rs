@@ -507,7 +507,7 @@ fn walk() {
     // Slots said already, by slot and address.
     let mut said: HashMap<(u32, u64), u64> = HashMap::new();
     let mut suspects: Vec<(u32, [u8; 32], u64)> = Vec::new();
-    let mut round = std::time::Instant::now();
+    let mut round = crate::clock::Instant::now();
     let mut never_said = 0;
     let mut gone_said = 0;
     loop {
@@ -574,7 +574,7 @@ fn walk() {
                 round.elapsed().as_secs_f64(),
                 f[0], f[1], f[2], f[3], f[4], f[5]
             );
-            round = std::time::Instant::now();
+            round = crate::clock::Instant::now();
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
@@ -618,7 +618,7 @@ pub(crate) fn at_loss(va: u64) -> String {
     let mut reach: Vec<(u32, Names)> = Vec::new();
     let mut near: Vec<(u64, u32, Names)> = Vec::new();
     let mut at = 0;
-    let began = std::time::Instant::now();
+    let began = crate::clock::Instant::now();
     while let Some((first, bytes, end)) = crate::descriptor::host::shown_bytes(at, 16_384) {
         for (i, d) in bytes.chunks_exact(32).enumerate() {
             let slot = first + i as u32;

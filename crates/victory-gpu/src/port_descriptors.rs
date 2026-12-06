@@ -181,7 +181,7 @@ fn marked(a: &Adopted, index: u32) -> bool {
 /// The marked slots of the heap at `start`, each mark cleared, as runs of
 /// slots `(first, count)`; `None` if it is not the marked heap.
 pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
-    let began = std::time::Instant::now();
+    let began = crate::clock::Instant::now();
     let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
     let a = adopted.as_ref().filter(|a| a.start == start)?;
     let mut runs: Vec<(u32, u32)> = Vec::new();

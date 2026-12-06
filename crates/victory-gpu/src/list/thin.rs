@@ -143,7 +143,7 @@ impl Front {
         }
         let Some(recording) = self.recording.clone() else { return };
         self.hand_over();
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         let live: Vec<Arc<Recording>> = held(&LIVE).iter().filter_map(std::sync::Weak::upgrade).collect();
         for other in live.iter().filter(|r| !Arc::ptr_eq(r, &recording)) {
             other.caught_up();
@@ -427,7 +427,7 @@ impl Recording {
 
     /// [`translate`] of a stream, counted; whether it closed the list.
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
-        let began = std::time::Instant::now();
+        let began = crate::clock::Instant::now();
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
