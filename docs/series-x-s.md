@@ -501,3 +501,34 @@ with it (run 990 has none). By eye: every second frame of run 1010's title shot 
 of the drinking shot of runs 1010 and 1012 are clean, the face's patch too. Why the size drawn
 at decides it is not known; `VICTORY_FSR_4K=native` (what `play-1080p.sh` asks for when the line
 names none) is not filmed, nor another scene.
+
+## RADV's L2 invalidate after shader buffer writes (issue 112, 2026-12-06)
+
+VIctory-fir's patched RADV (`RADV_LAZY_L2_WRITEBACK`, `patches/radv.patch` there) stops
+`radv_src_access_flush` from invalidating L2 after a shader writes a buffer when L2 is coherent
+for buffers, and writes L2 back only before an access that does not go through it (indirect
+arguments, index reads, copies) or at the end of the command buffer. Mesa 26.3.1 (ours, the
+same file as their pin `fec8830e9c94`) invalidates L2 on the source side of every barrier after
+a storage write with no image named, whatever the card; the destination side already skips it
+when `can_skip_buffer_l2_flushes`. The RX 7900 GRE has `tcc_rb_non_coherent = 0`
+(`RADV_DEBUG=info`), so the patch acts here.
+
+Built: Mesa 26.3.1, RADV only, with only the patch's L2 lines and counters
+(`~/.local/share/victory/mesa-l2/`, one run points at it with
+`VK_ICD_FILENAMES=~/.local/share/victory/mesa-l2/install/share/vulkan/icd.d/radeon_icd.x86_64.json`;
+`RADV_LAZY_L2_WRITEBACK=0` turns it off, `RADV_L2_COUNT=1` prints the counts at exit).
+
+| | system RADV | patched, off | patched, on |
+|---|---|---|---|
+| town frame replayed (`rec/town`, 3 replays of 5 loops a side, by turns) | 45.4 ms | 45.4 | 41.2 |
+| the same with `--skip-clamps` (2 replays a side) | 22.07 | | 21.96 |
+| car park, fps of the median frame (runs 1021-1026, by turns) | 56.5, 57.5, 58.1 | | 57.1, 58.8, 58.5 |
+| car park, the card's work a frame (timelines, runs 1027-1028) | 15.1 ms | | 15.4 |
+
+In the replay the L2 invalidates go from 9,974 to 3,855 (6,137 become a write-back alone), and
+the picture stays within the replay's own noise (3 pictures a side: 27-92 pixels off by more than
+8 levels across, 30-84 between replays of the same side, none by more than 32). Nearly all of the
+4.2 ms is in the barriers after our 2,569 clamp passes of that capture (recorded with clamps):
+without them the patch gives 0.1 ms. Since `VICTORY_UNCLAMPED=1` there are no such passes in
+play, and the car park shows nothing (the card's work even 0.3 ms more, within noise). Left as it
+is; it would be worth 4 ms in town again if the clamps ever come back.
