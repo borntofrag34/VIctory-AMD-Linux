@@ -3766,6 +3766,42 @@ In the repository:
   while the title runs ends it or leaves it frozen: Wine's X error `BadRRCrtc` on
   `RRGetCrtcInfo` (run Q1), no more frames and no word in the log (run Q3).
 
+### The title's own detail settings: `VICTORY_LOD_SCALE`, `VICTORY_SHADOW_CASCADES` and others (issue #112 point 1, runs 1041-1056, 2026-12-06)
+
+`crates/victory-loader/src/detail.rs` is lobomfz/VIctory-xmem's file as it is on their `main` (PR 211 and its follow-ups `df5e808`, `95966c7`, `2a63573`, `62bb91e`, `933f7ad`, `d15ccea`). It is called from `run.rs` after the range allocator's lock. Each switch is off without it, and it changes nothing when unset.
+- Each place is compared byte for byte before it is written. It logs `Done`, or says it was left alone.
+- All 19 places were checked in our image (`victory-image-b99f876b74d4a77f.dll`). They have the bytes the file expects, and none of them is near one of our own patches.
+- Switches: `VICTORY_LOD_SCALE` (0.05-1: detailed models up to `s * 950 + 50` m; the title has 1.0), `VICTORY_SMALL_CULL` (0.25-128; the title has 1.0), `VICTORY_VEHICLE_LOD_BIAS`, `VICTORY_SHADOW_CASCADES` (1-3; the title has 4), `VICTORY_LOW_SHADOWS` (512-2048 px), `VICTORY_SHADOW_DIST`, `VICTORY_GRASS_SHADOWS`, `VICTORY_SHADOW_EXTRAS`, `VICTORY_LOW_VOLUMETRIC`, `VICTORY_VOLUMETRIC_QUALITY`, `VICTORY_TREE_TESS`, `VICTORY_TREE_QUALITY`, `VICTORY_FOLIAGE_TIER`, `VICTORY_TESS_LOW`, `VICTORY_ITER_TIER`, `VICTORY_WORLD_DIST_SCALE`.
+- xmem announced 31.9 -> 38.7-40.6 fps on an RX 7800 XT, with draws going from 6,942 to 4,423-5,240.
+
+**Car park, one setting a run** (`tools/detail-batch.sh`; play-1080p.sh's settings with FSR 4.1.2 balanced and `UNCLAMPED`; 120 Hz; 100 s runs read from 55 s; mean and p90 from the A/B phase lines; one run each). Separate runs of the same build differ by about ±1 fps.
+
+| run | setting | fps | p90 low | draws/frame |
+|---|---|---|---|---|
+| 1041 / 1050 | base | 58.4 / 59.1 | 51.8 / 52.1 | 6,913 / 6,790 |
+| 1042 | `SHADOW_CASCADES=2` | 59.8 | 53.2 | 6,632 |
+| 1043 | `WORLD_DIST_SCALE=0.45` | 56.3 | 50.0 | 6,844 |
+| 1044 | `LOD_SCALE=0.5` | 60.0 | 51.9 | 5,923 |
+| 1045 | `LOW_SHADOWS=low` (1280 px) | 59.3 | 52.1 | 6,613 |
+| 1046 | `SHADOW_DIST=low` | 57.6 | 51.0 | 6,698 |
+| 1047 | `LOW_VOLUMETRIC=1` | 58.0 | 50.3 | 6,597 |
+| 1048 | `TREE_TESS=0` | 56.9 | 50.9 | 6,632 |
+| 1049 | `ITER_TIER=0` | 57.4 | 51.6 | 6,966 |
+
+**Two presets by turns** (runs 1051-1056, base / A / B twice):
+
+| preset | fps | p90 low | draws/frame |
+|---|---|---|---|
+| base | 58.0, 57.9 | 51.6, 50.9 | 6,718, 6,724 |
+| A: `SHADOW_CASCADES=2 LOD_SCALE=0.5 LOW_SHADOWS=low` | 60.0, 61.1 | 52.7, 52.2 | 5,920, 5,768 |
+| B: `SHADOW_CASCADES=2 LOD_SCALE=0.35 LOW_SHADOWS=low SMALL_CULL=2.5` | **65.2, 63.4** | **59.6, 54.6** | 5,289, 5,356 |
+
+**What the numbers show:**
+- Only the draws cut by the distance of detailed models (`LOD_SCALE`) and by the small-object cull (`SMALL_CULL`) pay at the car park. Preset B gives about +6 fps (58 -> 64) and about +6 on the p90 low.
+- The other settings stay within the noise one at a time. The card is limited by its many small commands here (#111), not by shadow or volumetric pixels.
+- At the car park, the last capture of preset B looks the same as the base. The view is short there: what `LOD_SCALE=0.35` (382 m instead of 1,000 m) and `SMALL_CULL=2.5` take away is in the distance and in small objects. **Not judged:** driving in town, distant pop-in.
+- Everything stays off by default. A preset goes into `play-1080p.sh` only once Carlos has judged it by eye.
+
 ### The ambient light's compute passes rewritten for the card (issue #96 point 6, runs 831-832, 2026-12-04)
 
 From Androtim/MiniVI `001702fc` (the `ambient.rs` half only; its `card_steps.rs` half is left out).

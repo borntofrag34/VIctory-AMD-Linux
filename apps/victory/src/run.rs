@@ -312,6 +312,11 @@ pub fn run(
         // (VICTORY_TITLE_ASYNC_COMPUTE=0; an experiment, issue #111).
         // SAFETY: as above.
         unsafe { victory_loader::async_compute::apply_asked(image.base(), size) };
+        // The title's own detail settings (xmem PR #211, issue #112): LOD
+        // distance, small-object cull, shadow cascades and resolution,
+        // volumetrics, tree tessellation; each off without its switch.
+        // SAFETY: as above.
+        unsafe { victory_loader::detail::apply_asked(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

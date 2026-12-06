@@ -27,6 +27,7 @@ pub mod async_compute;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
+pub mod detail;
 pub mod frame_rate;
 pub mod prepare;
 pub(crate) mod publish;
