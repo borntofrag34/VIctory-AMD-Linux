@@ -2551,6 +2551,16 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
+        // The list may outlive the title's heap object, which owns the table:
+        // every table bound is kept, once per list, a second heap's bound
+        // after the list's first pass too (from the RDNA2 fork larp-amd's
+        // 05e4140; tagged 2 so the key is no title resource's nor a table's
+        // GPU address).
+        if let Some(buffer) = host.strides_buffer()
+            && list.first_use(buffer.as_raw() as usize | 2)
+        {
+            list.keep(buffer);
+        }
         // One key per list, as textures have: no title resource is there.
         // (`VICTORY_SWEEP_PER_HEAP=1`, codec-d/cool_fox c64fc9b4: one per
         // heap's table of strides, whose GPU address is aligned; tagged so it
@@ -2559,10 +2569,6 @@ impl State {
         let per_heap = sweep_per_heap();
         if !list.first_use(if per_heap { gpu as usize | 1 } else { ONCE }) {
             return Some(gpu);
-        }
-        // The list may outlive the title's heap object, which owns the table.
-        if let Some(buffer) = host.strides_buffer() {
-            list.keep(buffer);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
