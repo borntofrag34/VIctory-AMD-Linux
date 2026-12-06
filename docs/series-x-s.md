@@ -397,6 +397,10 @@ Two more things tried on the translating threads, on the build above, neither ke
 
 ## The clamps back by default: stray shadows at the boat without them (runs 985-994; 2026-12-06)
 
+**Wrong, see "The boat's flashing triangle and stray shadows are older than the clamps' switch"
+below:** the clamped films have the stray shadows too. The table's last column came from the
+frames `film-jumps.py` flags, and it misses a patch that is captured twice.
+
 Carlos, after a boat run on the build above (run 985): artefacts when the boat is seen, in the
 shot of the two men with a beer. In the film of that run (165 to 180 s) dark smears, shadows of
 nothing there, lie across the seated man and the console for single frames, eleven times in a
@@ -426,6 +430,10 @@ and what the clamp changes in it, is not looked at. `VICTORY_UNCLAMPED=1` is out
 
 ## No record needs its bound at the boat; the picture needs the pass's copy (runs 995-1008; 2026-12-06)
 
+**Its premise was wrong, see the next section:** the clamped runs it compared with have the same
+stray shadows, so no variant here could be clean, and nothing says the pass's copy keeps the
+picture. What stands: the clamp changes no draw record and no dispatch record at the boat.
+
 Which record needs its bound, to keep the clamp only there. A trial build (not in the tree: the
 patch is `patches/i111-unclamped-kinds-and-check.patch` in the logs folder) let chosen kinds of
 record keep their clamp under `VICTORY_UNCLAMPED=1` (`VICTORY_UNCLAMPED_BUT=<kinds>`), and had the
@@ -451,3 +459,31 @@ copy of the record and not the title's buffer. Why (the card's own check reads t
 both through a shader) is not known. Nothing of the 1.7 fps is had back this way; a copy cheaper
 than a compute pass is the lead left, not tried. One film a variant is little for a fault that
 shows in one to several frames a run: the rows of one run say "not enough alone", not how often.
+
+## The boat's flashing triangle and stray shadows are older than the clamps' switch (2026-12-06)
+
+Carlos, after watching the boat with the clamps on (run 1009): the artefacts were there. From the
+clamped film of run 999 he showed two: a black triangle that stands up from the boat in the still
+title shot and flashes, and a dark patch across the drinking man's face. Both are in the films
+with clamps: the triangle in run 999 (frames 10, 46, 66), 988 (4, 7), 992 (21, 78), the face's
+patch in 999 (140, 152, 158), 988 (148-149, 163, 167), 992 (144-145). The game's frame with the
+fault is often captured twice at 60 a second, and `film-jumps.py` asks that both neighbours agree:
+it flagged none of those, and the verdict "in none of the clamped films" came from the frames it
+flagged.
+
+`tools/film-dark.py <last capture frame> <film>...` (logs folder) takes a capture's repeated
+frames as one and counts the game's frames in which an area is darker than in the one before and
+the one after. Over the title shot (the first 100 captured frames, 43 to 84 frames of the game):
+
+| films | frames with a patch |
+|---|---|
+| 2026-12-06, clamps (988, 992; with the card's check 998, 999) | 2, 4; 9, 5 |
+| 2026-12-06, `VICTORY_UNCLAMPED=1` (985, 987, 989, 990, 991, 993, 994) | 6, 20, 1, 0, 9, 1, 21 |
+| 2026-12-05, clamps, FSR quality (874, 875, 896, 897) | 13, 16, 10, 18 |
+| 2026-12-05, clamps, FSR balanced (876, 877, 898, 899) | 0, 0, 0, 0 |
+
+(Looked at: the flagged frames of 874, 897, 988, 992 and 994 are the triangle; 876 and 990 show
+none where sampled.) So the fault was there the day before, with the clamps, and it comes or not
+with the run (as the boat's decorations of issue 77 do). Nothing here says the clamps change how
+often. The stray shadow on the faces is likely that triangle's (not shown). `VICTORY_UNCLAMPED=1`
+is back in `play-1080p.sh` at Carlos's word. The lead: none of the four balanced films has it.

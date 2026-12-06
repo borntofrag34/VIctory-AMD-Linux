@@ -137,13 +137,12 @@
 #   VICTORY_UNCLAMPED=1               the indirect executions read the title's own records, with a
 #                                     wait where a batched clamp's pass stood (issue 111): the car
 #                                     park 53.3 -> 55.0 fps by turns (run 944), the slow tenth of
-#                                     the frames as before. With it stray shadows flash at the boat
-#                                     over the two men and the console for single frames (in all 7
-#                                     films with it, in none with the clamps, runs 985-994;
-#                                     docs/series-x-s.md), and it gives up the bound on a record.
-#                                     Out from 08:10 to 09:55 of 2026-12-06, then on again at
-#                                     Carlos's word: he saw artefacts at the boat with the clamps
-#                                     too (run 1009; which ones is not yet known).
+#                                     the frames as before. It gives up the bound on a record
+#                                     (the clamp changes none at the boat, runs 998-999). Out from
+#                                     08:10 to 09:55 of 2026-12-06 for stray shadows at the boat
+#                                     that the clamped runs have too, as the films of the day
+#                                     before (the flashing triangle on the boat;
+#                                     docs/series-x-s.md): on again at Carlos's word.
 #                                     VICTORY_UNCLAMPED=0 clamps
 # mimalloc is not a setting but a build feature, on by default since pull request 64 (about
 # 1 ms a frame less in town, 0.6 GB more memory, runs 374-375): VICTORY_ALLOCATOR=system as a
