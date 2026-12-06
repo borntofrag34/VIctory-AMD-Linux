@@ -221,10 +221,12 @@ frame" above:
   a frame in the mean (51.3 -> 52.7 fps)**, fitted on draws -0.66 +- 0.11 ms, by pairs of phases
   -0.53 +- 0.07 ms. No card fault; the three frames kept in its phases are whole (looked at one
   beside run 929's).
-- Left off: it gives up the bound on a record that asks for more than the card can run (a
-  hang), for 1.4 fps. In the 79 runs of that day no record ran empty for want of budget and the
+- It gives up the bound on a record that asks for more than the card can run (a hang), for
+  1.4 fps. In the 79 runs of that day no record ran empty for want of budget and the
   largest group count asked for was 2,754 of 65,535, but those are car-park and boat runs, not
-  town driven. Not measured: town, the boat save, a long session.
+  town driven. Not measured: town, the boat save, a long session. Left off that day; on in
+  `scripts/play-1080p.sh` since 2026-12-06 (asked for; `VICTORY_UNCLAMPED=0` clamps), off in the
+  program itself.
 
 **Where the card's idle time at the car park comes from (issue #111, runs 932-939; 2026-12-05).**
 The timeline's file now carries when each submission was sent (`sending`, `sent`) and the wall
@@ -260,3 +262,45 @@ So nothing here is worth a change: the idle time has no one cause, and each part
 millisecond or less of a frame whose card work is 17.1 ms. The car park's fps is in that card
 work (11,700 small commands); `VICTORY_UNCLAMPED` above is the one measured cut so far.
 
+
+**The clamps removed by default, and three more things tried at the car park (issue #111, runs
+940-953; 2026-12-06).** `scripts/play-1080p.sh` now sets `VICTORY_UNCLAMPED=1` (asked for). Every
+run below has it; the frame times are those of 10 s phases after the 55th second
+(`VICTORY_AB=10,<switch>`, with a switch nobody reads where nothing changes inside the run), a
+phase's p90 being the frame time 10 % of its frames are slower than.
+
+- The clamps by turns in the other order (run 944, on first, 13 phases): **18.76 -> 18.18 ms in
+  the mean (53.3 -> 55.0 fps)**, the phases' p90 20.6 -> 20.9 ms (48.5 -> 47.8 fps). Run 931 over
+  the same phases: 19.48 -> 18.81 ms (51.3 -> 53.2 fps), p90 22.25 -> 22.05 ms (44.9 -> 45.4 fps).
+  So the mean gains 1.7 to 1.9 fps and the slow tenth of the frames stays where it was.
+- What the card does without them (timelines of runs 940, 942 against 936, 938, 220 frames each):
+  it works **16.0 ms a frame for 17.1** (the large submission 4.7 for 4.9, the others 11.4 for
+  12.2) and stands idle **4.0 to 4.7 ms for 2.6 to 2.8**, 2.2 to 3.1 ms of it before the next
+  submission was sent (1.1 before). The card's saving is 1.1 ms and the frame's about 0.6: at
+  the car park the frame now waits for our side (the title's code and the submitting thread,
+  14 ms of work a frame) as much as for the card.
+- `VKD3D_CONFIG=single_queue VICTORY_CARD_AWAKE=0` (runs 941, 943 against 940, 942): the median
+  frame 23.5 and 22.8 ms for 20.3 and 19.2 (**42.6 and 43.9 fps for 49.2 and 52.2**), the p90
+  the same (39.7 and 40.1 fps for 39.0 and 40.0), the slowest hundredth a little better (35.5
+  and 37.5 fps for 31.5 and 34.1; 128 frames a run). Not kept.
+- The title's asynchronous compute off by its own switch (`VICTORY_TITLE_ASYNC_COMPUTE=0`, new:
+  the store of 1 at title+0x19f4f78 stores 0, as larp's `subrender` does for a reason of its
+  own). It acts: the title makes 9 submissions a frame for 35, the host queue is called 7.4
+  times for 17.3, with 280 lists for 307 and as many dispatches; the picture is whole (runs 945
+  and 946 side by side). **52.6 and 52.8 fps in the mean (runs 946, 948) against 53.5 and 56.2
+  (945, 947)**, p90 44.3 and 45.0 fps against 45.9 and 48.3; in a timeline (run 949) the card
+  works 78 % of the time, as with it on (79 %). Fewer and larger submissions give nothing: the
+  hand-overs were not what the card waited for. Left as the title has it.
+- larp-amd's second try for console wave64 compute programs a 64-lane host refused (its commit
+  750aabb7c): nothing for it to do here. `victory translate` over `shaders.rpf` with
+  `VICTORY_HOST_WAVE=64` (what RADV reports as the widest) emits 2,682 of 2,682 compute programs,
+  and as many with 32; `victory shaders` in a fresh cache: 25,694 translated, 195 refused, all
+  of them the `GS_VoxelizeGeneric` geometry shaders.
+- `VICTORY_CARD_AWAKE=0` once more, for the p90 (runs 950, 952 against 951, 953, by turns):
+  53.1 and 56.0 fps in the mean against 54.1 and 56.3, p90 45.7 and 48.4 fps against 46.2 and
+  48.8. Nothing either way.
+- The runs of that night fall in two states whatever is switched, about 53.5 fps (945, 950,
+  951) and about 56 fps (947, 952, 953), with the same draws within 3 %: a difference of less
+  than 3 fps between two runs says nothing, only turns inside a run or several runs a side do.
+
+Not measured with the clamps removed: town, the boat save, a long session.

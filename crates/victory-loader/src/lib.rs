@@ -23,6 +23,7 @@
 
 #[cfg(windows)]
 mod console_insn;
+pub mod async_compute;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;

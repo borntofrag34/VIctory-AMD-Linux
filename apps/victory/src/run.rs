@@ -292,6 +292,10 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::range_allocator::apply_asked(image.base(), size) };
+        // The title's asynchronous compute off by its own switch
+        // (VICTORY_TITLE_ASYNC_COMPUTE=0; an experiment, issue #111).
+        // SAFETY: as above.
+        unsafe { victory_loader::async_compute::apply_asked(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
