@@ -189,7 +189,11 @@ fx="${FIDELITYFX_DIR:-$HOME/.local/share/victory/fidelityfx}"
 # Experimental's, 4.1.1 with its INT8 path for RDNA 3) and VICTORY_FSR_VERSION=4.1.1.
 lib="${FSR4_LIBRARY:-$HOME/.local/share/victory/amdxcffx64.dll}"
 # What a KEY=VALUE asks of FSR (VICTORY_FSR_4K=quality, VICTORY_FSR_VERSION=3.1.5 ...), for the line said.
-preset=native version=
+# Balanced unless the line names another: at the boat a black triangle flashes on the boat and
+# throws a patch on the men's faces with quality (17 films of 18) and with balanced never (7 of
+# 7; runs 1010-1015 by turns: 17, 2, 22 frames of the title shot against 0, 0, 0, and about 2 fps
+# more; docs/series-x-s.md). Native, the default until 2026-12-06, is not filmed.
+preset=balanced version=
 for kv in "${settings[@]}"; do
     case "$kv" in
         VICTORY_FSR_4K=*) preset="${kv#*=}" ;;
@@ -198,7 +202,7 @@ for kv in "${settings[@]}"; do
 done
 if [[ "$fx" != none && -f "$fx/amd_fidelityfx_upscaler_dx12.dll" ]]; then
     p="$(realpath -m "$fx")"
-    fsr=(VICTORY_FIDELITYFX_DIR="Z:${p//\//\\}" VICTORY_FSR_4K=native)
+    fsr=(VICTORY_FIDELITYFX_DIR="Z:${p//\//\\}" VICTORY_FSR_4K=balanced)
     if [[ -f "$lib" ]]; then
         for dir in "$here"/../target/x86_64-pc-windows-msvc/*/; do
             [[ -f "$dir/victory.exe" ]] && ! cmp -s "$lib" "$dir/amdxcffx64.dll" && cp "$lib" "$dir/amdxcffx64.dll" || true
