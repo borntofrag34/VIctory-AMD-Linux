@@ -355,3 +355,30 @@ third of the time over the frame and are all busy at its peaks.
 
 Not measured: town, the boat save, a long session; the `release` build (no scripted keys
 without `diagnostics`: runs 957 and 959 sat at the start screen).
+
+## The play build with release's thin LTO and one codegen unit (runs 969-977; 2026-12-06)
+
+What a frame waits for with the changes above, from the timelines of run 969 (177 frames, the
+chain back from each present, `tools/tl-chain-sum.py` in the logs folder): 5.5 ms inside our
+list calls on the threads that translate them, 0.8 ms in long list calls, 4.8 ms in the title's
+own code, 2.5 ms the card, 0.7 ms a woken thread not yet running, 0.5 ms looking at guard
+faults; the submitting thread's write watch is 0.3 ms of it. So the translation of list calls
+is the longest part of ours, and what it costs a call is what counts.
+
+The `diag` profile (what `play.sh` runs) had `lto = false` and 16 codegen units; in the prison
+at 30 fps release's settings had shown nothing (`docs/linux-wine.md`, runs 269-270). At the car
+park, runs of 130 s by turns, mean of the phases after 55 s:
+
+| build | mean | p90 low | list calls, thread time a frame | rebuild after a change |
+|---|---|---|---|---|
+| no LTO, 16 units (runs 970, 972) | 57.3 and 56.0 fps | 51.6 and 50.4 fps | 89.8 and 90.2 ms | 19 s |
+| thin LTO, 16 units (runs 974, 976) | 58.1 and 58.1 fps | 52.6 and 52.8 fps | 88.2 and 87.2 ms | 21 s |
+| thin LTO, 1 unit (runs 971, 973, 975, 977) | **59.8, 57.9, 59.0 and 58.1 fps** | 54.7, 53.4, 53.8 and 53.5 fps | 82.1, 82.4, 82.9 and 84.8 ms | 86 s |
+
+`[profile.diag]` now takes release's settings: 56.7 -> 58.7 fps in the mean of the runs, the
+p90 51.0 -> 53.8.
+
+Also tried: the gap below which two ranges are asked of the write watch together
+(`VICTORY_ASK_GAP_KB` 1024 and 256 for 8192, runs 967-968): 370 and 417 kernel askings a frame
+for 282, over 1.6 GB for 1.9, 2.7 ms for 2.3. An asking costs about 4 us and 0.6 us a MiB:
+8 MiB is where the two meet. Left.

@@ -1213,7 +1213,8 @@ the launcher runs) has `lto = false` and 16 codegen units, release has thin LTO 
 The `diag` profile with release's (runs 269 and 270, 420 s each, prison): 28.7 against
 29.2 ms a frame, the submitting thread 22.7 against 22.8 ms, preparing 10.8 against 11.0;
 within one pair's noise, for a build of 1 min 41 s instead of 18 s. Left as it is. Their
-Wine change is outside this tree.
+Wine change is outside this tree. (Taken on 2026-12-06: above 30 fps, at the car park, it
+is 2 fps; `docs/series-x-s.md`, runs 970-977.)
 
 ### What the refreshes' 4 ms are made of (`VICTORY_PROFILE`, run 271)
 

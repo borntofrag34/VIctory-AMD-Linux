@@ -81,10 +81,13 @@ debug = "line-tables-only"
 lto = "thin"
 codegen-units = 1
 
-# The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p victory --features diagnostics`),
-# kept in its own folder so it does not evict the plain release build.
+# The build the launcher scripts run: release code generation plus the
+# `diagnostics` feature (`cargo build --profile diag -p victory --features
+# diagnostics`), kept in its own folder so it does not evict the plain
+# release build. Release's thin LTO and one codegen unit since 2026-12-06:
+# above 30 fps the threads that translate list calls are what a frame waits
+# for, and they take 83 ms a frame for 90 (car park, 56.7 -> 58.7 fps in the
+# mean, runs 970-977). `lto = false` with 16 units rebuilds in 19 s for
+# 86 s; thin LTO with 16 units (21 s) gave 88 ms.
 [profile.diag]
 inherits = "release"
-lto = false
-codegen-units = 16
