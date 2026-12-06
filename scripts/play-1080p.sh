@@ -134,11 +134,17 @@
 #                                     (the fork's pull request 94, ReVIctory a2da39a3): town
 #                                     -0.49 and -0.32 ms a frame at the same draws (runs 522-523),
 #                                     the same records refused (0); VICTORY_CLAMP_SCAN=0 as before
-# Not on: VICTORY_UNCLAMPED=1 (the indirect executions read the title's own records, with a wait
-# where a batched clamp's pass stood; issue 111). The car park 53.3 -> 55.0 fps by turns (run
-# 944), and on from 2026-12-06 04:00 to 08:10: at the boat stray shadows flash over the two men
-# and the console for single frames, in all 7 runs with it and in neither of 2 without (runs
-# 985-994), nor in the films of the day before.
+#   VICTORY_UNCLAMPED=1               the indirect executions read the title's own records, with a
+#                                     wait where a batched clamp's pass stood (issue 111): the car
+#                                     park 53.3 -> 55.0 fps by turns (run 944), the slow tenth of
+#                                     the frames as before. With it stray shadows flash at the boat
+#                                     over the two men and the console for single frames (in all 7
+#                                     films with it, in none with the clamps, runs 985-994;
+#                                     docs/series-x-s.md), and it gives up the bound on a record.
+#                                     Out from 08:10 to 09:55 of 2026-12-06, then on again at
+#                                     Carlos's word: he saw artefacts at the boat with the clamps
+#                                     too (run 1009; which ones is not yet known).
+#                                     VICTORY_UNCLAMPED=0 clamps
 # mimalloc is not a setting but a build feature, on by default since pull request 64 (about
 # 1 ms a frame less in town, 0.6 GB more memory, runs 374-375): VICTORY_ALLOCATOR=system as a
 # KEY=VALUE gives our code the process heap back in the same victory.exe.
@@ -214,5 +220,5 @@ exec "$here/play.sh" --start "${options[@]}" "$exe" \
     VICTORY_FRAME_INTERVAL_MS=16.667 VICTORY_FRAME_INTERVAL_DRAWS=500 VICTORY_CARD_BUFFERS_MIN_KB=64 \
     VICTORY_JOIN_PARTS_DRAWS=500 VICTORY_WC_NO_BACK=1 VICTORY_CARD_TOUCHED=1 VICTORY_WINDOWS_BAR_MB=4096 VICTORY_AMBIENT_SPECULAR=1 VICTORY_AMBIENT_ONCE=1 \
     VICTORY_ASK_ONE_WAVE=1 VICTORY_SWEEP_ASYNC=1 VICTORY_AMBIENT_SPECULAR_BOUND=1 VICTORY_AMBIENT_SPECULAR_ALPHA=1 VICTORY_SKIP_BINK=intro \
-    VICTORY_TEXTURE_HASH_EVERY=64 VICTORY_CLAMP_SCAN=1 VICTORY_TEXTURE_ROOM_PERCENT=97 VICTORY_KILL_CONTINUE=1 VICTORY_ALIAS_SHARE=1 VICTORY_AMBIENT_ALPHA=1 VICTORY_DIRECT_PROTECT=1 VICTORY_GUARD_SPIN=200 VICTORY_WRITE_SITES=auto VICTORY_PRESENT_RELEASE=2 VICTORY_DSTORAGE_LIBDEFLATE=1 \
+    VICTORY_TEXTURE_HASH_EVERY=64 VICTORY_CLAMP_SCAN=1 VICTORY_UNCLAMPED=1 VICTORY_TEXTURE_ROOM_PERCENT=97 VICTORY_KILL_CONTINUE=1 VICTORY_ALIAS_SHARE=1 VICTORY_AMBIENT_ALPHA=1 VICTORY_DIRECT_PROTECT=1 VICTORY_GUARD_SPIN=200 VICTORY_WRITE_SITES=auto VICTORY_PRESENT_RELEASE=2 VICTORY_DSTORAGE_LIBDEFLATE=1 \
     "${fsr[@]}" "${settings[@]}"
