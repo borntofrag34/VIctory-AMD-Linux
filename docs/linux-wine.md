@@ -3632,6 +3632,45 @@ exe, lock / `=0` / lock / `=0`, no bars in any capture, ~6,800 draws): **47.1 / 
 more in xmem's reports); none of our logs had a fault at `+0xad533c` or `+0x2626911` before. Merged on,
 under the rule for neutral changes.
 
+### The house-repairs freeze, and two small descriptor fixes (issue #109, issue #113 points 6-7, runs 1029-1033, 2026-12-06)
+
+**The tint lookup that never ends (`VICTORY_TINT_LOOP_FIX`, on).** From gamingwithhomie/larp PR 553 by way of
+ReTerryDavis/ReVIctory PR 194 (`crates/victory-loader/src/tint_lookup.rs`, their tests kept). The retail
+build's per-object tint lookup (`+0x50eb750`) probes the global tint table (`+0x876fc50`, groups of 16
+one-byte tags and 16 eight-byte records, 0x90 bytes) one group after another and never stops: an object
+whose key is not in the table spins a render worker forever, and no frame begins again (larp saw it when
+the house repairs task completes). The step to the next group (`+0x50eb9d1`) now jumps into the int3
+padding at `+0x55e824d` (51 bytes free, 39 used), which leaves through the function's own exit
+(`+0x50eb910`) when the group has an empty slot, and steps on otherwise.
+
+Checked in the title before taking it, because stopping there is only right if a key is never stored past a
+group that has an empty slot: the title's own find on the same table (`+0x56c6340`, which returns -1 for a
+missing key) stops exactly so (`vpsignb` of the tags by themselves, then `vpmovmskb`, `+0x56c63e1`); the
+table has no single-entry erase, only a clear of every slot to `0x80` (`+0x55bfa00`) and a rehash that
+moves full slots alone into fresh groups (`+0x1d5cc70`). The cave uses the title's `vpsignb` test (larp and
+ReVIctory tested bit 7 alone: the same on this table, which has no other tag with bit 7). The function
+returns nothing; its exit is the one it takes when an object has no record to tint, so the object draws
+untinted for that frame. Both sites' stock bytes and the build's hash are checked before anything is
+written; a unit test checks them against the retail executable (`VICTORY_TINT_LOOP_TEST_IMAGE`).
+
+**A sampler record left in a view heap.** From lobomfz/VIctory-xmem PR 668 (larp PR 665, ReVIctory c8e29fa):
+`make` now knows the heap it writes into, and a `View::Sampler`/`ConsoleSampler` record found in a
+CBV/SRV/UAV heap's slot is not made (a sampler descriptor where the card reads an image or buffer one);
+the caller's null view goes there, and a warning says so (`skipping a sampler record left in a view
+heap`). No switch: it acts only on that record.
+
+**The array stand-in has 256 slices (`VICTORY_NEUTRAL_SLICES=0`: one, as before).** From ReVIctory 985d218 (that
+part only): the gray stand-in of a `Texture2DArray` view not there yet was one slice, so a load of slice 1
+or more read black; it is now a 1x1 texture of 256 slices, the view `ArraySize` 256.
+
+Runs 1029-1033 (Gapfels' car park with the still-awake keys, `play-1080p.sh`'s line of the day: FSR 4.1.2
+balanced, `UNCLAMPED`; the same exe, on / `TINT_LOOP_FIX=0 NEUTRAL_SLICES=0` by turns): **57.5 / 56.8 / 57.1 /
+57.1 fps**, card 135-137 W, no error. Each run logs `tint lookup: Done`. The sampler warning came in none
+of the five runs (car park and boat save): a guard for a case not seen here. The boat save (run 1033,
+75.5 fps from 65 s) and the car park look as before in the captures. The freeze itself needs a save at the
+end of the house repairs task, which we do not have. All three merged on, under the rule for neutral
+changes.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):

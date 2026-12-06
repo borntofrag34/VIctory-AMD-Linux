@@ -243,6 +243,22 @@ pub fn run(
             println!("renderer port 2: {copies} of {} table copies of the title patched", done.len());
         }
     }
+    // The retail build's per-object tint lookup never stops at a group with
+    // an empty slot, so an object left in a view's draw list after the table
+    // was cleared spins a render worker forever: the freeze when the house
+    // repairs task completes. Its step to the next group now goes through
+    // int3 padding that returns when the group has an empty slot, as the
+    // title's own find on that table does (gamingwithhomie/larp #553 by way
+    // of ReTerryDavis/ReVIctory #194); the retail build only, and
+    // `VICTORY_TINT_LOOP_FIX=0` leaves the title alone.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        if let Some(done) = unsafe { victory_loader::tint_lookup::apply_asked(image.base(), size, retail) } {
+            println!("tint lookup: {done:?}");
+        }
+    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS

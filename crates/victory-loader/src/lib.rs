@@ -40,6 +40,8 @@ mod stacks;
 #[cfg(windows)]
 mod threads;
 #[cfg(windows)]
+pub mod tint_lookup;
+#[cfg(windows)]
 mod thunks;
 #[cfg(windows)]
 mod tls;

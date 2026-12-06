@@ -437,8 +437,28 @@ fn note_before(index: u32, was: u64, by: &'static str) {
 /// A 1x1 gray texture, in the place of one that is not there yet.
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
-    TEXTURE
-        .get_or_init(|| {
+    TEXTURE.get_or_init(|| neutral_made(1)).as_ref()
+}
+
+/// How many slices the neutral of an array view has ([`neutral_array`]).
+const NEUTRAL_SLICES: u16 = 256;
+
+/// A 1x1 gray texture of [`NEUTRAL_SLICES`] slices, in the place of an array
+/// that is not there yet: a view of one slice reads black past its first
+/// (a load of slice 1 or more is out of the view), and the title's arrays
+/// read other slices than the first (ReTerryDavis/ReVIctory 985d218).
+/// `VICTORY_NEUTRAL_SLICES=0`: the one-slice texture, as before.
+fn neutral_array() -> Option<(&'static ID3D12Resource, u32)> {
+    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_NEUTRAL_SLICES").map_or(true, |v| v.trim() != "0")) {
+        return neutral().map(|t| (t, 1));
+    }
+    TEXTURE.get_or_init(|| neutral_made(NEUTRAL_SLICES)).as_ref().map(|t| (t, u32::from(NEUTRAL_SLICES)))
+}
+
+/// A 1x1 gray texture of `slices` slices, filled and waited for.
+fn neutral_made(slices: u16) -> Option<ID3D12Resource> {
             let host = host()?;
             let device = &host.device;
             let (from, data) = host.upload_buffer(256)?;
@@ -455,7 +475,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                             Width: 1,
                             Height: 1,
-                            DepthOrArraySize: 1,
+                            DepthOrArraySize: slices,
                             MipLevels: 1,
                             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -473,11 +493,6 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                 let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
                 let list: ID3D12GraphicsCommandList =
                     device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&made),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
                     Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -493,7 +508,16 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                 };
-                list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+                // One mip a slice: subresource `slice` is slice `slice`, each
+                // a copy of the same gray texel.
+                for slice in 0..u32::from(slices) {
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&made),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: slice },
+                    };
+                    list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+                }
                 list.Close().ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
@@ -502,8 +526,6 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                 fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
                 Some(made)
             }
-        })
-        .as_ref()
 }
 
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
@@ -538,7 +560,19 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
             return None;
         }
     };
-    let (Some(texture), Some(host)) = (neutral(), host()) else {
+    let (texture, desc) = if dimension == TEXTURE2D_ARRAY {
+        match neutral_array() {
+            Some((texture, slices)) => {
+                let mut desc = desc;
+                desc.Anonymous.Texture2DArray.ArraySize = slices;
+                (Some(texture), desc)
+            }
+            None => (None, desc),
+        }
+    } else {
+        (neutral(), desc)
+    };
+    let (Some(texture), Some(host)) = (texture, host()) else {
         null_for(view, at);
         return None;
     };
@@ -2794,7 +2828,7 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make(&view, self.at(slot)) {
+            if let Some(kept) = make(&view, self.at(slot), self.sampler) {
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -3015,7 +3049,7 @@ impl HostHeap {
                     continue;
                 }
             }
-            let made = make(&view, self.at(f.index));
+            let made = make(&view, self.at(f.index), self.sampler);
             if made.is_none() {
                 SWEPT[3].fetch_add(1, Relaxed);
                 holding_lost(f.heap, f.index, f.key, "the host could not make its view at the swap");
@@ -3197,7 +3231,7 @@ impl HostHeap {
                 due.push(index);
                 continue;
             }
-            let made = view.as_ref().and_then(|view| make(view, self.at(index)));
+            let made = view.as_ref().and_then(|view| make(view, self.at(index), self.sampler));
             if let Some(kept) = made {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "swept");
@@ -3874,7 +3908,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        let kept = make_twinned(view, self.at(index), self.twin(index), self.sampler);
         if kept.is_none() {
             null_for(view, self.at(index));
         }
@@ -3971,7 +4005,7 @@ impl HostHeap {
                     return MakeListed::NotCached(view);
                 }
                 let twin = twinned(&view);
-                let Some(kept) = make_twinned(&view, views.slot(at), Some(views.slot(at + 1))) else {
+                let Some(kept) = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)), false) else {
                     return MakeListed::NotCached(view);
                 };
                 let word = view_stride(&view).unwrap_or(0) | view_kind(&view);
@@ -4869,7 +4903,7 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                make_twinned(&view, self.at(index), self.twin(index), self.sampler)
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
@@ -5885,10 +5919,27 @@ fn constant_twinned(
     true
 }
 
-/// Makes the host descriptor for `view` at `at`: the host resource it
-/// views, or `None` if it cannot.
-fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
-    make_twinned(view, at, None)
+/// Makes the host descriptor for `view` at `at`, a slot of a sampler heap
+/// if `sampler_heap`: the host resource it views, or `None` if it cannot.
+fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, sampler_heap: bool) -> Option<Kept> {
+    make_twinned(view, at, None, sampler_heap)
+}
+
+/// A sampler record the title left in a slot of a view heap (a slot reused
+/// without being written again): making it would write a sampler where the
+/// card reads an image or buffer descriptor (lobomfz/VIctory-xmem #668, from
+/// gamingwithhomie/larp #665, a device removal in the AMD driver). True,
+/// and said, when `view` is one; the caller makes the slot a null view.
+fn sampler_in_view_heap(view: &View, sampler_heap: bool) -> bool {
+    if sampler_heap || !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        return false;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(seen, "skipping a sampler record left in a view heap: a null view in its place");
+    }
+    true
 }
 
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
@@ -5898,7 +5949,11 @@ fn make_twinned(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    sampler_heap: bool,
 ) -> Option<Kept> {
+    if sampler_in_view_heap(view, sampler_heap) {
+        return None;
+    }
     let host = host()?;
     let device = &host.device;
     match view {
@@ -6121,7 +6176,7 @@ fn make_twinned(
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                return make(&view, at, sampler_heap);
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -6843,6 +6898,18 @@ mod tests {
         NEW_PENDING.lock().unwrap().remove(&(other, 2, k2));
     }
 
+    /// A sampler record is never made in a view heap (a null view goes
+    /// there), and is made as ever in a sampler heap; other views pass.
+    #[test]
+    fn sampler_records_are_kept_out_of_view_heaps() {
+        for sampler in [View::Sampler([0; 13]), View::ConsoleSampler([0; 27])] {
+            assert!(sampler_in_view_heap(&sampler, false));
+            assert!(!sampler_in_view_heap(&sampler, true));
+            assert!(make(&sampler, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }, false).is_none());
+        }
+        assert!(!sampler_in_view_heap(&View::Constant(0x1000, 256), false));
+    }
+
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in
     /// `victory-shader` never reads past smaller title sampler heaps.
@@ -7463,7 +7530,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let memory = vec![0u8; 2 << 20];
         let at = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
         for size in [969_472u32, 896_256] {
-            assert!(make(&View::Constant(at, size), heap.cpu(0)).is_some());
+            assert!(make(&View::Constant(at, size), heap.cpu(0), false).is_some());
             assert!(alive(), "a view of {size} bytes");
         }
         // SAFETY: a live upload buffer.
@@ -7671,7 +7738,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
             View::Placed(false, resource, desc)
         };
         let width = |v: &View| {
-            let made = make(v, at).expect("a view").expect("a buffer");
+            let made = make(v, at, false).expect("a view").expect("a buffer");
             // SAFETY: a live buffer.
             unsafe { made.GetDesc() }.Width
         };
@@ -7689,7 +7756,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         desc[6] = 3; // NumElements
         let key = start as usize;
         crate::shadow::register(key, start, 4 * 456);
-        let made = make(&v, at);
+        let made = make(&v, at, false);
         let refreshed = buffer_copy(&v);
         crate::shadow::unregister(key, start);
         let made = made.expect("a view").expect("a buffer");
