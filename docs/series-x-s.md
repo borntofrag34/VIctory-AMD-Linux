@@ -394,3 +394,32 @@ Two more things tried on the translating threads, on the build above, neither ke
   `llvm-profdata`, the system's LLVM 23 does not read LLVM 22's raw profiles; `-Cprofile-use`,
   a build of 3 min 49 s). Runs 981-984 by turns: **59.4 and 56.9 fps against 58.4 and 58.8**,
   p90 53.3 and 51.0 against 52.6 and 53.3; a list call 1.65 us for 1.73. Nothing a run shows.
+
+## The clamps back by default: stray shadows at the boat without them (runs 985-994; 2026-12-06)
+
+Carlos, after a boat run on the build above (run 985): artefacts when the boat is seen, in the
+shot of the two men with a beer. In the film of that run (165 to 180 s) dark smears, shadows of
+nothing there, lie across the seated man and the console for single frames, eleven times in a
+quarter of a second; in other runs across the standing man's face.
+
+`tools/film-jumps.py` in the logs folder counts the frames of a film in which a filled area is
+darker than in both neighbours while those agree. The boat's film, one run a variant by turns,
+twice (runs 987-994), with run 985 and eight films of 2026-12-05 (runs 874-877, 896-899, all with
+clamps):
+
+| | dark patches a film | films with a stray shadow, by eye |
+|---|---|---|
+| as `play-1080p.sh` was (985, 987, 991) | 11, 16, 4 | 3 of 3 |
+| `VICTORY_UNCLAMPED=0` (988, 992) | 4, 3 | 0 of 2 |
+| `VICTORY_SLOT_RUNS=0` (989, 993) | 3, 4 | 2 of 2 |
+| `VICTORY_TSC_CLOCK=0` (990, 994) | 6, 3 | 2 of 2 |
+| 2026-12-05, clamped | 1 to 4 | none (the frames counted, six films looked at) |
+
+(What the clamped films count are jumps of a pose or of the whole picture for one frame, which
+the boat's shots had before: 27 to 44 a film on 2026-12-05, 30 to 49 now; the count alone does
+not tell a film with stray shadows.) The stray shadows are in all 7 films without clamps and in
+none of the 8 looked at with: an execution that reads the
+title's own record draws, in some frames, what the clamped record would not have. Which record,
+and what the clamp changes in it, is not looked at. `VICTORY_UNCLAMPED=1` is out of
+`play-1080p.sh` (it was in from commit d01911136, 04:00, to 08:10); the car park gives back the
+1.7 fps it had from it.

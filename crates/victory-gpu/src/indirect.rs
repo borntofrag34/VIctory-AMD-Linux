@@ -733,9 +733,11 @@ pub(crate) fn open_batch(
 
 /// Whether the executions of one record without a count buffer read the
 /// title's own record where it lies in its host copy, with no clamp
-/// (`VICTORY_UNCLAMPED=1`; off here, on in `scripts/play-1080p.sh` since
-/// 2026-12-06; A/B-able): what the clamp passes cost a frame in the game
-/// (issue #111).
+/// (`VICTORY_UNCLAMPED=1`; off, here and in `scripts/play-1080p.sh`, which
+/// had it on for four hours of 2026-12-06; A/B-able): what the clamp passes
+/// cost a frame in the game (issue #111). With it stray shadows flash for
+/// single frames in the boat's cutscene (runs 985-994,
+/// `docs/series-x-s.md`): some records do need their bound.
 ///
 /// At each point where a batch's pass stood ([`open_batch`]) only its
 /// second wait is recorded ([`open_unclamped`]): the compute passes before
