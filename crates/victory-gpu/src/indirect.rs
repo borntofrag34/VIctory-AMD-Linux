@@ -737,7 +737,12 @@ pub(crate) fn open_batch(
 /// had it on for four hours of 2026-12-06; A/B-able): what the clamp passes
 /// cost a frame in the game (issue #111). With it stray shadows flash for
 /// single frames in the boat's cutscene (runs 985-994,
-/// `docs/series-x-s.md`): some records do need their bound.
+/// `docs/series-x-s.md`). Not for want of a bound: there the clamp changes
+/// no draw and no dispatch record, and the stray shadows stay with any one
+/// kind of record clamped, or with a pass of no job where each pass stood
+/// (runs 995-1008). What keeps the picture is that the executions read
+/// the pass's copy of the record and not the title's buffer; why is not
+/// known.
 ///
 /// At each point where a batch's pass stood ([`open_batch`]) only its
 /// second wait is recorded ([`open_unclamped`]): the compute passes before

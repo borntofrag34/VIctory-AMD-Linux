@@ -423,3 +423,31 @@ title's own record draws, in some frames, what the clamped record would not have
 and what the clamp changes in it, is not looked at. `VICTORY_UNCLAMPED=1` is out of
 `play-1080p.sh` (it was in from commit d01911136, 04:00, to 08:10); the car park gives back the
 1.7 fps it had from it.
+
+## No record needs its bound at the boat; the picture needs the pass's copy (runs 995-1008; 2026-12-06)
+
+Which record needs its bound, to keep the clamp only there. A trial build (not in the tree: the
+patch is `patches/i111-unclamped-kinds-and-check.patch` in the logs folder) let chosen kinds of
+record keep their clamp under `VICTORY_UNCLAMPED=1` (`VICTORY_UNCLAMPED_BUT=<kinds>`), and had the
+card's check of `VICTORY_ORDER_EPOCHS_CHECK=1` count the records the clamp changes. The boat's
+film (165 to 180 s), every frame `film-jumps.py` flags looked at enlarged:
+
+| without clamps, but | runs | films with a stray shadow |
+|---|---|---|
+| mesh dispatch records clamped (`BUT=10`) | 995 | 1 of 1 (a stretched strip across the face, one frame) |
+| draw records clamped (`BUT=0,1`) | 996 | 1 of 1 |
+| dispatch records clamped (`BUT=2`: 210 passes a frame of 248) | 997, 1002, 1005 | 1 of 3 (two frames of run 1002) |
+| the pass's first wait too, compute before compute | 1000, 1003 | 2 of 2 |
+| compute root signature, pipeline and arguments bound anew | 1001, 1004 | 1 of 2 |
+| a pass of no job where each pass stood, and bound anew | 1006-1008 | 2 of 3 |
+
+In a clamped run with the check on every record (runs 998-999: 1,700 to 5,800 records a frame
+compared) the clamp changes no draw record and no dispatch record in the whole run, and no
+record differs between its pass and its execution but mesh dispatch records, `(n, 0, 0)` made
+`(n, 1, 1)` (`VICTORY_MESH_ONE_DIM`); the budget emptied none (0.00 a frame, run 988). So no bound
+is at work there, no kind of record carries the fault alone, and the pass's waits, its rebinding
+and its mere presence do not keep the picture: what does is that the execution reads the pass's
+copy of the record and not the title's buffer. Why (the card's own check reads the same words in
+both through a shader) is not known. Nothing of the 1.7 fps is had back this way; a copy cheaper
+than a compute pass is the lead left, not tried. One film a variant is little for a fault that
+shows in one to several frames a run: the rows of one run say "not enough alone", not how often.
