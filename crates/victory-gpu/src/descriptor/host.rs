@@ -4778,6 +4778,11 @@ impl HostHeap {
         Some(view)
     }
 
+    /// Whether slot `index` shows the view of record `(entry, generation)`.
+    pub(crate) fn shows_record(&self, index: u32, entry: u32, generation: u32) -> bool {
+        self.made.get(index) == Some(u64::from(generation) << 32 | u64::from(entry))
+    }
+
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
     /// would find before it did nothing for one that holds no view.
     pub(crate) fn shows_none(&self, index: u32) -> bool {
