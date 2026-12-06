@@ -487,3 +487,17 @@ none where sampled.) So the fault was there the day before, with the clamps, and
 with the run (as the boat's decorations of issue 77 do). Nothing here says the clamps change how
 often. The stray shadow on the faces is likely that triangle's (not shown). `VICTORY_UNCLAMPED=1`
 is back in `play-1080p.sh` at Carlos's word. The lead: none of the four balanced films has it.
+
+Balanced against quality by turns, three runs a side (runs 1010-1015, `VICTORY_FSR_4K`, the
+driver's FSR, clamps off), the same count over the title shot:
+
+| | frames with a patch | fps of the median frame, 65 to 185 s |
+|---|---|---|
+| balanced (1010, 1012, 1014) | 0, 0, 0 | 49.8, 53.8, 53.2 |
+| quality (1011, 1013, 1015) | 17, 2, 22 | 42.7, 51.3, 51.3 |
+
+With the day before's, 7 balanced films of 7 without the triangle and 17 quality films of 18
+with it (run 990 has none). By eye: every second frame of run 1010's title shot and every frame
+of the drinking shot of runs 1010 and 1012 are clean, the face's patch too. Why the size drawn
+at decides it is not known; `VICTORY_FSR_4K=native` (what `play-1080p.sh` asks for when the line
+names none) is not filmed, nor another scene.
