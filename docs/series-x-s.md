@@ -382,3 +382,15 @@ Also tried: the gap below which two ranges are asked of the write watch together
 (`VICTORY_ASK_GAP_KB` 1024 and 256 for 8192, runs 967-968): 370 and 417 kernel askings a frame
 for 282, over 1.6 GB for 1.9, 2.7 ms for 2.3. An asking costs about 4 us and 0.6 us a MiB:
 8 MiB is where the two meet. Left.
+
+Two more things tried on the translating threads, on the build above, neither kept:
+
+- More of them (`VICTORY_THIN_THREADS=12` and `10` against 8 by turns, `VICTORY_THIN_FEWER`,
+  runs 978-979): 8 are the faster, 58.7 -> 59.5 fps and 56.7 -> 57.1 in the mean (-0.11 +- 0.04
+  and -0.12 +- 0.03 ms a frame), the p90 52.5 -> 54.5 and 50.9 -> 52.4. As in town
+  (`docs/linux-wine.md`, runs 314-324).
+- A profile-guided build (`-Cprofile-generate`, the counts cleared 55 s into a car-park run and
+  written at 120 s by a call of ours, since a run is ended from outside; merged with rustup's
+  `llvm-profdata`, the system's LLVM 23 does not read LLVM 22's raw profiles; `-Cprofile-use`,
+  a build of 3 min 49 s). Runs 981-984 by turns: **59.4 and 56.9 fps against 58.4 and 58.8**,
+  p90 53.3 and 51.0 against 52.6 and 53.3; a list call 1.65 us for 1.73. Nothing a run shows.
