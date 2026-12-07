@@ -47,16 +47,24 @@ pub(crate) struct Rec {
     list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
     held: Mutex<Held>,
+    /// Since the list was opened: a barrier was recorded into it (or asked
+    /// for), or something else that orders or counts with no work of its
+    /// own ([`Rec::must_run`]): the list goes to the card even when it holds
+    /// no work (`host::skip_empty_lists`).
+    ordered: AtomicBool,
 }
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
         let list7 = windows::core::Interface::cast::<ID3D12GraphicsCommandList7>(&list).ok();
-        Self { list, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+        Self { list, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())), ordered: AtomicBool::new(false) }
     }
 
     /// The cached `ID3D12GraphicsCommandList7`, with held barriers flushed first.
     pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        // (Its uses are the newer kind of barrier and the depth bounds: the
+        // list runs.)
+        self.must_run();
         if self.any.load(Relaxed) {
             self.flush();
         }
@@ -71,6 +79,7 @@ impl Rec {
         if barriers.is_empty() {
             return;
         }
+        self.must_run();
         if !on() {
             // (What was held while it was on goes first.)
             if self.any.load(Relaxed) {
@@ -94,6 +103,24 @@ impl Rec {
         held.0.extend(barriers.iter().map(|b| unsafe { std::ptr::read(b) }));
         STATS[0].fetch_add(1, Relaxed);
         self.any.store(true, Relaxed);
+    }
+
+    /// Something that orders or counts was recorded: the list goes to the
+    /// card even when it holds no work.
+    pub(crate) fn must_run(&self) {
+        if !self.ordered.load(Relaxed) {
+            self.ordered.store(true, Relaxed);
+        }
+    }
+
+    /// See [`Rec::must_run`].
+    pub(crate) fn ordered(&self) -> bool {
+        self.ordered.load(Relaxed)
+    }
+
+    /// The list was reset: nothing is recorded in it.
+    pub(crate) fn opened(&self) {
+        self.ordered.store(false, Relaxed);
     }
 
     /// What is held goes to the list, in one call.

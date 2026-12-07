@@ -3715,6 +3715,16 @@ The change stays within the runs' own noise. A dark room seen when the camera tu
 (`a_32_bit_wait_compares_the_value_through_its_mask`, `an_idle_window_the_card_wrote_stays_while_its_memory_is_there`).
 All five merged on, under the rule for neutral changes.
 
+### Title lists with nothing for the card left out of their submission: `VICTORY_SKIP_EMPTY_LISTS` (issue #116, runs 1091-1093, 2026-12-07)
+
+ReVictory-RDNA3 f4643bdc with its follow-up 7fa3d9b9 (larp generation, re-done by hand): on Windows, on someone else's RX 7900 XTX, ~190 lists a frame with no work were left out, and the ~6 µs gaps between them gave +6.5 % fps. Here, a title list sent ahead is left out of `ExecuteCommandLists` when `HostList::untouched()` is true and no barrier was recorded into it. `rec::Rec`, which every host list goes through, notes each `barriers()` call and each `list7()` use (the newer kind of barrier, depth bounds); `Host::execute`, `execute_own` (the present's copy) and the unclamped wait mark their lists; our steps' list always goes; a part left with no list gets no queue call. Off with `VICTORY_GPU_TIMING`. A diagnostics line counts the lists a frame.
+
+- **Count** (car park): ~307 lists a frame, 118-125 with no work, 40-46 of them with no barrier either; the rest carry the title's buffer barrier (a global barrier), which must run.
+- **Frame** (run 1091, `VICTORY_AB=10`, 24 phases, ~4,400 frames a side): median +0.02 ms (se 0.16), neighbouring pairs -0.05 ms (se 0.05); 61.0 -> 61.5 fps mean, p90 low 54.9 -> 55.6: neutral. An empty command buffer costs next to nothing under vkd3d-proton.
+- **Picture**: pause menu opened and closed at the car park, filmed (run 1092): it moves, no freeze of 2 s or more (ffmpeg `freezedetect`); boat interview (run 1093): clean, 0 errors.
+
+Merged as neutral (the mechanism acts, no cost, clean picture, `=0` kept). `VICTORY_SKIP_EMPTY_LISTS=0` sends every list.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):

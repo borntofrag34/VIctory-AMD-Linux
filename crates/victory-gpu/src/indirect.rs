@@ -774,6 +774,7 @@ pub(crate) static UNCLAMPED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// every compute pass recorded before, for the executions after it.
 pub(crate) fn open_unclamped(list: &HostList) {
     UNCLAMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    list.must_run();
     let l7 = if narrow() { list.list.list7() } else { None };
     // SAFETY: an open list; neither barrier names a resource.
     unsafe {

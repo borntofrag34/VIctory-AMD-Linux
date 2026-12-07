@@ -4410,6 +4410,28 @@ fn parts_one_call() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PARTS_ONE_CALL").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_SKIP_EMPTY_LISTS` (on; `=0` off; A/B-able): a title list sent
+/// ahead is left out of its submission when nothing recorded since it was
+/// opened does work ([`HostList::untouched`]) and no barrier nor anything
+/// else that orders or counts was recorded ([`HostList::must_run`]: the
+/// title's buffer barriers and barrier groups, the layer's waits, any
+/// barrier through [`rec::Rec`]). D3D12 lists start from no state, so the
+/// card runs the same work without the list's start and end
+/// (ReVictory-RDNA3 f4643bdc and 7fa3d9b9, on Windows: ~190 lists a frame,
+/// 6 µs each, on an RX 7900 XTX). Always off with `VICTORY_GPU_TIMING`.
+fn skip_empty_lists() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if timing() {
+        return false;
+    }
+    crate::toggled!("VICTORY_SKIP_EMPTY_LISTS")
+}
+
+/// Since the last frame-rate line, of title lists sent ahead: those with no
+/// work ([`HostList::untouched`]), those of them with no barrier either, and
+/// those left out ([`skip_empty_lists`]).
+static EMPTY_LISTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Since the last frame-rate line, of submissions sent ahead: the calls to
 /// the queue, the lists in them, and the waits for all work recorded where
 /// a call began before ([`parts_one_call`]).
@@ -6887,6 +6909,9 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
+        // (Lists of ours record copies and barriers straight into the list:
+        // they always run, `skip_empty_lists`.)
+        runs.iter().for_each(|list| list.must_run());
         let _ = self.submit(runs, &[], false);
     }
 
@@ -6995,6 +7020,10 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
+        // The present's copy and its barriers are recorded straight into
+        // the list, unseen by `HostList::untouched`: it runs
+        // (ReVictory-RDNA3 7fa3d9b9: without this the picture froze).
+        list.must_run();
         let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
             return 0;
         };
@@ -7481,6 +7510,19 @@ impl Host {
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
             }
+            // A title list with nothing for the card stays out
+            // (`skip_empty_lists`); our steps' list always goes.
+            let ours = own.as_ref().is_some_and(|own| std::ptr::eq(own.list(), *list));
+            if late && !ours && list.untouched() {
+                EMPTY_LISTS[0].fetch_add(1, Ordering::Relaxed);
+                if !list.list.ordered() {
+                    EMPTY_LISTS[1].fetch_add(1, Ordering::Relaxed);
+                    if skip_empty_lists() {
+                        EMPTY_LISTS[2].fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+            }
             #[cfg(feature = "diagnostics")]
             marks.push((
                 lists.len(),
@@ -7596,7 +7638,10 @@ impl Host {
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                    // (A part whose lists were all left out has no call.)
+                    if to > from {
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                    }
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
@@ -8292,6 +8337,7 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        self.list.opened();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -8887,6 +8933,13 @@ impl HostList {
         }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Something that orders or counts with no work of its own was
+    /// recorded: the list goes to the card even when [`HostList::untouched`]
+    /// ([`skip_empty_lists`]).
+    pub(crate) fn must_run(&self) {
+        self.list.must_run();
     }
 
     /// Notes an indirect execution, while device-removed data is kept
@@ -11764,6 +11817,14 @@ impl Meter {
                         "submissions sent ahead per frame: {calls:.1} calls to the queue for {lists:.0} lists, {waits:.1} waits for all \
                          work where a call began before (VICTORY_PARTS_ONE_CALL=0: a call for each joined part; now {})",
                         if parts_one_call() { "on" } else { "off" }
+                    );
+                }
+                let [empty, unordered, left_out] = [0, 1, 2].map(|i| EMPTY_LISTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                if empty > 0.0 {
+                    tracing::info!(
+                        "title lists sent ahead per frame with no work: {empty:.1}, {unordered:.1} of them with no barrier either, \
+                         {left_out:.1} left out of their submission (VICTORY_SKIP_EMPTY_LISTS=0: none; now {})",
+                        if skip_empty_lists() { "on" } else { "off" }
                     );
                 }
             }
