@@ -387,15 +387,65 @@ pub const ASSERT_EXIT: Site = Site {
 /// As [`apply_asked`].
 #[cfg(windows)]
 pub unsafe fn apply_always(base: usize, size: usize) {
-    if std::env::var_os("VICTORY_ASSERT_NOP").is_some_and(|v| v == "0") {
+    if std::env::var_os("VICTORY_ASSERT_NOP").is_none_or(|v| v != "0") {
+        let mut code = ASSERT_EXIT.bytes.to_vec();
+        code[6] = 0x90;
+        // SAFETY: the caller's promise.
+        let done = unsafe { write(base, size, &ASSERT_EXIT, &code) };
+        tracing::info!(site = "0x4dcbc9d", ?done, "title assertion made a nop (VICTORY_ASSERT_NOP)");
+    }
+    if std::env::var_os("VICTORY_AUDIO_MIX_UNLOCK").is_some_and(|v| v == "0") {
+        tracing::info!(site = "0x5267747", "audio mix: early return left as the title has it (VICTORY_AUDIO_MIX_UNLOCK=0)");
         return;
     }
-    let mut code = ASSERT_EXIT.bytes.to_vec();
-    code[6] = 0x90;
     // SAFETY: the caller's promise.
-    let done = unsafe { write(base, size, &ASSERT_EXIT, &code) };
-    tracing::info!(site = "0x4dcbc9d", ?done, "title assertion made a nop (VICTORY_ASSERT_NOP)");
+    let done = unsafe {
+        match matches(base, size, &AUDIO_MIX_EXIT) {
+            Patched::Done => write(base, size, &AUDIO_MIX_EARLY_RETURN, &AUDIO_MIX_UNLOCK_CODE),
+            other => other,
+        }
+    };
+    tracing::info!(
+        site = "0x5267747",
+        ?done,
+        "audio mix: the early return gives the stream lock back (VICTORY_AUDIO_MIX_UNLOCK)"
+    );
 }
+
+/// The title's audio mix (`aud_mix_output_streams_q`, +0x5267720) takes the
+/// stream manager's lock and, when the manager has no output stream
+/// (`cmp dword [rdi+52Ch], 0`), returns at once by this `je` without giving it
+/// back. That happens when the title could not open the default playback
+/// device: the audio thread then waits for the lock forever, the effect command
+/// buffers fill, and the title stops at the `int3` of +0x4dcbc9d about 15 s in
+/// (the assertion [`ASSERT_EXIT`] only hides). The `je` is pointed at the
+/// function's own exit that releases the lock ([`AUDIO_MIX_EXIT`]), whose
+/// frame and epilogue are the same but for the unlock (iceboerg00/larp-amd
+/// 434b085b, from gamingwithhomie/larp PR #211; issue #109). Preventive: seen
+/// on one Windows PC, never here. `VICTORY_AUDIO_MIX_UNLOCK=0` leaves it.
+pub const AUDIO_MIX_EARLY_RETURN: Site = Site {
+    at: 0x5267747,
+    what: "audio mix's early return without an output stream",
+    bytes: &[0x0f, 0x84, 0xae, 0x05, 0x00, 0x00], // je +0x5267cfb (epilogue, no unlock)
+};
+
+/// The audio mix's unlocking exit: `mov rcx, rdi`, the epilogue,
+/// `vzeroupper`, `jmp +0x4d9dab0` (the lock's release). Checked whole before
+/// [`AUDIO_MIX_EARLY_RETURN`] is pointed at it.
+pub const AUDIO_MIX_EXIT: Site = Site {
+    at: 0x5267c7f,
+    what: "audio mix's unlocking exit",
+    bytes: &[
+        0x48, 0x89, 0xf9, // mov rcx, rdi
+        0x48, 0x81, 0xc4, 0x68, 0x04, 0x00, 0x00, // add rsp, 468h
+        0x5b, 0x5d, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, // pop rbx .. r15
+        0xc5, 0xf8, 0x77, // vzeroupper
+        0xe9, 0x13, 0x5e, 0xb3, 0xff, // jmp +0x4d9dab0
+    ],
+};
+
+/// `je +0x5267c7f`: the early return taken to [`AUDIO_MIX_EXIT`].
+pub const AUDIO_MIX_UNLOCK_CODE: [u8; 6] = [0x0f, 0x84, 0x32, 0x05, 0x00, 0x00];
 
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output.
@@ -487,6 +537,27 @@ unsafe fn apply(base: usize, size: usize, scale_and_upscaler: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where a `rel32` branch of `len` bytes at `at` lands.
+    fn lands(at: usize, len: usize, code: &[u8]) -> usize {
+        let rel = i32::from_le_bytes(code[len - 4..len].try_into().unwrap());
+        (at as i64 + len as i64 + i64::from(rel)) as usize
+    }
+
+    #[test]
+    fn the_audio_mix_early_return_goes_to_the_unlocking_exit() {
+        let at = AUDIO_MIX_EARLY_RETURN.at;
+        // The title's je goes to the epilogue that skips the unlock...
+        assert_eq!(lands(at, 6, AUDIO_MIX_EARLY_RETURN.bytes), 0x5267cfb);
+        // ...ours to the exit that releases the lock, as long a je.
+        assert_eq!(AUDIO_MIX_UNLOCK_CODE[..2], AUDIO_MIX_EARLY_RETURN.bytes[..2]);
+        assert_eq!(AUDIO_MIX_UNLOCK_CODE.len(), AUDIO_MIX_EARLY_RETURN.bytes.len());
+        assert_eq!(lands(at, 6, &AUDIO_MIX_UNLOCK_CODE), AUDIO_MIX_EXIT.at);
+        // That exit ends in the jump to the lock's release (+0x4d9dab0).
+        let exit = AUDIO_MIX_EXIT.bytes;
+        assert_eq!(exit[exit.len() - 5], 0xe9);
+        assert_eq!(lands(AUDIO_MIX_EXIT.at + exit.len() - 5, 5, &exit[exit.len() - 5..]), 0x4d9dab0);
+    }
 
     #[test]
     fn switches_parse() {
