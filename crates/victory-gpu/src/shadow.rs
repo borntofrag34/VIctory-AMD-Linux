@@ -772,6 +772,22 @@ fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Windows outside buffers made since the start, by where they went: in
+/// place, mapped on the card, on the card with a CPU's side, in PC memory
+/// only (what shaders read over the bus); a count and bytes each.
+static WINDOW_PLACES: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+
+fn window_placed(place: usize, len: u64) {
+    WINDOW_PLACES[place][0].fetch_add(1, Ordering::Relaxed);
+    WINDOW_PLACES[place][1].fetch_add(len, Ordering::Relaxed);
+}
+
+/// For the memory line: [`WINDOW_PLACES`].
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_places() -> [[u64; 2]; 4] {
+    WINDOW_PLACES.each_ref().map(|p| [p[0].load(Ordering::Relaxed), p[1].load(Ordering::Relaxed)])
+}
+
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -6673,6 +6689,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        window_placed(0, len);
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
@@ -6685,6 +6702,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
+        window_placed(1, len);
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
@@ -6720,6 +6738,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
     );
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    window_placed(if card.is_some() { 2 } else { 3 }, len);
     shadow.card = card;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {

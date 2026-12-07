@@ -3856,6 +3856,30 @@ In the repository:
 - At the car park, the last capture of preset B looks the same as the base. The view is short there: what `LOD_SCALE=0.35` (382 m instead of 1,000 m) and `SMALL_CULL=2.5` take away is in the distance and in small objects. **Not judged:** driving in town, distant pop-in.
 - Everything stays off by default. A preset goes into `play-1080p.sh` only once Carlos has judged it by eye.
 
+### Windows read over the bus: `VICTORY_CARD_WINDOWS_MB`, and narrow barriers again (issue #112 points 2-3, runs 1094-1112, 2026-12-07)
+
+The memory line now says where the windows outside buffers went since the start: `windows made since the start: N MB in place, N MB mapped on the card, N MB on the card, N MB in PC memory alone`. With `play-1080p.sh`'s line, `VICTORY_WINDOWS_BAR_MB=4096` fills up, and many windows stay in PC memory alone. Shaders read those over the bus at every draw:
+- at the car park, 806-872 windows (4.0-4.2 GB) in PC memory alone against ~1,000 (4.1-4.5 GB) mapped on the card;
+- at the boat save, 2,370-2,545 windows (11.8-12.6 GB) in PC memory alone.
+
+**Step 0: `VICTORY_CARD_WINDOWS_MB=2048` against 0** (the play line otherwise; same exe; by turns; mean fps from 55 s at the car park and from 65 s at the boat save).
+
+| Scene | Runs | 0 | 2048 |
+|---|---|---|---|
+| Car park | 1096-1103 | 58.6 / 59.0 / 57.1 / 56.9 fps, mean 57.9, p90 low 55.7 | 59.0 / 60.2 / 57.9 / 57.4 fps, mean 58.6, p90 low 55.3 |
+| Boat save | 1106-1111 | 61.6 / 62.1 fps (run 1106, 55.0, first of the batch and cold, left out) | 61.8 / 62.7 / 63.2 fps |
+
+- With 2048, 357-379 windows (2.0 GB) go to the card at the car park, and 410-476 (2.0-2.2 GB) at the boat save. That leaves 411-509 at the car park and 1,923-2,158 at the boat save in PC memory alone.
+- The card's time does not move. Car park, `VICTORY_GPU_TIMING=1`, run 1104 (0) against run 1105 (2048): the lists take 52.9-53.4 ms a frame against 52.9-54.3, and the title's lists 42.5-43.0 against 42.5-43.8.
+- The ~1 fps lead stays within the spread between runs (sd 1.1-1.2 at the car park), and the card's time shows nothing behind it. The window copies' reads over the bus are not what limits the card here.
+- `VICTORY_CARD_WINDOWS_MB` stays at 0. xmem PR 611's per-buffer copy (streamed geometry copied once to the card) is not ported: the issue asked for it only if the card's time went down.
+
+**Point 3: `VICTORY_NARROW_BARRIERS` where the card is the limit.** Run 1112, car park, 300 s, `VICTORY_AB=10,VICTORY_NARROW_BARRIERS`:
+- 59.6 fps without, 59.8 with; p90 low 54.2 against 54.3;
+- fitted on draws: -0.02 ms (se 0.09); 22 pairs: +0.01 ms (se 0.03).
+
+It is neutral now, where the card is the limit, as it was in runs 53/55 where the processor was. It stays off.
+
 ### The ambient light's compute passes rewritten for the card (issue #96 point 6, runs 831-832, 2026-12-04)
 
 From Androtim/MiniVI `001702fc` (the `ambient.rs` half only; its `card_steps.rs` half is left out).
