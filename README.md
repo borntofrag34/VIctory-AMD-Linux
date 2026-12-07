@@ -1,6 +1,55 @@
 # VIctory on AMD Radeon, on Linux (Proton/Wine)
 
+## Performance today (2026-12-07)
+
+One PC: Radeon RX 7900 GRE 16 GB, Ryzen 9 9900X, 46 GB RAM, CachyOS (kernel 7.3.7), Mesa 26.3.1
+(RADV), Proton Experimental, vkd3d-proton. Series X profile, ray tracing off, a 1920x1080
+picture: `scripts/play-1080p.sh` as it is on this branch, with the frame limit lifted
+(`VICTORY_FRAME_INTERVAL_MS=8.333`, see below).
+
+| Scene | Average | p90 low | Worst second | Card busy |
+|---|---|---|---|---|
+| Café and police cutscene | **65 fps** | 48 | 46 | 91 % |
+| Lucia's interview (cutscene) | **95 fps** | 82 | 49 | 98 % |
+| The pool (a crowded outdoor shot) | **33 fps** | 24 | 24 | 72 % |
+| Jason's boat (cutscene) | **55 fps** | 46 | 45 | 95 % |
+| That whole run, 30 to 195 s | **73 fps** | 50 | 23 | |
+| Free roam, standing in a town car park | **65 to 68 fps** | 58 to 60 | | 94 % |
+
+"p90 low" is the frame rate of the slowest tenth of the frames; "worst second" the fewest
+frames shown in one second. The cutscenes are the mean of six runs of 200 s from our save in
+Jason's first mission (runs 1175-1190, three and three, each scene the same seconds of every
+run; the runs differ by 0.2 to 0.5 fps, 2 fps in the boat scene); the car park is a save
+another player shared, two runs (1173, 1183). No crash and no card reset in the 69 runs of
+that day.
+
+What these figures are, and are not:
+
+- **The script limits the title to 60 fps** (`VICTORY_FRAME_INTERVAL_MS=16.667`, its default):
+  as launched without a setting, the interview and the café stop at 60. The table is with
+  `scripts/play-1080p.sh VICTORY_FRAME_INTERVAL_MS=8.333`, and MangoHud's own limit lifted if
+  its config has one (`MANGOHUD_CONFIG=read_cfg,fps_limit=0`).
+- **The picture is upscaled**: the title draws 1129x635 and the AMD driver's FSR (its "4.1.2"
+  provider, `balanced`) makes 1920x1080 of it. Proton's own FSR 4.1.1, which runs FSR 4's
+  network, costs about 5 ms a frame more at 4K (42.8 -> 35.7 fps, 2026-12-05).
+- **The detail is reduced**: two shadow cascades, low shadows, a level-of-detail scale of 0.35
+  and small objects culled (`VICTORY_SHADOW_CASCADES=2 VICTORY_LOD_SCALE=0.35
+  VICTORY_LOW_SHADOWS=low VICTORY_SMALL_CULL=2.5`, worth 58 -> 64 fps in the car park).
+- **Who sets the pace**: the card in the interview and on the boat, our own processor side at
+  the pool (the thread that submits the title's work to the card), both at the café.
+- **Memory**: 11.2 to 12.9 GB of the card's 16 GB in use; the process holds about 16 GB of RAM.
+- **Not measured with these settings**: driving through town (about 30 fps driven and 43 to 45
+  standing in a street on 2026-12-04, before the detail was reduced), a long session, 4K
+  output (32 fps in town and on the boat at 3840x2160 from 2560x1440 on 2026-12-01, below),
+  ray tracing, another card.
+
+The runs, the tools and what was tried are in [docs/series-x-s.md](docs/series-x-s.md) and
+[docs/linux-wine.md](docs/linux-wine.md).
+
 ## Playability report: Linux, branch `linux-wine` (2026-11-28)
+
+(As played that day, at about 30 fps; the frame rates above are the current ones.)
+
 
 **Played, on Linux under Proton, through Lucia's prison prologue and into Jason's first
 mission (driving the boat after the plane), with a controlled character, at about 30 fps
@@ -233,7 +282,8 @@ The same `victory.exe` runs under Wine with vkd3d-proton, started by
 Wine 11, kernel 7.3), Series X profile, ray tracing off, in the title's first
 scene: 2.3 frames a second before this work, 21 at 3840x2160, and 36 to 37 with
 `scripts/play-1080p.sh` (the title rendering at 1920x1080, renderer patches 1,
-2 and 5, the title let above its 30 frames a second). Everything that is
+2 and 5, the title let above its 30 frames a second) on 2026-11-28; since then
+33 to 95 by scene, in "Performance today" at the top. Everything that is
 Wine's alone is behind `on_wine()` or a switch and leaves Windows as it was.
 
 You need a Vulkan driver with mesh shaders, Proton (its Wine, vkd3d-proton and
