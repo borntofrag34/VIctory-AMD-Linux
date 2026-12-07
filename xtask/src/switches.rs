@@ -13,6 +13,12 @@ use std::collections::BTreeSet;
 /// so it names many switches no source here reads, by design.
 const NOTEBOOK: &str = "docs/linux-wine.md";
 
+/// Trial switches other documents name while saying they are not in the
+/// tree (a patch kept outside the repository, or a trial not kept): issue
+/// #111's `VICTORY_UNCLAMPED_BUT` and #60's `VICTORY_BUFFER_VIEW_ONCE`, both
+/// in `docs/series-x-s.md`.
+const HELD: &[&str] = &["VICTORY_BUFFER_VIEW_ONCE", "VICTORY_UNCLAMPED_BUT"];
+
 /// Whether a script of the repository (`.sh`, `.ps1`, `.py`) names `name`
 /// as a whole word: the launch scripts read some switches themselves
 /// (`VICTORY_SCREEN` in `scripts/play.sh`).
@@ -87,7 +93,7 @@ fn documented_switches_are_read() {
         .collect();
     let dead: Vec<&str> = unread(&documented, &sources)
         .into_iter()
-        .filter(|name| !in_scripts(name, &scripts))
+        .filter(|name| !in_scripts(name, &scripts) && !HELD.contains(name))
         .collect();
     let report: Vec<String> = dead
         .iter()
