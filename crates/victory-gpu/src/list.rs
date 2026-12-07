@@ -2242,13 +2242,15 @@ pub(crate) fn take_counts() -> (u64, u64) {
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
-/// the 32 or 64 bits at `address` compare as asked with `reference`.
+/// the 32 or 64 bits at `address` compare as asked with `reference`, a
+/// 32-bit value taken through its `mask` first.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ValueWait {
     address: u64,
     comparison: u32,
     reference: u64,
     wide: bool,
+    mask: u32,
 }
 
 impl ValueWait {
@@ -2313,7 +2315,7 @@ impl ValueWait {
         let (value, reference) = if self.wide {
             (value, self.reference)
         } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
+            (u64::from(value as u32 & self.mask), self.reference & 0xFFFF_FFFF)
         };
         match self.comparison {
             1 => false,
@@ -2372,12 +2374,13 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool, mask: u32) {
     let wait = ValueWait {
         address,
         comparison,
         reference,
         wide,
+        mask,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
@@ -2386,6 +2389,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             comparison,
             reference,
             wide,
+            mask = format_args!("{mask:#x}"),
             met = wait.met(),
             "a list waits for a memory value"
         );
@@ -2394,7 +2398,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     if let Some(host) = host_list(this) {
         crate::capture::op(std::ptr::from_ref(host) as usize, || {
             format!(
-                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} wide {wide} met {}",
+                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} wide {wide} mask {mask:#x} met {}",
                 wait.met()
             )
         });
@@ -2414,11 +2418,23 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+/// `Wait32BitValueX(address, comparison, reference, mask, flags)`: the
+/// value read is taken through `mask` before it is compared (larp PR 259).
+/// Waits whose mask is not all ones are counted in the log
+/// (`a 32-bit wait with a mask`). `VICTORY_WAIT_MASK=0` leaves the mask out.
+extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64, mask: u32, _flags: u32) {
+    let mask = if crate::toggled!("VICTORY_WAIT_MASK") { mask } else { u32::MAX };
+    if mask != u32::MAX {
+        static MASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = MASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(n, mask = format_args!("{mask:#x}"), "a 32-bit wait with a mask");
+        }
+    }
+    wait_for(this, address, comparison, reference, false, mask);
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+    wait_for(this, address, comparison, reference, true, u32::MAX);
 }
 
 /// The title's barrier groups read as the PC's structures: a group of 16
@@ -2953,6 +2969,21 @@ mod tests {
             levels,
             volume: false,
         }
+    }
+
+    #[test]
+    fn a_32_bit_wait_compares_the_value_through_its_mask() {
+        let wait = |comparison, reference, mask| ValueWait { address: 0, comparison, reference, wide: false, mask };
+        // Equal through the mask, not in full.
+        assert!(wait(3, 0x5, 0xff).holds_for(0xab05));
+        assert!(!wait(3, 0x5, u32::MAX).holds_for(0xab05));
+        // Greater or equal on the masked bits only.
+        assert!(!wait(7, 0x10, 0x0f).holds_for(0xff));
+        // The upper half of the word read is never part of a 32-bit wait.
+        assert!(wait(3, 0x1, u32::MAX).holds_for(0x7_0000_0001));
+        // A 64-bit wait has no mask.
+        let wide = ValueWait { address: 0, comparison: 3, reference: 0x7_0000_0001, wide: true, mask: 0xff };
+        assert!(wide.holds_for(0x7_0000_0001));
     }
 
     #[test]

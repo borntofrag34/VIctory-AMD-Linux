@@ -3483,7 +3483,27 @@ impl State {
         };
         let image = entry(ResourceType::Uav, at);
         let depth = match role {
-            Role::Resolve => entry(ResourceType::Srv, DEPTH),
+            Role::Resolve => {
+                use crate::ambient::{DEPTH_FORMATS, STENCIL};
+                let format = |at| self.table_view_format(t, at);
+                once!(
+                    stencil_slot = ?format(STENCIL),
+                    depth_slot = ?format(DEPTH),
+                    "the indirect light's resolve: view formats at (0, 464) and (0, 688)"
+                );
+                if crate::toggled!("VICTORY_AMBIENT_DEPTH_PLANE") {
+                    // Only a view of the depth plane: another view (the
+                    // stencil's) read as depth places every point wrong.
+                    let found = format(DEPTH);
+                    if found.is_some_and(|f| !DEPTH_FORMATS.contains(&f)) {
+                        once!(format = ?found, "no stand-in for the indirect light: the depth slot holds another view");
+                        return false;
+                    }
+                    entry(ResourceType::Srv, DEPTH)
+                } else {
+                    entry(ResourceType::Srv, STENCIL)
+                }
+            }
             Role::Miss => entry(ResourceType::Srv, MISS_DEPTH),
             Role::Radiance | Role::Air | Role::Alpha => image,
         };
@@ -3593,6 +3613,22 @@ impl State {
     /// (root parameter, dwords into the table): its texture's or buffer's
     /// description and its place in the bound view heap. Tables made afresh
     /// for the draw are found where they were made (`ambient_tables`).
+    /// The format of the shader-resource view a compute shader of the bound
+    /// pipeline reads through a table at (root parameter, dwords into the
+    /// table), if the title gave it a description of its own.
+    fn table_view_format(&self, t: &crate::pipeline::Translated, (slot, offset): (u8, u32)) -> Option<u32> {
+        t.used.iter().find(|u| {
+            u.kind == ResourceType::Srv && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+        })?;
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return None;
+        };
+        match crate::descriptor::view(table + u64::from(offset) * 4)? {
+            View::Shader(_, Some(desc)) => Some(desc[0]),
+            _ => None,
+        }
+    }
+
     fn table_view(
         &self,
         t: &crate::pipeline::Translated,
@@ -4334,6 +4370,12 @@ impl State {
             // dynamic-slot resources directly on this list's `kept_dynamic`.
             let table_batch = crate::descriptor::host::copies_begin(recording);
             let mut list_epoch = list.epoch();
+            // A record the draw reads that is not written yet, or is being
+            // rewritten (a streaming burst mid-table): the table is not kept
+            // as made, so the next draw makes its entries again from the
+            // records as they are then (KaynVI 45f70fb0, a 0xc0000005 after
+            // this warning; VICTORY_FORGET_VIEWLESS=0 keeps it).
+            let mut forget = false;
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for (k, used) in group.snapshot_slots(n) {
@@ -4349,6 +4391,7 @@ impl State {
                     host.make_null(index);
                     if used.is_some() {
                         once!(slot, "a table entry without a view");
+                        forget = true;
                     }
                     continue;
                 }
@@ -4483,11 +4526,15 @@ impl State {
                         host.make_null(index);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
+                            forget = true;
                         }
                     }
                 }
             }
             table_batch.finish_into(&mut self.kept_dynamic);
+            if forget && crate::toggled!("VICTORY_FORGET_VIEWLESS") {
+                self.fresh_tables.remove(&key);
+            }
             made.push((slot, first * 32));
         }
         made

@@ -3416,6 +3416,21 @@ mod stale_tests {
 /// bytes.
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Idle windows the last sweep kept because the card holds what shaders
+/// wrote in them ([`held_for_the_card`]), and their bytes.
+static KEPT_FOR_CARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether an idle window must stay: shaders wrote ranges of it that only
+/// the copy holds (`VICTORY_WC_NO_BACK`: nothing goes back to title memory),
+/// and its title memory is still there. Made again from title memory it
+/// would lose those writes. Once the title lets the memory go it may go too.
+/// (ReVictory-RDNA3 a131f17, from ReVIctory 627da77; there on shader writes
+/// or card-only copies, here on the ranges the card owns, which are what is
+/// lost.) `VICTORY_KEEP_CARD_OWNED=0` lets them go as before.
+fn held_for_the_card(owned: bool, committed: impl FnOnce() -> bool) -> bool {
+    owned && crate::toggled!("VICTORY_KEEP_CARD_OWNED") && committed()
+}
+
 /// For the memory line: the windows let go since the start and their
 /// bytes, and of the bytes of the windows alive, how many lie between the
 /// lowest and the highest address ever asked for in each.
@@ -3433,6 +3448,13 @@ pub(crate) fn windows() -> [u64; 3] {
             .sum()
     };
     [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed), asked]
+}
+
+/// For the memory line: the idle windows the last sweep kept for the card,
+/// and their bytes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn kept_for_card() -> [u64; 2] {
+    [KEPT_FOR_CARD[0].load(Ordering::Relaxed), KEPT_FOR_CARD[1].load(Ordering::Relaxed)]
 }
 
 /// For the memory line, of the windows alive: the bytes of their pages
@@ -3554,17 +3576,30 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
+        let mut held = [0u64; 2];
         let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
             .iter()
             .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
+                if !(Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
+                    && crate::host::references(&s.buffer) == 1)
+                {
+                    return false;
+                }
+                let owned = !s.card_owned.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                if held_for_the_card(owned, || crate::texture::committed(s.start as *const u8, 1)) {
+                    held[0] += 1;
+                    held[1] += s.len;
+                    return false;
+                }
+                true
             })
             .map(|(&key, s)| {
                 (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
             })
             .collect();
+        KEPT_FOR_CARD[0].store(held[0], Ordering::Relaxed);
+        KEPT_FOR_CARD[1].store(held[1], Ordering::Relaxed);
         eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
         let victims = if keep == u64::MAX {
             (0..eligible.len()).collect()
@@ -7014,5 +7049,19 @@ mod wide_panic_tests {
             .collect();
         wide(jobs);
         assert_eq!(ran.load(Ordering::Relaxed), 8);
+    }
+}
+
+#[cfg(test)]
+mod card_owned_tests {
+    use super::held_for_the_card;
+
+    #[test]
+    fn an_idle_window_the_card_wrote_stays_while_its_memory_is_there() {
+        assert!(held_for_the_card(true, || true));
+        // Its memory let go by the title: nothing to keep it for.
+        assert!(!held_for_the_card(true, || false));
+        // Nothing of it is the card's: goes as before, without asking.
+        assert!(!held_for_the_card(false, || panic!("not asked")));
     }
 }

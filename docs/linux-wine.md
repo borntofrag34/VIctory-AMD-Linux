@@ -3671,6 +3671,50 @@ of the five runs (car park and boat save): a guard for a case not seen here. The
 end of the house repairs task, which we do not have. All three merged on, under the rule for neutral
 changes.
 
+### The indirect light's depth plane, card-written windows kept, and three small fixes (issue #113 points 1-5, runs 1077-1090, 2026-12-07)
+
+**The indirect light's stand-in reads the depth plane (`VICTORY_AMBIENT_DEPTH_PLANE=0`: the stencil's, as
+before).** From Slaktarn700/SlaktarnVI 5177642 (found by ReVIctory f7126d9), the depth part only. The resolve's
+stand-in read the scene's depth at table place `(0, 464)`. That view is the stencil plane of the depth texture.
+Every run logs both formats once (`the indirect light's resolve: view formats at (0, 464) and (0, 688)`), and
+in all 14 runs it read `stencil_slot=Some(22) depth_slot=Some(21)`: format 22 is `X32_TYPELESS_G8X24_UINT`,
+format 21 is `R32_FLOAT_X8X24_TYPELESS`. It now reads `(0, 688)`, after checking that the view there is 21 or
+41. Otherwise it does nothing and logs `the depth slot holds another view`; that line came in no run.
+SlaktarnVI's other changes in that commit (`AMBIENT_MOST` 8, no jump in `AMBIENT_SETTLE`) were not taken.
+
+**An idle window the card wrote stays (`VICTORY_KEEP_CARD_OWNED=0`: let go as before).** From
+VGLALALA/ReVictory-RDNA3 a131f17 (ReVIctory 627da77). With `VICTORY_WC_NO_BACK=1`, what shaders write into
+write-combined title memory stays only in the copy (`card_owned`). `let_go_idle` now keeps a loose window
+that has such ranges while its title memory is committed. We have no EXACT eviction, so this one place is
+all. The memory line counts them: `idle windows kept for what the card wrote in them`. That count was 0 in
+every run. The boat runs let 445-2,829 windows go (2-14 GB), and none had a range the card owned.
+
+**A table made with an entry that had no view is made again (`VICTORY_FORGET_VIEWLESS=0`: kept).** From
+Caionickpi/KaynVI 45f70fb0, where a `0xc0000005` followed the warning `a table entry without a view`. Our
+version clears that table's `fresh_tables` entry once the table is made, not inside the loop. The warning
+came in no run.
+
+**Every view heap a list binds keeps its stride table.** zocram4cc/victory-linux-perf 2d87acf6 (larp PR
+277), cherry-picked as is. The `list.keep()` moves before the `first_use(ONCE)` test, keyed per table, so a
+second heap bound later in a list is kept too. No switch: it only keeps an object alive longer.
+
+**`Wait32BitValueX` takes its mask (`VICTORY_WAIT_MASK=0`: all ones, as before).** From larp PR 259. The call
+has a mask and flags after the reference. A 32-bit wait now compares `value & mask`, both for title memory
+and for writes still pending (`holds_for`). Waits whose mask is not all ones are counted (`a 32-bit wait
+with a mask`). The title made only 64-bit waits in these runs (`wide=true`, 161 in run 1087's ops).
+
+Runs 1077-1084 at Gapfels' car park, still-awake keys, `play-1080p.sh`'s line of the day (FSR 4.1.2
+balanced, `UNCLAMPED`, preset B), the same exe by turns. Mean fps from 55 s: on 59.0 / 56.6 / 57.1 /
+59.1 (mean 57.9); the four switches at 0: 62.3 / 56.0 / 57.4 / 57.7 (mean 58.3, spread 2.7); no error. Runs 1085-1090,
+boat save by turns (on / `AMBIENT_DEPTH_PLANE=0`), every frame from 95 to 97 s (`VICTORY_CAPTURE_SECONDS`,
+the counsellor in the interview room). Runs 1088 and 1089 caught another shot and are left out. On the same
+shot, two on runs differ by 58k pixels at 4 levels and 8.0k at 16, two depth-plane-off runs by 55k and 6.4k,
+and on against off by 47k-61k and 6.1k-11.4k. The room's brightness is 27.35 / 27.36 against 27.33 / 27.40.
+The change stays within the runs' own noise. A dark room seen when the camera turns from a window
+(SlaktarnVI's case) was not filmed. No unit test fails beyond the four known on `linux-wine`; two are new
+(`a_32_bit_wait_compares_the_value_through_its_mask`, `an_idle_window_the_card_wrote_stays_while_its_memory_is_there`).
+All five merged on, under the rule for neutral changes.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):

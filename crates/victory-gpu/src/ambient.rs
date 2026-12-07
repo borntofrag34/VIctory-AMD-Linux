@@ -119,7 +119,17 @@ fn is_miss(container: &[u8]) -> bool {
 /// and reads the scene's depth, and where the other writes the light of
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
-pub(crate) const DEPTH: (u8, u32) = (0, 464);
+/// The scene's depth: (0, 688), a view of format 21
+/// (`R32_FLOAT_X8X24_TYPELESS`, the depth plane). (0, 464) of the same
+/// table, read as the depth until 2026-12-07, is the stencil plane of the
+/// same texture (format 22, `X32_TYPELESS_G8X24_UINT`): the stand-in placed
+/// every point by stencil bits (ReVIctory f7126d9, SlaktarnVI 5177642).
+/// `VICTORY_AMBIENT_DEPTH_PLANE=0` reads (0, 464) again.
+pub(crate) const DEPTH: (u8, u32) = (0, 688);
+pub(crate) const STENCIL: (u8, u32) = (0, 464);
+/// The view formats the resolve's depth may have: the depth plane of a
+/// depth-stencil texture, or a plain 32-bit float.
+pub(crate) const DEPTH_FORMATS: [u32; 2] = [21, 41];
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
