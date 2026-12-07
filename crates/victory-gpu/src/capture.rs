@@ -134,10 +134,11 @@ static RING: std::sync::Mutex<std::collections::VecDeque<String>> =
 #[cfg(feature = "diagnostics")]
 const RING_LINES: usize = 6000;
 
-/// Whether `VICTORY_CAPTURE_WORLD` is set.
+/// Whether `VICTORY_CAPTURE_WORLD` is on (set and not `0`: read as set or
+/// not, `=0` kept frames and the run's timing no longer compared).
 fn world_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_WORLD").is_some())
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CAPTURE_WORLD"))
 }
 
 /// The first frame that ran 500 draws or more (`VICTORY_CAPTURE_WORLD`).

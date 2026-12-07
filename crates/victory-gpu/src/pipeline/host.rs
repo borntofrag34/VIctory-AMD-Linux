@@ -349,10 +349,12 @@ const QUADS: i32 = 32;
 /// as root descriptors, which have no size: a mesh shader's vertex fetch
 /// has no record limit, and a read past the copy reaches whatever the host
 /// placed after it (memory it has freed: the device is removed, upstream
-/// PR #493). `VICTORY_ROOT_SRV_DIRECT=1` goes back to root descriptors.
+/// PR #493). `VICTORY_ROOT_SRV_DIRECT=1` goes back to root descriptors;
+/// `=0` is off, as unset (read as set or not, it chose root descriptors;
+/// Darner b89f06df).
 pub(crate) fn bounded_root_srvs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_SRV_DIRECT").is_none())
+    *ON.get_or_init(|| !crate::switch::on("VICTORY_ROOT_SRV_DIRECT"))
 }
 
 /// One stage of a host pipeline and where its bindings go.
