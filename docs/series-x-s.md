@@ -532,3 +532,203 @@ the picture stays within the replay's own noise (3 pictures a side: 27-92 pixels
 without them the patch gives 0.1 ms. Since `VICTORY_UNCLAMPED=1` there are no such passes in
 play, and the car park shows nothing (the card's work even 0.3 ms more, within noise). Left as it
 is; it would be worth 4 ms in town again if the clamps ever come back.
+
+## Where a list call's time goes, and who limits each scene of the boat save (issue #111 with #60, runs 1133-1138; 2026-12-07)
+
+The boat save by scene (seconds from the first picture: café and police to 63, interview 65 to
+131, pool 146 to 154, boat from 165), `play-1080p.sh`'s settings at 120 Hz, commit 2e5ad98ff3,
+the play build. Every present's time is in the log (`VICTORY_FRAME_TRACE=1`); `scene-stats.py`
+and `scene-lines.py` in the logs folder read a run by scene, `profile-cats.py`, `profile-agg.py`
+and `tl-waits.py` a sampling profile (`VICTORY_PROFILE`) and a timeline.
+
+**Who limits** (run 1151, medians of the frame lines):
+
+| | café | interview | pool | boat | car park |
+|---|---|---|---|---|---|
+| fps | 59.6 | 101.1 | 32.8 | 55.7 | 55.4 |
+| draws | 3,206 | 1,475 | 6,687 | 4,210 | 5,618 |
+| list calls | 29,500 | 15,400 | 59,800 | 32,500 | 42,800 |
+| a list call, over the eight threads | 1.95 us | 2.13 | 2.42 | 2.05 | 1.85 |
+| the card busy | 90 % | 98 % | 71 % | 95 % | 94 % |
+| the card idle behind us, a frame | 1.1 ms | 0.2 | 7.2 | 0.5 | 0.7 |
+| waiting for the guards, all threads | 3.9 ms | 0.2 | 22.1 | 0.6 | 4.1 |
+| card memory in use | 11.1 GB | 12.4 | 12.8 | 12.8 | 10.5 |
+
+The interview and the boat are the card's (busy 95 to 98 %): a change on the processor's side
+reads near nothing there. The café is both. The pool is ours: the card waits 7 ms a frame, no
+"no room" line, 12.8 of 15.9 GB in use. So the pool, then the café, judge a change of this kind.
+
+**The list threads' running time by kind of work** (profiles of runs 1135 and 1136, % of the
+samples in which a list thread runs):
+
+| | car park | café | interview | pool | boat |
+|---|---|---|---|---|---|
+| descriptor tables (the record's hash, slots, views made and copied) | 43.5 | 41.4 | 40.1 | 40.2 | 42.4 |
+| finding a buffer's copy (the tables, the thread's own memory of them) | 17.5 | 14.3 | 13.1 | 16.5 | 15.7 |
+| a draw's set-up (binding, root views, the pipeline) | 13.6 | 14.0 | 12.3 | 11.8 | 13.4 |
+| textures (which host texture, levels, states) | 7.1 | 8.7 | 9.7 | 8.7 | 8.3 |
+| memory taken, given back, tables grown | 7.1 | 7.9 | 9.2 | 7.3 | 7.7 |
+| reading the stream, lists opened, closed and reset | 2.9 | 4.5 | 5.6 | 6.2 | 3.7 |
+
+Noting refreshes and writes is 3.9 to 4.8 %, the play build's own counts 2.3 to 2.7 %. By
+module: ours 76 %, vkd3d-proton 9 %, winevulkan, the driver and the C runtime 14 %, ntdll half
+a percent: no call into Wine's Unix side is left on this path. Half of a buffer lookup that the
+thread remembers is `Weak::upgrade`, a `lock cmpxchg` on a count all eight threads share.
+
+Of all their samples the list threads run 52 / 41 / 36 / 35 / 38 %, wait for work 41 / 51 / 59 /
+40 / 56 % and wait for a lock or an event 6.2 / 7.8 / 5.0 / **25.2** / 5.7 %.
+
+**The pool's waits** (timeline of run 1134, 13 frames): the list threads wait 244 ms a frame in
+all, 36 ms of it to read the table of windows outside buffers (`shadow::LOOSE`), and the title's
+own threads 3 ms a frame to write it. Two holders: a thread that makes a window holds the table
+alone while the card maps the new memory (`host::mapped`, 0.5 to 20 ms: at 48,995.7 ms seven of
+eight list threads, the view threads and a title thread stood 7.4 ms behind one such wait), and
+the runtime's note of every range the title maps anew (540 a frame at the pool, 20 elsewhere)
+took both tables alone, which also made every thread forget what it remembered of the buffers.
+
+**New card memory waited for** (`host::mapped`, run 1133's log): 431 calls a second and 167 ms
+waited a second at the café, 302 and 104 in the interview, 260 and 187 at the pool, 201 and 132
+at the boat; 25.2 s over the run, the longest 22.8 ms. 45,000 shared buffers (15.2 GB) are made
+in a 200 s run, most of them `HostList::upload`'s: one for each copy of a title buffer into a
+texture and for each first zeroing of a texture's level, freed when the list is reset.
+
+**The submitting thread**, a frame (timelines of runs 1134 and 1137, innermost spans):
+
+| | café | pool | boat | car park |
+|---|---|---|---|---|
+| waits in all | 18.6 ms | 26.8 | 22.1 | 14.0 |
+| of them for flights (the card) | 9.7 | 6.5 | 18.9 | 5.6 |
+| of them for work (lists not closed yet) | | 7.3 | | 3.7 |
+| asking the write watch | 3.2 | 5.1 + 1.8 in `GetWriteWatch` | 2.3 | 2.65 + 1.6 |
+| a copy's refresh | 2.4 | 8.1 | | 3.5 |
+| the lists' steps | 2.5 | 3.0 | 2.35 | 2.8 |
+
+At the pool it also waits 3.7 ms for the wide threads' refreshes, 2.7 ms in 12 waits for the
+guards' lock (`watch::guards`, which a refresh of view memory takes alone, `watch::writes` and
+`watch::publish`: the wide threads wait for it 52 times and 15 ms a frame) and 2.0 ms in the
+textures' refresh.
+
+## The tables let go while a copy is made, and list uploads kept (issue #111 with #60, runs 1139-1201; 2026-12-07)
+
+Five switches, each measured alone at the boat save by whole runs by turns (three a side,
+200 s, the same windows of every run; `scene-stats.py --by-label`), after a first look at the
+still car park by turns of 10 s (`VICTORY_AB`). Three are kept on (`=0` turns each off):
+`VICTORY_LET_GO_LOOK`, `VICTORY_BUFFER_MAKE_FREE` and `VICTORY_UPLOAD_POOL`. One is in the tree
+and off (`VICTORY_WINDOW_MAKE_FREE=1` turns it on), one is not in the tree.
+
+- **`VICTORY_LET_GO_LOOK`**: the runtime's note of a range the title maps anew
+  (`shadow::in_place_let_go`) looks first, both tables shared, whether anything is in place
+  there, and changes nothing if not; before, it took both alone each time, and taking the
+  buffers' table alone counts as a change that makes every thread forget what it remembered of
+  it. 1,048,576 ranges in a boat run, none of which held anything in place.
+- **`VICTORY_BUFFER_MAKE_FREE`** and **`VICTORY_WINDOW_MAKE_FREE`**: a title buffer's copy, and
+  a window outside buffers, are made with their table let go; the thread holds the copy's key
+  meanwhile (`shadow::Making`), so another that wants the same one waits for that one alone and
+  finds it in the table, and the table is looked at again before the copy goes in (in place
+  meanwhile, or the buffer gone: the copy made is dropped, nothing names it yet). In place
+  stays under the lock. 4,096 buffer copies a boat run (57 asks waited for one being made, none
+  dropped) and 2,048 windows (560 asks waited). The first form of the windows' switch had no
+  key: half the windows were made twice (1,024 of 2,048) and it lost 2 fps at the café; that
+  form is gone.
+- **`VICTORY_UPLOAD_POOL`**: `HostList::upload`'s buffers (with `VICTORY_CARD_STEPS=2`: memory
+  the card must map, waited for) go back to a pool when their list is reset, by sizes that are
+  powers of two from 64 KiB to 64 MiB, 256 MiB kept at most, and only if the list alone still
+  holds them; a list takes one from there. Shared buffers made in a boat run: 48,611 -> 11,588.
+- `VICTORY_BUFFER_VIEW_ONCE` (not kept, not in the tree): a thread's memory of the buffer views
+  it brought up to date for a list, by the view's words, the list's refresh epoch and the
+  buffers' count of changes, to skip the lookup of the copy. 78 % of the asks were found there,
+  and the frame was no better: see below.
+
+The car park, off -> on, mean and p90 low of the phases (7 phases of 10 s, after 55 s), and
+the fit's difference a frame:
+
+| | mean | p90 low | fit |
+|---|---|---|---|
+| `VICTORY_LET_GO_LOOK` (run 1139) | 64.8 -> 65.5 fps | 58.3 -> 59.9 | +0.02 ms (se 0.23) |
+| `VICTORY_BUFFER_MAKE_FREE` (run 1157) | 66.6 -> 65.7 | 59.5 -> 57.9 | +0.07 ms (se 0.07) |
+| `VICTORY_WINDOW_MAKE_FREE` (run 1156) | 68.1 -> 66.4 | 61.2 -> 56.9 | +0.14 ms (se 0.11) |
+| `VICTORY_UPLOAD_POOL` (run 1155) | 64.2 -> 64.7 | 57.5 -> 58.6 | +0.14 ms (se 0.18) |
+| `VICTORY_BUFFER_VIEW_ONCE` (run 1154) | 64.5 -> 64.7 | 58.0 -> 58.5 | -0.10 ms (se 0.20) |
+
+The boat save, each alone against all off, fps and p90 low, mean of three runs (the standard
+deviation of the three runs' fps in brackets):
+
+| runs 1142-1153 | café | interview | pool | boat |
+|---|---|---|---|---|
+| all off | 64.4 (0.3) / 47.1 | 95.0 (0.3) / 81.9 | 31.7 (1.5) / 23.2 | 55.7 (0.5) / 46.5 |
+| `VICTORY_LET_GO_LOOK` | 64.1 (0.2) / 47.2 | 94.7 (0.3) / 82.1 | 32.8 (0.3) / 23.9 | 55.6 (0.1) / 46.3 |
+| `VICTORY_BUFFER_MAKE_FREE`, first form | 64.9 (0.3) / 47.7 | 94.5 (0.8) / 81.5 | 32.3 (0.3) / 23.6 | 56.0 (0.5) / 46.9 |
+| `VICTORY_WINDOW_MAKE_FREE`, first form | 62.4 (0.5) / 45.6 | 94.3 (0.4) / 81.6 | 30.5 (0.4) / 21.9 | 54.9 (0.4) / 45.8 |
+
+| runs 1158-1172 | café | interview | pool | boat |
+|---|---|---|---|---|
+| all off | 64.6 (0.2) / 47.8 | 94.9 (0.3) / 82.0 | 32.0 (1.1) / 23.7 | 55.3 (0.6) / 46.0 |
+| `VICTORY_UPLOAD_POOL` | 65.0 (0.4) / 47.9 | 95.1 (0.3) / 82.2 | 32.9 (0.5) / 23.6 | 55.9 (0.9) / 46.9 |
+| `VICTORY_WINDOW_MAKE_FREE` | 64.7 (0.3) / 47.8 | 94.7 (0.1) / 82.0 | 32.9 (0.4) / 24.5 | 55.5 (0.1) / 46.3 |
+| `VICTORY_LET_GO_LOOK` and `VICTORY_BUFFER_MAKE_FREE` | 64.9 (0.4) / 47.9 | 94.5 (0.4) / 81.4 | 32.6 (0.6) / 23.6 | 55.1 (0.2) / 46.3 |
+| `VICTORY_BUFFER_VIEW_ONCE` | 64.0 (0.3) / 47.5 | 93.8 (0.5) / 80.7 | 32.6 (0.2) / 23.3 | 54.9 (0.2) / 45.5 |
+
+The view memory loses half a frame a second at the café and one in the interview, three runs
+of three below every run without it: its table of 512 views a thread costs more than the
+lookups it saves. Its change is kept beside the logs
+(`~/.local/share/victory-watch/i111/buffer-view-once.patch`).
+
+Stacked, without the view memory (runs 1174-1182, three runs a side by turns):
+
+| | café | interview | pool | boat | the whole run |
+|---|---|---|---|---|---|
+| all off | 64.6 (0.1) / 47.2 | 95.2 (0.0) / 82.1 | 31.6 (1.0) / 22.9 | 55.1 (0.4) / 45.9 | 73.1 / 49.5 |
+| look, buffers, uploads | **65.4** (0.3) / **48.4** | 95.3 (0.5) / 82.3 | **33.1** (0.4) / **24.1** | 55.5 (0.0) / 46.1 | 73.6 / 50.0 |
+| those and the windows | 65.7 (0.4) / 48.9 | 95.2 (0.4) / 82.4 | 33.2 (0.6) / 23.9 | 54.9 (0.1) / 45.8 | 73.5 / 49.9 |
+
+The pool's worst second: 18, 22 and 22 frames with all off, 25, 24 and 24 with the three. The
+three together are above every run without them at the café (65.2 to 65.7 for 64.5 to 64.7)
+and at the pool (32.8 to 33.5 for 30.6 to 32.6); the interview and the boat, where the card
+sets the pace, do not move. The windows' switch adds nothing to them at the boat save, and the
+still car park read 0.13 and 0.15 ms a frame more with it in both orders (runs 1156 and 1173:
+68.1 -> 66.4 fps and 64.9 -> 64.1, p90 low 61.2 -> 56.9 and 58.0 -> 56.8): off.
+
+Why the gain is this small: at the pool the frame is the submitting thread's (23.4 ms of work
+and 8.6 ms waiting for the card in a frame of 30.5), and the list threads wait for work 40 % of
+the time. What these switches take away is the list threads' standing at the two tables.
+
+**The guards' lock shared** (`VICTORY_PORT_GUARD=1`, renderer patch 6, in the tree since
+November and off: nothing in the prison nor in town, run 321), on top of the three, because
+the pool is where all threads wait 22 ms a frame for that lock. Runs 1184-1192, three a side
+by turns (the three switches off, the three, the three and the guards shared):
+
+| | café | interview | pool | boat |
+|---|---|---|---|---|
+| all off | 64.3 (0.4) / 47.0 | 94.8 (0.4) / 81.9 | 31.2 (2.1) / 21.7 | 56.7 (2.2) / 47.9 |
+| the three | 65.4 (0.4) / 48.0 | 94.7 (0.2) / 82.0 | 33.2 (0.5) / 24.2 | 55.5 (0.3) / 46.5 |
+| the three, guards shared | 65.7 (0.3) / 48.3 | 95.3 (0.3) / 82.4 | 33.9 (0.9) / 24.7 | 56.7 (2.1) / 47.3 |
+
+At the pool the waits for the guards go from 23.2 to 0.6 ms a frame over all threads and the
+time in changes of protection from 6.7 to 21.7 ms (runs 1185 and 1186), the submitting thread's
+work from 23.9 to 22.5 ms: what was a wait for the lock is now a wait in the kernel, as under
+Wine before. Still car park, by turns of 10 s (run 1183): 67.9 -> 69.1 fps, p90 low 60.3 ->
+62.4, -0.15 ms a frame by pairs of phases (se 0.03). At the boat save it is inside the runs'
+spread: left off, a candidate for a drive in town. (The boat scene itself ran at 59.1 fps in
+runs 1184 and 1187 and at 54.8 to 56.3 in the seven others, whatever the side: its spread is
+the scene's, see issue #77.)
+
+**Picture.** The same nine runs again, each filmed from 140 to 236 s (the map, the pool, the
+boat and the close-up at 228 s; runs 1193-1201, `i111-film.sh`). By eye, the same moments of
+every side next to each other (the pool at 10 s of the film, the whale, three shots of the
+boat, the close-up of all nine at full size): nothing differs between the sides, no black
+skin, no missing decoration. Frames out of their turn (`film-jumps.py`): 143, 154 and 193 with
+the three off, 201, 173 and 161 with the three, 160, 175 and 154 with the guards shared;
+one-frame patches 16 / 24 / 32, 26 / 24 / 16 and 16 / 31 / 25: the same on every side. One
+thing seen once: in run 1199 (guards shared) the cut from the bridge to the iguana shows the
+bridge once more after the iguana's first frame; the eight other films cut clean. Not enough to
+blame the switch, enough to look at the cuts when it is tried in town. Filmed, the fps were
+(café / pool / boat, three runs a side): 64.2 / 30.9 / 54.2 with the three off, 65.6 / 31.8 /
+53.8 with them, 65.8 / 32.5 / 55.7 with the guards shared.
+
+No error and no reset of the card in the 69 runs of the day (1133-1201). Not measured: town (Carlos's drive,
+`~/.local/share/victory-watch/i111/drive.sh <run> <switch>`), a long session, the `release`
+build. Looked at and left: the descriptor tables themselves (40 % of a list thread's running
+time, in pieces of one to three percent each); `Weak::upgrade` in the buffer lookup; waiting
+for new card memory (`VICTORY_WAIT_RESIDENT`, `VICTORY_MAPPED_BATCH`) stays as it is, for the
+device losses of 2026-11-25 and because a view of a new buffer can reach the heap before its
+mapping is waited for.
