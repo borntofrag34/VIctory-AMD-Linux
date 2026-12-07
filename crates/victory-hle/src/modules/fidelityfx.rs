@@ -485,6 +485,19 @@ const DRAW_DEBUG_VIEW: u32 = 1;
 /// `VICTORY_FSR_DEBUG_VIEW=1`: every upscaling asks for the upscaler's own
 /// debug view, which each provider draws its own way (to see in the picture
 /// which one runs).
+/// `VICTORY_FSR_RESET=1` (diagnostics, issue #114): every upscaling asks the
+/// upscaler to drop its history, to tell what it keeps from what a frame has.
+fn reset_always() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FSR_RESET").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("FidelityFX: every upscaling drops the upscaler's history (VICTORY_FSR_RESET)");
+        }
+        on
+    })
+}
+
 fn debug_view() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -831,6 +844,9 @@ fn record_dispatch(
     dispatch.list = list.commands().as_raw();
     if let Some(pre) = pre_exposure() {
         dispatch.settings[3] = pre.to_bits();
+    }
+    if reset_always() {
+        dispatch.settings[4] = 1;
     }
     if debug_view() {
         dispatch.settings[9] |= DRAW_DEBUG_VIEW;

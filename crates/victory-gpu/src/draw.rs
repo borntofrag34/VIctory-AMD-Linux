@@ -645,6 +645,10 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// The sun's shadow mask and the depth the last of its writers used, and
+    /// the view heap that holds them, for the blur after them
+    /// (`crate::shadowmask`).
+    shadow_mask: Option<(usize, crate::shadowmask::Views)>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -3427,6 +3431,38 @@ impl State {
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
         }
+        // The blur of the sun's shadow mask once its writers are done.
+        if p.stages.first().and_then(|s| s.shader.shadow_mask) == Some(crate::shadowmask::Role::After)
+            && let Some((heap, views)) = self.shadow_mask.take()
+            && heap == self.heaps[0]
+            && crate::shadowmask::after(list, &views)
+        {
+            self.host_pipeline = 0;
+            self.clear_host_roots(1);
+        }
+    }
+
+    /// Where a writer of the sun's shadow mask (`p`, bound) finds the mask
+    /// and the scene's depth in the bound view heap (`crate::shadowmask`), if
+    /// they are what the blur expects: an R8 image and a depth of its size.
+    fn shadow_mask_views(&self, p: &HostPipeline) -> Option<crate::shadowmask::Views> {
+        use crate::shadowmask::{DEPTH, MASK};
+        let t = p.stages.first()?.translated();
+        let Some((of, mask)) = self.table_view(t, true, ResourceType::Uav, MASK) else {
+            once!("no blur of the sun's shadow mask: no image where it was");
+            return None;
+        };
+        let Some((seen, depth)) = self.table_view(t, true, ResourceType::Srv, DEPTH) else {
+            once!("no blur of the sun's shadow mask: no depth where it was");
+            return None;
+        };
+        if !matches!(of.Format.0, 60 | 61) || (seen.Width, seen.Height) != (of.Width, of.Height) {
+            once!(format = of.Format.0, width = of.Width, height = of.Height, depth_format = seen.Format.0,
+                depth_width = seen.Width, depth_height = seen.Height,
+                "no blur of the sun's shadow mask: another image");
+            return None;
+        }
+        Some(crate::shadowmask::Views { mask, depth, size: [of.Width as u32, of.Height] })
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -5079,6 +5115,15 @@ impl State {
         {
             self.host_pipeline = 0;
             self.clear_host_roots(1);
+        }
+        // A writer of the sun's shadow mask: where the mask is, for the blur
+        // after the last of them (`crate::shadowmask`).
+        if kind == DISPATCH
+            && p.stages.first().and_then(|s| s.shader.shadow_mask) == Some(crate::shadowmask::Role::Writes)
+            && crate::shadowmask::on()
+            && let Some(views) = self.shadow_mask_views(p)
+        {
+            self.shadow_mask = Some((self.heaps[0], views));
         }
         true
     }
