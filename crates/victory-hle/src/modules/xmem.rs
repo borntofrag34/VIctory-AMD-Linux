@@ -1330,7 +1330,9 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     }
     for (at, bytes) in shown_at(pages, offset, len) {
         if stream_notice() {
-            victory_gpu::kernel_will_write(at, bytes);
+            // (They came through a window of ours: the title's views of them
+            // need not be opened, `VICTORY_STREAM_BESIDE`.)
+            victory_gpu::title_bytes_came_beside(at, bytes);
         } else {
             victory_gpu::title_memory_written(at, bytes, true);
         }

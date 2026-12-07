@@ -732,3 +732,169 @@ time, in pieces of one to three percent each); `Weak::upgrade` in the buffer loo
 for new card memory (`VICTORY_WAIT_RESIDENT`, `VICTORY_MAPPED_BATCH`) stays as it is, for the
 device losses of 2026-11-25 and because a view of a new buffer can reach the heap before its
 mapping is waited for.
+
+## The pool's protection changes: what the runtime brings in and maps leaves the guards in place (issue #111 with #60, runs 1202-1237; 2026-12-07)
+
+The pool of the boat save is limited by our submitting thread (above). This section says what
+that thread's time there is made of, by the scene's timeline (runs 1134 and 1204), a profile
+(run 1205) and the guards' book of faults (`VICTORY_FAULT_BOOK`, 40 frames from second 149:
+runs 1206, 1225, 1226, 1236; the book notes the title's mappings and unmappings now), then
+what was changed. Three switches are kept on (`=0` turns each
+off): `VICTORY_STREAM_BESIDE`, `VICTORY_MAP_KEEP_GUARDS` and `VICTORY_ALIAS_RUNS`.
+
+### What a frame of the pool asks and refreshes
+
+By second of the scene (`pool-table.py`, runs 1178, 1205, 1216, 1222), in seconds 149 to 154
+the submitting thread works 23 to 31 ms a frame: 2.5 to 6.3 ms asking the write watch, 11 to 16
+in the lists' steps, of which 7 to 12 are refreshes of copies, 1.2 for copies in the card's
+memory; it waits 2 to 12 ms for flights.
+
+- **The write watch.** The submitting thread makes 24 to 32 `GetWriteWatch` calls a frame in as
+  many waves, over 1.1 to 1.25 GiB (the median call 16 MiB, the largest 131 MiB; timeline of run
+  1204). All threads: 290 to 320 askings over 1.8 to 2.3 GB, which find 1,800 to 2,150 pages of
+  4 KiB written; 7 to 31 are refused; 140 more ask about 280 to 340 ranges alone. The calls are
+  grouped already. Their time is the pages found, not the calls: 95 to 99 % of
+  `watch::kernel_written`'s and `ask_once`'s samples (14.0 % and 7.9 % of the thread's running
+  time, run 1205) are inside Wine's ntdll, which resets each page it reports. How many calls
+  find nothing is not counted (the timeline's spans do not carry it).
+- **The refreshes.** 11,400 to 13,000 spans a frame in 28 to 33 flushes (6,500 to 9,000 in the
+  seconds around). 89 to 91 % are known to copy nothing before any thread is woken (11,549 of
+  12,844); 700 to 1,300 go as far as `Shadow::update` (713 a frame on all threads in run 1134's
+  timeline, 108 of them on the submitting thread, 45 us the median). 10.3 to 10.5 GB are checked
+  a frame and 32 to 54 MB copied: about one block of 64 KiB for each refresh that copies.
+- **What the refreshes wait for.** The submitting thread's refresh time is the time all threads
+  spend changing protections, plus 1.3 ms, in every second looked at (run 1205: 11.2 against
+  9.5 ms, 8.7 against 8.7, 7.2 against 6.7, 11.3 against 9.2, 11.4 against 10.0; before the
+  pool 3.6 against 2.3). A refresh of view memory makes the blocks it takes read-only, each
+  change with the guards' lock held alone (`watch::guards`: 10.6 % of the thread's running
+  time is the spin for it), so the refreshes on several threads take as long as the changes
+  one after the other. A change is 9 to 12 us, whatever it covers.
+
+A frame of the pool, by the book of faults (run 1206; the title's memory is one section of pages
+shown at four ranges of addresses):
+
+| Addresses | What they are | Mapped anew | Taken for a copy | Other views made read-only | Write faults | Opened for the runtime's writes |
+|---|---|---|---|---|---|---|
+| 29-32 and 45-53 GiB | the views the card's buffers and textures are read at | 366 | 379 blocks in 85 changes | 1 | 0 | 49 |
+| 5-8 and 21-29 GiB | the views the title's processor writes through | 228 | 0 | 460 | 203 | 0 |
+| 56.75-63 GiB | one view of all the pages, never mapped anew, where DirectStorage's writes are told too | 0 | 0 | 265 | 0 | 53 |
+
+594 views of 64 KiB mapped anew and 382 unmapped a frame, by two threads of the title: it is
+streaming, 11,146 different blocks made read-only in 40 frames, nearly all once. The 379 blocks
+a frame the refreshes take go in 85 changes; the other views of the same pages take 726, one
+each. Of the changes in the one view of all the pages, 45 a frame followed an opening of ours
+and 219 nothing the book had noted.
+
+So, of the leads: grouping the write watch's questions gains nothing (they are grouped, and the
+cost is the pages); the refreshes that copy nothing are found at 89 to 91 % before a thread is
+woken; moving refreshes off the submitting thread does not shorten them (they wait for the
+changes of protection, which are done one at a time on whatever thread); fewer changes of
+protection under the guards' lock is what there is to gain.
+
+### The three switches
+
+- **`VICTORY_STREAM_BESIDE`**: what DirectStorage brings into title memory no longer opens the
+  guarded views of its pages. A request decoded in the worker's buffer
+  (`VICTORY_DSTORAGE_STAGED`: 1,750 a second in a boat run, 67 KB each) was copied to its
+  destination with the guards opened under it (`watch::kernel_writing`), and the title's views
+  of a page list's pages, written through the runtime's own window, were opened when told
+  (`xmem::pages_written`); each block was then made read-only again when its page was next
+  taken, and each other view of it. Now the copy goes through our own view of the same pages
+  (`watch::put_in_beside`, up to 4 MiB, the runtime not changing a mapping meanwhile; else as
+  before) and both tell the guards as bytes put in beside them are told (`watch::BESIDE`): the
+  blocks stay read-only, and the next asking at each view takes them as written, once. In a
+  boat run the copies of 262,144 requests (17.6 GB) take 8.2 s in place of 20.2 (0.9 -> 2.1
+  GB/s), and a frame of the pool opens 1 to 6 blocks of ours in place of 13 to 77.
+- **`VICTORY_MAP_KEEP_GUARDS`**: a view the runtime maps leaves the guarded views of the same
+  pages read-only (`watch::views_mapped`). They were opened, each with a change of protection
+  under the guards' lock on the title's mapping thread, because the new view is writable and
+  theirs must be looked at again; they are now noted not clean, and not known by their bits,
+  which is what a write fault leaves of a page's other views (`VICTORY_OPEN_ONE_VIEW`): the
+  next asking at each tells it as written and guards the new view with it. These were the 219
+  changes a frame the book had no cause for, in the one view of all the pages (still 183 with
+  the two other switches on, run 1225, and 177 with raw reads staged too, run 1226:
+  `VICTORY_DSTORAGE_STAGED=all` is not their cause; 72 with this one, run 1236).
+- **`VICTORY_ALIAS_RUNS`**: the other views of the pages a refresh takes are made read-only a
+  run of neighbouring blocks at a time (`watch::cover_by_runs`): what `protect_alias` looks at
+  is looked at for each first, then each run goes in one change, block by block if it cannot
+  (never, in these runs). In a boat run 196,058 blocks go in 32,768 changes (1.5 us a block)
+  and 482,683 alone (11.7 us each): the title shows its pages in no order that keeps the other
+  views of a run together, and even merged over a whole frame the 728 blocks of the book would
+  be 352 runs.
+
+### Measured
+
+Whole runs at the boat save by turns, 200 s, three a side, the same windows of every run
+(`i111-batch.sh`, `scene-stats.py --by-label`); mean fps (sd of the runs' means) / p90 low.
+"All off" is the three switches at `0`.
+
+| Runs 1216-1224 | Cafe | Interview | Pool | Boat |
+|---|---|---|---|---|
+| all off | 65.0 (0.5) / 47.7 | 94.9 (0.2) / 81.9 | 30.4 (1.8) / 21.3 | 55.2 (0.2) / 46.0 |
+| `VICTORY_STREAM_BESIDE` | 65.3 (0.9) / 47.9 | 95.8 (0.2) / 82.2 | 33.6 (0.6) / 24.6 | 55.3 (0.3) / 46.4 |
+| and `VICTORY_ALIAS_RUNS` | 65.7 (0.3) / 47.8 | 95.5 (0.2) / 82.2 | 34.1 (0.2) / 23.9 | 55.5 (0.4) / 46.4 |
+
+| Runs 1227-1235 | Cafe | Interview | Pool | Boat |
+|---|---|---|---|---|
+| all off | 65.1 (0.1) / 48.2 | 95.2 (0.4) / 82.3 | 31.2 (2.1) / 22.0 | 55.0 (0.6) / 45.8 |
+| `VICTORY_STREAM_BESIDE` and `VICTORY_ALIAS_RUNS` | 65.4 (0.3) / 48.3 | 95.4 (0.2) / 81.7 | 33.6 (0.6) / 24.5 | 55.0 (0.4) / 45.6 |
+| the three | 65.7 (0.5) / 48.0 | 95.9 (0.4) / 82.3 | 34.4 (0.2) / 24.5 | 55.4 (0.2) / 46.3 |
+
+The pool gains 3 fps and its spread goes: with all off three runs of six have it at 28.8 to
+30.0 fps and three at 32.3 to 32.6, with the switches on every run has it at 33.0 to 34.6. The
+worst second of a run is 18 to 25 fps with all off (20.0 and 22.7 the batches' means) and 22 to
+25 with the three (23.3 and 24.0). The cafe, the interview and the boat are equal or a little
+better (the interview by 0.6 to 0.9 fps with sd 0.2 to 0.4); none loses. `VICTORY_ALIAS_RUNS`
+alone moves nothing that can be read (runs 1208-1211, two a side: pool 32.6 (1.0) / 23.6 ->
+32.1 (0.2) / 22.4, cafe 64.4 -> 65.7); it is kept as neutral, its mechanism acting.
+
+What changes in a frame of the pool, seconds 149 to 154 (runs 1233 and 1235), and by the book
+of faults (runs 1206 and 1236):
+
+| | All off | The three |
+|---|---|---|
+| The submitting thread works | 23.5 to 32.2 ms | 21.7 to 27.9 |
+| of which refreshes of copies | 6.7 to 11.2 ms | 5.6 to 9.8 |
+| Waits for the guards' lock, all threads | 19 to 43 ms | 5 to 16 |
+| Changing protections, all threads | 5.9 to 9.5 ms | 4.2 to 7.0 |
+| Blocks opened for the runtime's writes | 17 to 81 | 1 to 5 |
+| Blocks taken for a copy (book) | 384 in 85 changes | 290 in 47 |
+| Other views made read-only (book) | 728 | 440 |
+| of them in the one view of all the pages | 265 | 77 |
+| Write faults, and their waits for the lock (book) | 203, 6.1 ms | 192, 3.4 ms |
+| DirectStorage's copies, a boat run | 20.0 s (0.9 GB/s) | 8.1 s (2.2 GB/s) |
+
+The picture: one boat run filmed with the three on (run 1237, `i111-film.sh`, 174 s from second
+60) beside today's film of the tree before them (run 1200, 96 s from second 140). Forty frames
+at the same seconds of the run, ten a shot (the pool, the whale and the title, the boat, the
+close-up at 228 s), show the same pictures: skin, the shirts' prints, the console's stickers,
+the water. `film-dark.py`'s count of frames with a patch that is there for one frame is the
+same by shot (pool 251 against 243, whale and title 291 against 276, boat 1,101 against 1,119,
+close-up 12 against 11; it counts movement too, in both). One film, and the boat's decorations
+are wrong in about one run in four on the branch itself (issue #77): a series by eye is not
+done.
+
+Unit tests (`watch::`, under Wine): the three switches' own
+(`the_other_views_of_a_run_are_guarded_as_runs`,
+`what_the_runtime_brings_in_beside_the_guards_is_told`,
+`a_view_mapped_beside_guarded_ones_leaves_them_read_only`) and the 60 that passed before pass;
+the three that fail are those that failed before.
+
+### Not kept, and not looked at
+
+- `VICTORY_GUARD_REST=10000` and `30000` (a block the title has just written left open 10 and
+  30 ms, 3 by default) and `VICTORY_GUARD_BATCH=1`: one run each beside the default's (runs
+  1212-1215), pool 34.1 fps (p90 low 23.9) by default, 33.0 (24.2), 34.4 (25.6) and 33.4 (23.7):
+  inside the pool's spread, left as they are. The longer rest halves the changes of protection
+  of seconds 151 and 152 (7.3 -> 4.1 ms a frame) and the refreshes take as long.
+- Run 1207 (`VICTORY_ALIAS_RUNS` alone, with the book of faults, 190 s) had the pool at 20.3 fps:
+  from second 152 the textures' refreshes waited up to 765 ms a frame for the runtime to finish
+  a change of mapping. It did not come back in the sixteen later runs with the switch on
+  (three of them with the book); a run with all three off has seconds at 18 fps too (runs 1216, 1219).
+  Not explained.
+- What is left of a pool frame's changes of protection is the title's own: 195 write faults a
+  frame through the views its processor writes by, each of which opens a block that the next
+  taking makes read-only again. Linux can track writes without a fault to user code
+  (`userfaultfd` write protection in its asynchronous form with the `PAGEMAP_SCAN` ioctl, which
+  Proton's ntdll uses for the write watch of private memory already); it tracks them by
+  mapping, so every view of a page would have to be asked. Not tried.

@@ -37,6 +37,10 @@ pub(crate) enum What {
     /// A store (the instruction at `a`) was done beside the guard of block
     /// `b`.
     Stored = 10,
+    /// The runtime mapped title memory over blocks `[a, b)`.
+    Mapped = 11,
+    /// The runtime is about to unmap blocks `[a, b)`.
+    Unmapped = 12,
 }
 
 #[repr(C)]

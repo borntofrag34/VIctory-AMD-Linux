@@ -160,6 +160,7 @@ pub use inplace::{title_memory_freeing, title_memory_home, title_memory_section,
 pub use wc::title_memory_protection;
 #[cfg(windows)]
 pub use watch::{
+    came_beside as title_bytes_came_beside, put_in_beside as put_title_bytes_beside,
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
     title_memory_protector, title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written, title_view_space,
     writing as kernel_will_write,

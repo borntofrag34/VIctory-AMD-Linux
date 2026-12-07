@@ -1978,10 +1978,22 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+        // Whether the bytes went in through the GPU side's own view of the
+        // destination's pages, which is told of them by that
+        // (`VICTORY_STREAM_BESIDE`).
+        let mut beside = false;
         let filled = if staged {
-            // Decoded beside, then copied in one go: the guarded blocks are
+            // Decoded beside, then copied in one go: through a view of the
+            // GPU side's, the guarded blocks left as they are; or with them
             // open for the copy only.
             stage(len, &mut fill, |bytes| {
+                if bytes.len() == len
+                    && super::xmem::stream_notice()
+                    && victory_gpu::put_title_bytes_beside(request.destination as usize, bytes)
+                {
+                    beside = true;
+                    return;
+                }
                 let writing = victory_gpu::kernel_writing(request.destination as usize, len);
                 out[..bytes.len()].copy_from_slice(bytes);
                 drop(writing);
@@ -1997,7 +2009,9 @@ fn into_destination(
         };
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
-        if super::xmem::stream_notice() {
+        if beside {
+            // (Told when they were put in.)
+        } else if super::xmem::stream_notice() {
             victory_gpu::kernel_will_write(request.destination as usize, len);
         } else {
             victory_gpu::title_memory_written(request.destination as usize, len, false);

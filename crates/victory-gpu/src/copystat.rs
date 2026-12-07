@@ -1373,7 +1373,7 @@ pub(crate) fn log(frames: f64) {
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
         "guards over several views of a page, since the start: {together} blocks guarded with their other views, \
-         {written} views opened by a write through another, {mapped} ranges opened because a view of them was mapped"
+         {written} views opened by a write through another, {mapped} blocks opened, or left read-only to be looked at again (VICTORY_MAP_KEEP_GUARDS), because a view of their pages was mapped"
     );
     tracing::info!(
         "waits for the write trackers' locks per frame, all threads (number, time): {}",

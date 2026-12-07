@@ -2789,6 +2789,133 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     Beside::Done
 }
 
+/// Whether what the runtime brings into title memory through a view of its
+/// own or ours (DirectStorage's requests: decoded in a buffer and copied in,
+/// or written through the runtime's window on the pages) leaves the guarded
+/// views of those pages read-only (`VICTORY_STREAM_BESIDE`, on; `0`: each is
+/// opened, as before; A/B-able by that name).
+///
+/// The bytes do not come through the title's views, so nothing needs them
+/// writable: they were opened all the same (a change of protection each,
+/// with the guards held alone), and made read-only again when the page was
+/// next taken, each other view of it with a change of its own. At the pool
+/// of the boat save (issue #111, run 1206's book of faults) a frame opened
+/// some 100 blocks so and made 265 read-only again in the title's one view of
+/// all its pages, which only these requests write: a third of a frame's
+/// 1,100 changes of protection, which the submitting thread's refreshes wait
+/// for. Told as [`put_beside`] tells: an asking at any view finds the block
+/// in [`BESIDE`] and takes it as written, once.
+fn stream_beside() -> bool {
+    light() && view_guard() && crate::toggled!("VICTORY_STREAM_BESIDE")
+}
+
+/// The most bytes [`put_in_beside`] copies: no mapping changes meanwhile.
+const BESIDE_MOST: usize = 4 << 20;
+
+/// Since the start: requests put in beside the guards and their bytes
+/// ([`put_in_beside`]), ranges told as come in beside ([`came_beside`]), and
+/// the guarded blocks left read-only by both.
+static STREAM_BESIDE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn count_stream_beside(what: usize, n: u64, kept: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    STREAM_BESIDE[3].fetch_add(kept, Relaxed);
+    if what == 0 {
+        STREAM_BESIDE[1].fetch_add(n, Relaxed);
+    }
+    let calls = STREAM_BESIDE[what].fetch_add(1, Relaxed) + 1;
+    if calls >= 1024 && calls.is_power_of_two() {
+        tracing::info!(
+            requests = STREAM_BESIDE[0].load(Relaxed),
+            mb = STREAM_BESIDE[1].load(Relaxed) >> 20,
+            told = STREAM_BESIDE[2].load(Relaxed),
+            kept_read_only = STREAM_BESIDE[3].load(Relaxed),
+            "what the runtime brought into title memory beside the guards so far (VICTORY_STREAM_BESIDE=0: the guarded blocks under it opened)"
+        );
+    }
+}
+
+/// `views`' blocks, which bytes have just come into by another way than
+/// the views themselves: those read-only by our hand stay so, and the next
+/// asking at each takes it as written ([`BESIDE`]; the bit first, then
+/// [`PUBLISHED`]'s cleared). One that is not read-only (nor about to be) is
+/// taken after this by whoever guards it next, bytes and all. How many were
+/// read-only.
+fn tell_beside(views: impl Iterator<Item = usize> + Clone) -> u64 {
+    let mut kept = 0;
+    for block in views.clone() {
+        if PROTECTED.any(block, block + 1) {
+            BESIDE.set(block);
+            kept += 1;
+        }
+    }
+    for block in views {
+        if BESIDE.any(block, block + 1) {
+            PUBLISHED.clear(block);
+        }
+    }
+    kept
+}
+
+/// The runtime has the title's bytes for `[at, at + bytes.len())`, all of
+/// them: they are copied there through our own view of the same pages, and
+/// every view the title sees them at is told ([`tell_beside`]); no guarded
+/// block is opened. `false`, with nothing written, if that cannot be (the
+/// switch is off, the range is not all in views of sections, the runtime
+/// is changing a mapping, or it is very long): the caller writes them as
+/// before ([`kernel_writing`], then [`writing`]).
+pub fn put_in_beside(at: usize, bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len == 0 || len > BESIDE_MOST || !stream_beside() {
+        return false;
+    }
+    let end = at.saturating_add(len);
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    // No mapping changes until all is told ([`put_beside`]).
+    let Some(reading) = title_memory_reading_now() else {
+        return false;
+    };
+    let mut pages: Vec<(usize, [usize; 8])> = Vec::with_capacity(last - first);
+    for block in first..last {
+        let Some(page) = crate::inplace::beside_page(block * BLOCK) else {
+            return false;
+        };
+        pages.push(page);
+    }
+    for (i, &(page, _)) in pages.iter().enumerate() {
+        let start = (first + i) * BLOCK;
+        let (from, to) = (start.max(at), (start + BLOCK).min(end));
+        // SAFETY: our own view of the section's page the title sees at
+        // `start`, read-write and committed as that one is; `from..to` lies
+        // in both the page and `bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr().add(from - at), (page + (from - start)) as *mut u8, to - from);
+        }
+    }
+    let kept = tell_beside(pages.iter().flat_map(|(_, shown)| shown.iter().filter(|&&view| view != 0).map(|&view| view / BLOCK)));
+    drop(reading);
+    count_stream_beside(0, len as u64, kept);
+    written_unseen(at, len);
+    true
+}
+
+/// The title's bytes for `[at, at + len)` are there, and came through a view
+/// of the runtime's own (not this one): the guarded blocks under it, and
+/// those of the pages' other views, stay read-only and are told
+/// ([`tell_beside`]). With the switch off they are opened, as by [`writing`].
+/// The runtime calls it for every view the title sees the pages at.
+pub fn came_beside(at: usize, len: usize) {
+    if len == 0 || !stream_beside() {
+        writing(at, len);
+        return;
+    }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let others = other_blocks(at, len);
+    let kept = tell_beside((first..last).chain(others.iter().map(|&other| other / BLOCK)));
+    count_stream_beside(2, 0, kept);
+    written_unseen(at, len);
+}
+
 /// A faulting store of the title's leaves `block` as it is: whether it may be
 /// left out (until that has been so often, since the block was taken, that
 /// the faults cost more than opening it).
@@ -4383,6 +4510,9 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// `[from, to)`'s blocks, and gets those of the other views' blocks it can
 /// have now; a view whose block's claim cannot be had is not covered.
 fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) -> bool {
+    if alias_runs() {
+        return cover_by_runs(g, from, to, claims);
+    }
     let mut all = true;
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
         let block = page / BLOCK;
@@ -4404,34 +4534,180 @@ fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) ->
     all
 }
 
-/// Makes `block` read-only: another view of a page a copy is about to take
-/// through its own, so that a write through this one faults too. It is not
-/// noted clean: the copies of title memory at this view have not taken the
-/// page ([`guard`] tells such a block as written, then notes it clean).
-/// One that is clean stays so: had the page been written since its copies
-/// took it, [`open`] would have opened it. Whether it is read-only now.
-fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
-    // (`old` other than these: never the direct way, which says read-write.)
+/// Whether the other views of the pages a refresh takes are made read-only
+/// a run of neighbouring blocks at a time (`VICTORY_ALIAS_RUNS`, on; `0`:
+/// each with a protection change of its own, as before; A/B-able by that
+/// name).
+///
+/// The blocks a refresh takes were already made read-only by runs
+/// ([`protect_here`]); each other view of their pages was a change of its
+/// own. Where the title streams (the pool of the boat save, issue #111: 590
+/// blocks mapped and 380 unmapped a frame) a frame made 379 blocks read-only
+/// in 85 changes and 726 other views of them in 726 (run 1206's book of
+/// faults), each under the guards' lock, and the submitting thread's
+/// refreshes took as long as all the changes together. The title shows a
+/// pool's pages in the same order in each of its views, so the other views
+/// of a run are mostly a run too.
+fn alias_runs() -> bool {
+    crate::toggled!("VICTORY_ALIAS_RUNS")
+}
+
+/// Since the start, with [`alias_runs`]: other views made read-only in a run
+/// with their neighbours, the changes that took, those made alone, the
+/// nanoseconds of the runs' changes and of the others', and the runs that
+/// could not be made read-only whole.
+#[cfg(any(feature = "diagnostics", test))]
+static ALIAS_RUNS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg(feature = "diagnostics")]
+fn count_alias_runs(blocks: u64, calls: u64, alone: u64, ns: u64, failed: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    ALIAS_RUNS[0].fetch_add(blocks, Relaxed);
+    ALIAS_RUNS[2].fetch_add(alone, Relaxed);
+    ALIAS_RUNS[if calls != 0 { 3 } else { 4 }].fetch_add(ns, Relaxed);
+    ALIAS_RUNS[5].fetch_add(failed, Relaxed);
+    let n = ALIAS_RUNS[1].fetch_add(calls, Relaxed) + calls;
+    if calls != 0 && n >= 1024 && n.is_power_of_two() {
+        tracing::info!(
+            blocks = ALIAS_RUNS[0].load(Relaxed),
+            changes = n,
+            alone = ALIAS_RUNS[2].load(Relaxed),
+            runs_ms = ALIAS_RUNS[3].load(Relaxed) / 1_000_000,
+            alone_ms = ALIAS_RUNS[4].load(Relaxed) / 1_000_000,
+            failed = ALIAS_RUNS[5].load(Relaxed),
+            "other views of taken pages made read-only by runs so far (VICTORY_ALIAS_RUNS=0: each alone)"
+        );
+    }
+}
+
+/// [`cover`] with [`alias_runs`]: what [`protect_alias`] looks at is looked
+/// at for every other view first, then those to make read-only are, a run of
+/// neighbours with one change; a run that cannot be made so whole (two
+/// reservations, a block that is not there) is made block by block, as
+/// before.
+fn cover_by_runs(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) -> bool {
+    let mut all = true;
+    // The other views' blocks to make read-only, each with the block of
+    // `[from, to)` it shows the page of.
+    let mut due: Vec<(usize, usize)> = Vec::new();
+    for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
+        let block = page / BLOCK;
+        if !g.protected.contains(block) {
+            continue; // not there, or not ours to guard
+        }
+        #[cfg(feature = "diagnostics")]
+        ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        g.aliased.insert(block);
+        for other in others {
+            match alias_due(g, other / BLOCK, claims.as_deref_mut()) {
+                Some(true) => due.push((other / BLOCK, block)),
+                Some(false) => {}
+                None => {
+                    all = false;
+                    g.clean.remove(block);
+                }
+            }
+        }
+    }
+    due.sort_unstable();
+    let mut i = 0;
+    while i < due.len() {
+        // (The same view twice: two blocks of the range show its page.)
+        let mut k = i + 1;
+        while k < due.len() && due[k].0 <= due[k - 1].0 + 1 {
+            k += 1;
+        }
+        let (first, last) = (due[i].0, due[k - 1].0 + 1);
+        #[cfg(feature = "diagnostics")]
+        let started = crate::clock::Instant::now();
+        let whole = last - first >= 2 && alias_run(g, first, last);
+        if !whole {
+            for &(other, block) in &due[i..k] {
+                if !alias_one(g, other) {
+                    all = false;
+                    g.clean.remove(block);
+                }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let ns = started.elapsed().as_nanos() as u64;
+            if whole {
+                count_alias_runs((last - first) as u64, 1, 0, ns, 0);
+            } else {
+                count_alias_runs(0, 0, (k - i) as u64, ns, (last - first >= 2) as u64);
+            }
+        }
+        i = k;
+    }
+    all
+}
+
+/// What [`protect_alias`] looks at before it changes `block`'s protection:
+/// `Some(false)` if it is read-only already, `None` if it cannot be made so
+/// now, `Some(true)` if it is to be made so ([`PROTECTED`] says so from
+/// here on).
+fn alias_due(g: &Guards, block: usize, claims: Option<&mut Claims>) -> Option<bool> {
     if let Some(claims) = claims
         && !claims.holds(block)
         && !claims.try_one(block)
     {
         // Another changes it now (a fault opens it): not covered.
-        return false;
+        return None;
     }
     g.aliased.insert(block);
     if g.protected.contains(block) {
-        return true;
+        return Some(false);
     }
     if g.left_alone(block) || g.rests(block, rest()) || crate::inplace::home_stays_writable(block * BLOCK, BLOCK) {
-        return false;
+        return None;
     }
     // Ahead of the protection.
     PROTECTED.set(block);
     if left_alone_block(block) {
         PROTECTED.clear(block);
-        return false;
+        return None;
+    }
+    Some(true)
+}
+
+/// Blocks `[first, last)`, each found due by [`alias_due`], made read-only
+/// with one change: whether done. If not they are as they were, and still
+/// due.
+fn alias_run(g: &Guards, first: usize, last: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    #[cfg(feature = "diagnostics")]
+    let started = crate::clock::Instant::now();
+    let got = set_protection(first, last, false);
+    #[cfg(feature = "diagnostics")]
+    tally(8, started.elapsed().as_nanos() as u64);
+    match got {
+        Some(PAGE_READWRITE | PAGE_READONLY) => {
+            #[cfg(feature = "diagnostics")]
+            tally(5, (last - first) as u64);
+            for block in first..last {
+                g.protected.insert(block);
+                #[cfg(feature = "diagnostics")]
+                crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
+            }
+            true
+        }
+        Some(mut old) => {
+            // Not all for us to guard: as it was, and block by block.
+            // SAFETY: title view memory; only its protection changes.
+            unsafe { VirtualProtect((first * BLOCK) as *const _, (last - first) * BLOCK, old, &mut old) };
+            false
+        }
+        None => false,
+    }
+}
+
+/// `block`, found due by [`alias_due`], made read-only: whether it is.
+fn alias_one(g: &Guards, block: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    // (`old` other than these: never the direct way, which says read-write.)
+    if g.protected.contains(block) {
+        return true;
     }
     #[cfg(feature = "diagnostics")]
     let started = crate::clock::Instant::now();
@@ -4455,6 +4731,20 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     }
     PROTECTED.clear(block);
     false
+}
+
+/// Makes `block` read-only: another view of a page a copy is about to take
+/// through its own, so that a write through this one faults too. It is not
+/// noted clean: the copies of title memory at this view have not taken the
+/// page ([`guard`] tells such a block as written, then notes it clean).
+/// One that is clean stays so: had the page been written since its copies
+/// took it, [`open`] would have opened it. Whether it is read-only now.
+fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool {
+    match alias_due(g, block, claims) {
+        Some(true) => alias_one(g, block),
+        Some(false) => true,
+        None => false,
+    }
 }
 
 /// [`protect`] for one range, without the other views of its pages.
@@ -4946,7 +5236,37 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
         ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    if map_keeps_guards() {
+        // Not clean, and not known by their bits: the next asking at each
+        // tells it as written and guards the new view with it ([`guard`],
+        // [`cover`]). A write through one of them faults and opens it, as
+        // before.
+        for &block in &blocks {
+            g.clean.remove(block);
+            PUBLISHED.clear(block);
+        }
+        return;
+    }
     unguard(&g, &blocks);
+}
+
+/// Whether a view the runtime maps leaves the guarded views of its pages
+/// read-only, not clean any more (`VICTORY_MAP_KEEP_GUARDS`, on; `0`: they
+/// are opened, as before; A/B-able by that name).
+///
+/// The new view is writable, so what is guarded of the same pages at other
+/// addresses has to be looked at again: it was opened for that (a change of
+/// protection each, with the guards held alone, on the title's thread that
+/// maps), and made read-only again when the page was next taken, each view
+/// with a change of its own. Where the title streams, it maps 450 to 600
+/// views of 64 KiB a frame (the pool of the boat save, issue #111): 180 to
+/// 265 blocks a frame of its one view of all its pages, which it never
+/// writes through, were opened and made read-only again so (runs 1206, 1225
+/// and 1226's books of faults). A block that is read-only and not clean is
+/// what a write fault leaves of a page's other views already
+/// ([`open_one_view`]).
+fn map_keeps_guards() -> bool {
+    crate::toggled!("VICTORY_MAP_KEEP_GUARDS")
 }
 
 /// The runtime is about to unmap a view of which it maps a part again at
@@ -5197,6 +5517,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::faultbook::note(crate::faultbook::What::Mapped, at / BLOCK, at.saturating_add(len).div_ceil(BLOCK), 0);
     forget_directly(at, len);
     invalidate_res_range(at, len);
     crate::texback::remapped(at, len);
@@ -5249,6 +5571,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::faultbook::note(crate::faultbook::What::Unmapped, at / BLOCK, at.saturating_add(len).div_ceil(BLOCK), 0);
     forget_directly(at, len);
     invalidate_res_range(at, len);
     crate::texback::remapped(at, len);
@@ -6803,6 +7127,50 @@ mod tests {
         drop_views(section, &[guarded, other], SIZE);
     }
 
+    /// A view mapped beside guarded ones leaves them read-only
+    /// (`VICTORY_MAP_KEEP_GUARDS`): each checks its pages again, once, the
+    /// new view is guarded by the first that does, and a write through it,
+    /// or through one of the others, is seen at all of them.
+    #[test]
+    fn a_view_mapped_beside_guarded_ones_leaves_them_read_only() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        const SIZE: usize = 2 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        let pages = |view: usize, block: usize| (view + block * BLOCK) / PAGE;
+        let both = |view: usize| vec![pages(view, 0), pages(view, 1)];
+        let read_only = |at: usize| !writable(at) && !writable(at + BLOCK);
+        for view in [one, two] {
+            assert_eq!(guard(view, view + SIZE), Some(both(view)));
+            assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        }
+        // SAFETY: a third view of the section, unmapped at the end.
+        let three = unsafe { MapViewOfFile(section as _, FILE_MAP_WRITE, 0, 0, SIZE) }.Value as usize;
+        assert_ne!(three, 0);
+        forget_test_range(three, SIZE);
+        crate::inplace::title_memory_view(three, SIZE, section, 0);
+        if map_keeps_guards() {
+            assert!(read_only(one) && read_only(two));
+        }
+        assert!(writable(three) && !published(one, one + SIZE) && !published(two, two + SIZE));
+        // The first check guards the new view too.
+        assert_eq!(guard(one, one + SIZE), Some(both(one)));
+        assert!(read_only(one) && read_only(two) && read_only(three));
+        assert_eq!(guard(two, two + SIZE), Some(both(two)));
+        for view in [one, two] {
+            assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        }
+        // SAFETY (both writes): a view, opened by the handler.
+        unsafe { ((three + BLOCK + 8) as *mut u8).write(1) };
+        for view in [two, one] {
+            assert_eq!(guard(view, view + SIZE), Some(vec![pages(view, 1)]));
+            assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        }
+        unsafe { ((two + 8) as *mut u8).write(1) };
+        assert_eq!(guard(one, one + SIZE), Some(vec![pages(one, 0)]));
+        assert_eq!(guard(one, one + SIZE), Some(Vec::new()));
+        drop_views(section, &[one, two, three], SIZE);
+    }
+
     /// A write of the runtime's own, told at one view of the pages
     /// (`writing`): the other views' next checks report the pages written.
     #[test]
@@ -6913,6 +7281,71 @@ mod tests {
         drop_views(section, &[one, two], BLOCK);
     }
 
+    /// The other views of a run of blocks are made read-only with it, a run
+    /// of them at a time (`VICTORY_ALIAS_RUNS`), and a write through any of
+    /// them is seen; a block of the other view that rests is left open, and
+    /// its neighbours on both sides are made read-only all the same.
+    #[test]
+    fn the_other_views_of_a_run_are_guarded_as_runs() {
+        use std::sync::atomic::Ordering::Relaxed;
+        struct ResetRest;
+        impl Drop for ResetRest {
+            fn drop(&mut self) {
+                REST_IN_TEST.set(std::time::Duration::ZERO);
+            }
+        }
+        let _reset = ResetRest;
+        const SIZE: usize = 4 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        let pages = |view: usize, block: usize| (view + block * BLOCK) / PAGE;
+        let all = |view: usize| (0..4).map(|block| pages(view, block)).collect::<Vec<_>>();
+        let rests = |rests: bool| REST_IN_TEST.set(std::time::Duration::from_secs(if rests { 3600 } else { 0 }));
+        let before = [0, 1].map(|i| ALIAS_RUNS[i].load(Relaxed));
+        assert_eq!(guard(one, one + SIZE), Some(all(one)));
+        if alias_runs() && cfg!(feature = "diagnostics") {
+            // (Other tests count too: at least these four, in at least one change.)
+            assert!(ALIAS_RUNS[0].load(Relaxed) >= before[0] + 4 && ALIAS_RUNS[1].load(Relaxed) > before[1]);
+        }
+        for block in 0..4 {
+            assert!(!writable(one + block * BLOCK) && !writable(two + block * BLOCK), "block {block}");
+        }
+        assert_eq!(guard(one, one + SIZE), Some(Vec::new()));
+        // SAFETY (all): a view, opened by the handler.
+        unsafe { ((two + 2 * BLOCK + 8) as *mut u8).write(1) };
+        assert!(writable(two + 2 * BLOCK) && !writable(two + BLOCK) && !writable(two + 3 * BLOCK));
+        assert_eq!(guard(one, one + SIZE), Some(vec![pages(one, 2)]));
+        assert!(!writable(two + 2 * BLOCK));
+        assert_eq!(guard(two, two + SIZE), Some(all(two)), "never taken through this view");
+        assert_eq!(guard(two, two + SIZE), Some(Vec::new()));
+        assert_eq!(guard(one, one + SIZE), Some(Vec::new()));
+
+        // Both views mapped anew, one block of the second taken and written
+        // through, which rests: the first view's run is taken around it.
+        for view in [one, two] {
+            title_memory_remapped(view, SIZE);
+            crate::inplace::title_memory_view(view, SIZE, section, 0);
+        }
+        assert_eq!(guard(two + BLOCK, two + 2 * BLOCK), Some(vec![pages(two, 1)]));
+        unsafe { ((two + BLOCK + 8) as *mut u8).write(1) };
+        rests(true);
+        assert_eq!(guard(one, one + SIZE), Some(all(one)));
+        for block in [0, 2, 3] {
+            assert!(!writable(one + block * BLOCK) && !writable(two + block * BLOCK), "block {block}");
+        }
+        assert!(writable(two + BLOCK), "it rests");
+        assert_eq!(guard(one, one + SIZE), Some(vec![pages(one, 1)]), "told as written while its other view rests");
+        rests(false);
+        assert_eq!(guard(one, one + SIZE), Some(vec![pages(one, 1)]));
+        assert!(!writable(two + BLOCK));
+        assert_eq!(guard(one, one + SIZE), Some(Vec::new()));
+        // A write through each block of the other view is seen.
+        for block in 0..4 {
+            unsafe { ((two + block * BLOCK + 8) as *mut u8).write(1) };
+            assert_eq!(guard(one, one + SIZE), Some(vec![pages(one, block)]), "block {block}");
+        }
+        drop_views(section, &[one, two], SIZE);
+    }
+
     /// What is put in beside a guard is told at every view, once, and the
     /// block stays read-only; until it has had its share.
     #[test]
@@ -6958,6 +7391,71 @@ mod tests {
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// What the runtime brings into title memory by a view of our own or
+    /// its own (`VICTORY_STREAM_BESIDE`) is there at every view of the pages,
+    /// leaves them read-only, and is told at each view's next asking, once;
+    /// a view that a write had opened stays open, and is told as any written
+    /// block is.
+    #[test]
+    fn what_the_runtime_brings_in_beside_the_guards_is_told() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        crate::title_memory_section(section, SIZE as u64, true);
+        let pages = |view: usize, block: usize| (view + block * BLOCK) / PAGE;
+        let both = |view: usize| vec![pages(view, 0), pages(view, 1)];
+        let read_only = |at: usize| !writable(at) && !writable(at + BLOCK);
+        for view in [one, two] {
+            assert_eq!(guard(view, view + SIZE), Some(both(view)));
+        }
+        for view in [one, two] {
+            assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        }
+        // (Other tests hold changes of mapping for a moment.)
+        let put = |at: usize, bytes: &[u8]| {
+            for _ in 0..10_000 {
+                if put_in_beside(at, bytes) {
+                    return true;
+                }
+                std::thread::yield_now();
+            }
+            false
+        };
+        // Across the two blocks, through the first view's addresses.
+        assert!(put(one + BLOCK - 100, &[7; 300]));
+        // SAFETY (all reads): the views the title reads them by.
+        for at in [two + BLOCK - 100, two + BLOCK + 199, one + BLOCK - 1] {
+            assert_eq!(unsafe { (at as *const u8).read_volatile() }, 7);
+        }
+        assert_eq!(unsafe { ((two + BLOCK + 200) as *const u8).read_volatile() }, 0);
+        assert!(read_only(one) && read_only(two));
+        assert!(!published(one, one + SIZE) && !published(two, two + SIZE));
+        for view in [two, one] {
+            assert_eq!(guard(view, view + SIZE), Some(both(view)));
+            assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        }
+        // Come in by a window of the runtime's, and told at one view.
+        came_beside(two + BLOCK, 16);
+        assert!(read_only(one) && read_only(two));
+        for view in [one, two] {
+            assert_eq!(guard(view, view + SIZE), Some(vec![pages(view, 1)]));
+            assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        }
+        // A view the title's write opened stays open.
+        // SAFETY: a view, opened by the handler.
+        unsafe { ((one + 8) as *mut u8).write(1) };
+        assert!(put(one + 16, &[9; 16]));
+        assert!(writable(one) && !writable(two));
+        assert_eq!(unsafe { ((two + 16) as *const u8).read_volatile() }, 9);
+        for view in [one, two] {
+            assert_eq!(guard(view, view + SIZE), Some(vec![pages(view, 0)]));
+            assert_eq!(guard(view, view + SIZE), Some(Vec::new()));
+        }
+        // Too long, or not in a view: not taken.
+        assert!(!put_in_beside(one, &vec![0; BESIDE_MOST + 1]) && !put_in_beside(one, &[]));
+        drop_views(section, &[one, two], SIZE);
+        assert!(!put_in_beside(one, &[1; 8]), "no view there any more");
     }
 
     /// Stores that fault, and copies, as the title makes them: what is there
