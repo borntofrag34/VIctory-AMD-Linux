@@ -3715,6 +3715,65 @@ The change stays within the runs' own noise. A dark room seen when the camera tu
 (`a_32_bit_wait_compares_the_value_through_its_mask`, `an_idle_window_the_card_wrote_stays_while_its_memory_is_there`).
 All five merged on, under the rule for neutral changes.
 
+### Null buffer UAVs of the view's kind, the audio mix's lock, the queue's suspend, and three switch and crash traps (issue #109 points 2-4 and later, runs 1113-1132, 2026-12-07)
+
+**Null buffer UAVs of the view's kind (`VICTORY_NULL_UAV_KIND=0`: typed `R32_UINT` for every buffer, as before).**
+From lobomfz/VIctory-xmem PR 671 (`a4a66af`). When the host cannot make a buffer UAV, `null_for` wrote a
+typed null whatever the title's view was. Translated shaders read raw and structured buffers through raw
+handles, and vkd3d-proton makes a raw view a storage buffer and a typed one a texel buffer. `null_buffer_uav_desc`
+now writes `R32_TYPELESS` with `D3D12_BUFFER_UAV_FLAG_RAW` unless the view is typed (stride 0, not raw, a
+format). The typed null is the old one, byte for byte. Raw nulls are counted at powers of two (`a null buffer
+UAV made raw`). The count reached `n=16384` in every car park run and `n=32768` in every boat run, so
+16-65 thousand nulls a run were of the wrong kind before. Two unit tests from the PR
+(`null_buffer_uavs_encode_the_handle_kind`, `null_buffer_uavs_are_accepted_by_the_device`).
+
+**The audio mix gives the stream lock back when it has no output (`VICTORY_AUDIO_MIX_UNLOCK=0`: left as
+the title has it).** From iceboerg00/larp-amd 434b085b (gamingwithhomie/larp PR #211). `aud_mix_output_streams_q`
+(+0x5267720) takes the stream manager's lock and, with no output stream, returns by the `je` at +0x5267747
+without releasing it. When the title cannot open the default playback device, the audio thread then waits
+forever and the title stops at the `int3` of +0x4dcbc9d, which `VICTORY_ASSERT_NOP` only hides. The `je`
+(`0f 84 ae 05 00 00`) becomes `0f 84 32 05 00 00`, to the function's own exit that releases the lock
+(+0x5267c7f, its 30 bytes checked first). A `resolution.rs` site, no hook. Every on run logs
+`audio mix: the early return gives the stream lock back ... done=Done`. Not tested with no audio output (a
+launch with the PipeWire sink missing): preventive.
+
+**The command queue's Suspend and Resume (`VICTORY_QUEUE_SUSPEND=0`: `E_NOTIMPL`, as before).** From
+gamingwithhomie/larp PR 1492. Slots 21/22 (0xb8/0xc0 in the title's newer layout) were empty. Suspend now
+settles what was sent to the card (`settle_for_suspend`, `WHY_SYNC`) and returns `S_OK`; Resume returns
+`S_OK`. Runs end by a kill, which never reaches it, so two runs closed the window instead, as the close
+button does (`tools/close-window.sh` as a `SIDE=` tool, through `tools/x-close.py`: `WM_DELETE_WINDOW`, which
+Wine turns into `WM_SYSCOMMAND SC_CLOSE`; a bare `WM_CLOSE` from `taskkill` is ignored by the title, runs
+1127-1130). Run 1131 (on): `queue: suspended by the title (0xb8), its submissions settled ms=5.649`, then
+`title suspended; ending the title` 25 ms after the close. Run 1132 (off): the warning, then the end 31 ms
+after the close. The exit is no longer.
+
+**Switches read by their presence.** From tyr0nsur/Darner c75b8c58 and b89f06df. `VICTORY_STRICT_JOINS` and
+`VICTORY_MESH_OUTPUT_STRICT` are on only at `1`; `VICTORY_ROOT_SRV_DIRECT` through `switch::on`. Each was on
+whenever its variable existed, so `=0` turned it on (40 programs stop drawing with strict joins). The grep
+the issue asked for found one more: `VICTORY_CAPTURE_WORLD`, which kept frames at `=0` (and a run that keeps
+frames does not compare). Unset is as before for all four; the shader cache key already holds the value, so
+no translation changes. The translator's refusals were not counted again.
+
+**Two ws2_32 exports Proton lacks.** From tyr0nsur/Darner 3c12163b. Proton Experimental's `ws2_32.dll` has
+neither `WSAConnectByList` nor `GetAddrInfoExA`, and `host!` panics when an export is missing. Both now fail
+with `WSAEOPNOTSUPP` and log once per name (`ws2_32: the host lacks this export`). The title called neither in
+these runs (the line came in none). `net::only_loopback_is_reachable`, one of the unit tests that failed on
+`linux-wine`, failed on exactly that (`ws2_32.dll lacks WSAConnectByList`) and passes now.
+
+**The render target count is bounded at eight.** From tyr0nsur/Darner e233b4d5, in our form. `state::targets`
+sized a `Vec` with the title's count; `target_handles` fills a fixed 8-entry array. Counts past eight are
+logged at powers of two (`render targets past eight`): none in any run. Unit test
+`render_target_counts_past_eight_take_the_first_eight`.
+
+Runs 1113-1120 at Gapfels' car park, still-awake keys, `play-1080p.sh`'s line of the day (FSR 4.1.2
+balanced, `UNCLAMPED`, preset B), the same exe by turns, the three switches at 0 for off. Mean fps from
+55 s: on 63.2 / 64.7 / 65.8 / 64.1 (mean 64.4, p90 low 62.6); off 65.2 / 62.8 / 61.8 / 61.9 (mean 62.9,
+p90 low 59.4). Runs 1121-1126, boat save by turns, from 65 s: on 64.6 / 65.9 / 63.2 (mean 64.6, p90 low
+45.5); off 65.9 / 64.0 / 62.5 (mean 64.1, p90 low 44.5). No error, no amdgpu timeout or reset. Unit tests
+(own prefix, `--no-fail-fast`, victory-gpu, victory-hle, victory-loader): the five new ones pass; only the
+six already known on `linux-wine` fail (four in victory-gpu, `a_kept_blob_past_the_link_limit_is_copied`,
+`load_probe`). All six merged on, under the rule for neutral changes.
+
 ### Title lists with nothing for the card left out of their submission: `VICTORY_SKIP_EMPTY_LISTS` (issue #116, runs 1091-1093, 2026-12-07)
 
 ReVictory-RDNA3 f4643bdc with its follow-up 7fa3d9b9 (larp generation, re-done by hand): on Windows, on someone else's RX 7900 XTX, ~190 lists a frame with no work were left out, and the ~6 µs gaps between them gave +6.5 % fps. Here, a title list sent ahead is left out of `ExecuteCommandLists` when `HostList::untouched()` is true and no barrier was recorded into it. `rec::Rec`, which every host list goes through, notes each `barriers()` call and each `list7()` use (the newer kind of barrier, depth bounds); `Host::execute`, `execute_own` (the present's copy) and the unclamped wait mark their lists; our steps' list always goes; a part left with no list gets no queue call. Off with `VICTORY_GPU_TIMING`. A diagnostics line counts the lists a frame.
