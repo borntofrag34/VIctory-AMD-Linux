@@ -4678,6 +4678,11 @@ pub(crate) fn settle_for_present() {
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
+/// [`settle_now`] for a queue the title suspends (`crate::queue`): what it
+/// was given has run when the call returns (larp PR 1492).
+pub(crate) fn settle_for_suspend() {
+    settle_now(WHY_SYNC);
+}
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`). A list goes

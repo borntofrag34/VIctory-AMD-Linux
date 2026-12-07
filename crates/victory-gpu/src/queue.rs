@@ -1317,6 +1317,49 @@ extern "system" fn copy_page_mappings(
     S_OK
 }
 
+/// Suspend (0xb8 in newer queues): the title calls it on its way to being
+/// suspended, when the window is closed (title+0x24900a5). The slot was
+/// empty: `E_NOTIMPL`, and a "method not implemented" warning at every exit.
+/// The submissions sent to the card are settled, so the queue is idle as a
+/// suspended one is, and the call succeeds; arguments are not read
+/// (gamingwithhomie/larp PR 1492, issue #109). Logged once, with the time the
+/// settle took. `VICTORY_QUEUE_SUSPEND=0`: `E_NOTIMPL` as before.
+extern "system" fn suspend(_: This) -> HRESULT {
+    if !queue_suspend_on() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!("queue: suspend (0xb8) not answered (VICTORY_QUEUE_SUSPEND=0)");
+        }
+        return object::E_NOTIMPL;
+    }
+    let start = std::time::Instant::now();
+    #[cfg(windows)]
+    crate::host::settle_for_suspend();
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            ms = start.elapsed().as_secs_f64() * 1e3,
+            "queue: suspended by the title (0xb8), its submissions settled"
+        );
+    }
+    S_OK
+}
+
+/// Resume (0xc0 in newer queues): nothing was stopped by [`suspend`], so
+/// the queue takes work again at once.
+extern "system" fn resume(_: This) -> HRESULT {
+    if !queue_suspend_on() {
+        return object::E_NOTIMPL;
+    }
+    S_OK
+}
+
+/// `VICTORY_QUEUE_SUSPEND`: on unless `0`.
+fn queue_suspend_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_SUSPEND").is_none_or(|v| v != "0"))
+}
+
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -1327,7 +1370,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 17] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1338,6 +1381,8 @@ const METHODS: [(usize, *const ()); 15] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (21, suspend as *const ()),              // 0xa8 (newer 0xb8)
+    (22, resume as *const ()),               // 0xb0 (newer 0xc0)
     (26, desc as *const ()),                 // 0xd0
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0
@@ -1374,6 +1419,18 @@ static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Suspend and resume answer where the title calls them in newer
+    /// queues (0xb8, 0xc0), and are a success (larp PR 1492).
+    #[test]
+    fn suspend_and_resume_are_in_the_newer_table() {
+        let newer = queue_table(true);
+        assert_eq!(newer[0xb8 / 8], suspend as *const ());
+        assert_eq!(newer[0xc0 / 8], resume as *const ());
+        if std::env::var_os("VICTORY_QUEUE_SUSPEND").is_none() {
+            assert_eq!(resume(std::ptr::null_mut()), S_OK);
+        }
+    }
 
     /// Where a queue's signal is: newer layouts have it two slots later.
     /// Another test may switch layouts while this one runs, so the queue's
