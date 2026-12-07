@@ -4407,17 +4407,7 @@ impl HostHeap {
     /// nothing without locking `self.kept[index]`.
     pub(crate) fn null_raw_uav_at_unkept(&self, index: u32) {
         let Some(host) = host() else { return };
-        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    NumElements: 1,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                    ..Default::default()
-                },
-            },
-        };
+        let desc = raw_null_uav_desc();
         // SAFETY: a slot of our heap; a null resource is allowed with a desc.
         unsafe {
             host.device.CreateUnorderedAccessView(
@@ -6737,15 +6727,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         }
         _ => return null_view(at),
     };
-    let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
-    } else {
-        null_uav_desc(dimension)
-    };
+    let desc = if buffer { null_buffer_uav_desc(view) } else { null_uav_desc(dimension) };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
         host.device.CreateUnorderedAccessView(
@@ -6755,6 +6737,48 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             at,
         )
     };
+}
+
+/// A raw null buffer UAV (`R32_TYPELESS`, one element).
+fn raw_null_uav_desc() -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                NumElements: 1,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// A null buffer UAV of the kind the title's view is. Translated shaders
+/// read raw and structured buffers through raw handles, and vkd3d-proton
+/// makes a raw view a storage buffer and a typed one a texel buffer, so a
+/// typed `R32_UINT` null under a raw handle is a mismatch ("UAV Dimension
+/// Expected: RawBuffer, In Descriptor: TypedBuffer" under GPU validation,
+/// larp #704). Only a typed view (stride 0, not raw, a format) gets the
+/// typed null; the others a raw one (xmem PR 671, a4a66af).
+/// `VICTORY_NULL_UAV_KIND=0` makes them all typed, as before. Raw nulls are
+/// counted in the log at powers of two (`a null buffer UAV made raw`).
+fn null_buffer_uav_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let typed = view_elements(view)
+        .is_some_and(|(stride, raw, format)| stride == 0 && !raw && format != DXGI_FORMAT_UNKNOWN.0 as u32);
+    if typed || !crate::toggled!("VICTORY_NULL_UAV_KIND") {
+        return D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        };
+    }
+    static RAW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = RAW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(n, "a null buffer UAV made raw");
+    }
+    raw_null_uav_desc()
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
@@ -7539,6 +7563,57 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(constant_bytes(480), 512);
         assert_eq!(constant_bytes(64 << 10), 64 << 10);
         assert_eq!(constant_bytes(u32::MAX), 64 << 10);
+    }
+
+    /// Raw and structured buffer views get a raw null, typed ones a typed
+    /// null (xmem PR 671).
+    #[test]
+    fn null_buffer_uavs_encode_the_handle_kind() {
+        let ordinary =
+            |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        let mut buffer = [0; 14];
+        buffer[0] = 1;
+        let mut placed = [0; 16];
+        placed[..10].copy_from_slice(&[0, 1, 0, 0, 64, 16, 0, 0, 0, 0]);
+        for (view, format, flags) in [
+            // the resource's own description
+            (View::Unordered(0, 0, None), DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_UAV_FLAG_RAW),
+            // raw
+            (ordinary(39, 0, 1), DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_UAV_FLAG_RAW),
+            // structured, placed in memory
+            (View::Placed(true, buffer, placed), DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_UAV_FLAG_RAW),
+            // typed R32_UINT
+            (ordinary(42, 0, 0), DXGI_FORMAT_R32_UINT, D3D12_BUFFER_UAV_FLAG_NONE),
+        ] {
+            let desc = null_buffer_uav_desc(&view);
+            assert_eq!(desc.Format, format);
+            assert_eq!(desc.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+            // SAFETY: this description names a buffer.
+            let buffer = unsafe { desc.Anonymous.Buffer };
+            assert_eq!(buffer.Flags, flags);
+            assert_eq!(buffer.StructureByteStride, 0);
+        }
+    }
+
+    /// Raw, structured and typed nulls in one heap leave the device alive.
+    #[test]
+    fn null_buffer_uavs_are_accepted_by_the_device() {
+        let Some(host) = host() else { return };
+        let Some(heap) = HostHeap::new(false, 4) else { return };
+        let ordinary =
+            |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        let mut buffer = [0; 14];
+        buffer[0] = 1;
+        let mut placed = [0; 16];
+        placed[..10].copy_from_slice(&[0, 1, 0, 0, 64, 16, 0, 0, 0, 0]);
+        for (slot, view) in [ordinary(39, 0, 1), ordinary(42, 0, 0), View::Placed(true, buffer, placed)]
+            .iter()
+            .enumerate()
+        {
+            null_for(view, heap.cpu(slot as u32));
+        }
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     /// A null 3D UAV made on the real device leaves it alive.
