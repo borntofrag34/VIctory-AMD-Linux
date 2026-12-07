@@ -2024,8 +2024,47 @@ mod state {
             }
         });
     }
+    /// `D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT`: the most render targets one
+    /// `OMSetRenderTargets` call names. D3D12 refuses more, and `thin::targets`
+    /// already takes the count `min(8)`.
+    pub(super) const RENDER_TARGETS: usize = 8;
+
+    /// The render target handles of an `OMSetRenderTargets` call: the first
+    /// [`RENDER_TARGETS`] of the title's array, or with one range that many
+    /// following the first at the render target view size (128 bytes). A
+    /// count past eight used to size a heap vector (`u32::MAX`: 32 GB, and a
+    /// refused allocation aborts the process) and reach the host list, whose
+    /// command D3D12 refuses (Darner e233b4d5). Counts past eight are logged
+    /// at powers of two (`render targets past eight`).
+    pub(super) fn target_handles(
+        count: u32,
+        handles: *const u64,
+        one_range: i32,
+        range: &mut [u64; RENDER_TARGETS],
+    ) -> &[u64] {
+        if count as usize > RENDER_TARGETS {
+            static PAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = PAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(n, count, "render targets past eight: the first eight are bound");
+            }
+        }
+        let count = (count as usize).min(RENDER_TARGETS);
+        if one_range != 0 && !handles.is_null() {
+            // SAFETY: the title passes the first handle.
+            let first = unsafe { *handles };
+            for (i, slot) in range[..count].iter_mut().enumerate() {
+                *slot = first + 128 * i as u64;
+            }
+            &range[..count]
+        } else {
+            items(handles, count as u32)
+        }
+    }
+
     /// `(count, handles, one range, depth)`: with one range, the handles
-    /// follow the first at the render target view size (128 bytes).
+    /// follow the first at the render target view size (128 bytes). At most
+    /// [`RENDER_TARGETS`], as D3D12 takes (`target_handles`).
     pub(super) extern "system" fn targets(
         this: This,
         count: u32,
@@ -2033,16 +2072,11 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
-            // SAFETY: the title passes the first handle.
-            let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
-        } else {
-            items(handles, count).to_vec()
-        };
+        let mut range = [0u64; RENDER_TARGETS];
+        let handles = target_handles(count, handles, one_range, &mut range);
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| s.set_targets(list, handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2969,6 +3003,30 @@ mod tests {
             levels,
             volume: false,
         }
+    }
+
+    /// `OMSetRenderTargets` takes at most eight targets, as D3D12 does: a
+    /// count past that is not sized into a heap vector nor bound on the host
+    /// list (Darner e233b4d5).
+    #[cfg(windows)]
+    #[test]
+    fn render_target_counts_past_eight_take_the_first_eight() {
+        let mut range = [0u64; 8];
+        // One range: the eight views that follow the first, not nine.
+        let first = 0x4000u64;
+        let taken = state::target_handles(9, &first, 1, &mut range);
+        let expected: Vec<u64> = (0..8).map(|i| first + 128 * i).collect();
+        assert_eq!(taken, expected.as_slice());
+        // Fewer than eight: as many as asked.
+        assert_eq!(state::target_handles(3, &first, 1, &mut range), &expected[..3]);
+        // The title's own array: the first eight handles of sixteen.
+        let title: Vec<u64> = (0..16).map(|i| 0x1000 + 128 * i).collect();
+        assert_eq!(state::target_handles(16, title.as_ptr(), 0, &mut range), &title[..8]);
+        // A count no array could hold: eight handles are read.
+        assert_eq!(state::target_handles(u32::MAX, title.as_ptr(), 0, &mut range), &title[..8]);
+        // No handles at all: nothing is bound.
+        assert!(state::target_handles(8, std::ptr::null(), 0, &mut range).is_empty());
+        assert!(state::target_handles(8, std::ptr::null(), 1, &mut range).is_empty());
     }
 
     #[test]
