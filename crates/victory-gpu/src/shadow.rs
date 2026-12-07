@@ -6139,6 +6139,38 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 /// goes when no list and no slot holds it any more. Returns how many.
 pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
+    // Looked for first, the tables shared (`VICTORY_LET_GO_LOOK`, on; `0`:
+    // both tables taken alone every time, as before). The runtime calls this
+    // for every range it maps anew, 20 times a frame and 540 where the title
+    // streams (the pool of the boat save, run 1134), and nearly never is
+    // anything in place there: taken alone, the buffers' table counts as
+    // changed, and every thread forgets what it remembered of it ([`FOUND`])
+    // and walks the table again for its next asks, behind this writer.
+    if crate::toggled!("VICTORY_LET_GO_LOOK") {
+        let n = LET_GO_LOOKS[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let window = {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            map.range((at.saturating_sub(WINDOW), 0)..(end, 0))
+                .any(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
+        };
+        let buffer = window || {
+            let map = buffers_read();
+            map.range(..(end, 0))
+                .rev()
+                .take(256)
+                .any(|(_, entry)| entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()))
+        };
+        if !buffer {
+            let none = LET_GO_LOOKS[1].fetch_add(1, Ordering::Relaxed) + 1;
+            if none.is_power_of_two() && none >= 1024 {
+                tracing::info!(
+                    "title memory mapped anew: {n} ranges looked at for what is in place there with the tables shared (VICTORY_LET_GO_LOOK=0: taken alone each time), \
+                     {none} of them held nothing in place and changed nothing"
+                );
+            }
+            return 0;
+        }
+    }
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
@@ -6164,6 +6196,10 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     }
     n
 }
+
+/// Ranges [`in_place_let_go`] looked at with the tables shared, and those of
+/// them that held nothing in place.
+static LET_GO_LOOKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// For the in-place census (`crate::inplace`): the title buffers (start,
 /// bytes, false) and the windows outside buffers that have a copy (start,
@@ -6333,6 +6369,7 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
         drop(map);
         return loose(address, end, len <= 1, any, reach);
     };
+    let len_asked = len;
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
@@ -6354,56 +6391,110 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-        // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
-                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                tracing::info!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    "a buffer's host copy is in the card's memory"
-                );
-                let card = Card {
-                    staging: buffer,
-                    before: Mutex::default(),
-                    dirty: Mutex::default(),
-                    sent: Mutex::default(),
-                touched: Default::default(),
-                listed: Default::default(),
-                me: std::sync::OnceLock::new(),
-                    size,
-                };
-                (on_card, Some(card))
+        // A copy, then. Made with the table let go (`VICTORY_BUFFER_MAKE_FREE`,
+        // on; `0`: under the table's lock, as before): new card memory is
+        // waited for until the card has mapped it (`crate::host::mapped`,
+        // half a millisecond to several behind what the card is doing), some
+        // seven times a frame in the cutscenes of the boat save (run 1134),
+        // and for that long every thread whose ask was not remembered stood
+        // at the table. In place stays under the lock above.
+        if crate::toggled!("VICTORY_BUFFER_MAKE_FREE") {
+            drop(map);
+            // One thread makes a buffer's copy; those that want the same one
+            // wait for it at its key, and find it in the table.
+            let making = BUFFERS_MAKING.claim(key);
+            if let Some(there) = buffers_read().get(&key).filter(|e| e.end == key.0 + len).and_then(|e| e.shadow.clone()) {
+                BUFFER_MADE_FREE[1].fetch_add(1, Ordering::Relaxed);
+                return Some(there);
             }
-            None => (buffer, None),
-        };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "large buffer copied to the host"
-            );
-        } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
+            let made = buffer_copy(key.0, len, size)?;
+            let mut map = buffers();
+            return match map.get_mut(&key) {
+                // The buffer is as it was, still without a copy.
+                Some(entry) if entry.end == key.0 + len && entry.shadow.is_none() => {
+                    let n = BUFFER_MADE_FREE[0].fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() && n >= 256 {
+                        tracing::info!(
+                            "title buffers: {n} copies made with the table let go (VICTORY_BUFFER_MAKE_FREE=0: under its lock), {} asks waited for one being made and took it, {} copies dropped (the buffer had gone or had one)",
+                            BUFFER_MADE_FREE[1].load(Ordering::Relaxed),
+                            BUFFER_MADE_FREE[2].load(Ordering::Relaxed)
+                        );
+                    }
+                    if made.card.is_some() {
+                        carded(&made);
+                    }
+                    entry.shadow = Some(made);
+                    entry.shadow.clone()
+                }
+                // In place meanwhile: that is the buffer's, this copy goes.
+                Some(entry) if entry.end == key.0 + len => {
+                    BUFFER_MADE_FREE[2].fetch_add(1, Ordering::Relaxed);
+                    let there = entry.shadow.clone();
+                    drop(map);
+                    drop(made);
+                    there
+                }
+                // The buffer went, or another one came at its place: asked anew.
+                _ => {
+                    BUFFER_MADE_FREE[2].fetch_add(1, Ordering::Relaxed);
+                    drop(map);
+                    drop(made);
+                    drop(making);
+                    lookup_reaching(address, len_asked, any, reach)
+                }
+            };
         }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-        shadow.card = card;
-        let shadow = Arc::new(shadow);
+        let shadow = buffer_copy(key.0, len, size)?;
         if shadow.card.is_some() {
             carded(&shadow);
         }
         entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
+}
+
+/// Copies of title buffers made with the table let go ([`lookup_reaching`]),
+/// the asks that waited for one another thread was making, and the copies
+/// made and not kept.
+static BUFFER_MADE_FREE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A copy of the title buffer `[start, start + len)` in `size` bytes of the
+/// PC's memory, with a side in the card's memory if it is a big one
+/// ([`card_for`]); not yet in [`BUFFERS`] nor among the copies with a card
+/// side ([`carded`]).
+fn buffer_copy(start: u64, len: u64, size: u64) -> Option<Arc<Shadow>> {
+    let (buffer, data) = host()?.shared_buffer(size)?;
+    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
+    // A big one, with `cards`: shaders get a buffer in the card's own
+    // memory, and the one just made is the CPU's side.
+    let (buffer, card) = match card_for(size) {
+        Some(on_card) => {
+            crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
+            tracing::info!(start = format_args!("{start:#x}"), len, "a buffer's host copy is in the card's memory");
+            let card = Card {
+                staging: buffer,
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                listed: Default::default(),
+                me: std::sync::OnceLock::new(),
+                size,
+            };
+            (on_card, Some(card))
+        }
+        None => (buffer, None),
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if len >= 16 << 20 {
+        tracing::info!(start = format_args!("{start:#x}"), len, "large buffer copied to the host");
+    } else {
+        tracing::debug!(start = format_args!("{start:#x}"), len, "buffer copied to the host");
+    }
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.card = card;
+    Some(Arc::new(shadow))
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
@@ -6620,6 +6711,53 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
+/// What is being made with its table let go, by the table's key: one thread
+/// makes it, and those that want the same thing wait for that one here, where
+/// they hold up nobody who wants something else.
+struct Making<K: 'static> {
+    keys: Mutex<Vec<K>>,
+    done: std::sync::Condvar,
+}
+
+/// A key held in a [`Making`] until it is dropped.
+struct Claim<K: PartialEq + 'static> {
+    making: &'static Making<K>,
+    key: K,
+}
+
+impl<K: PartialEq + Copy + 'static> Making<K> {
+    const fn new() -> Self {
+        Making { keys: Mutex::new(Vec::new()), done: std::sync::Condvar::new() }
+    }
+
+    /// Waits until nobody else is making `key`, and holds it. The table is
+    /// looked at again after this: whoever held the key may have filled it.
+    fn claim(&'static self, key: K) -> Claim<K> {
+        let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        while keys.contains(&key) {
+            keys = self.done.wait(keys).unwrap_or_else(|e| e.into_inner());
+        }
+        keys.push(key);
+        Claim { making: self, key }
+    }
+}
+
+impl<K: PartialEq + 'static> Drop for Claim<K> {
+    fn drop(&mut self) {
+        let mut keys = self.making.keys.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = keys.iter().position(|k| *k == self.key) {
+            keys.swap_remove(at);
+        }
+        drop(keys);
+        self.making.done.notify_all();
+    }
+}
+
+/// Windows being made with [`LOOSE`] let go, by (start, length).
+static WINDOWS_MAKING: Making<(u64, u64)> = Making::new();
+/// Title buffers' copies being made with [`BUFFERS`] let go, by its key.
+static BUFFERS_MAKING: Making<(u64, usize)> = Making::new();
+
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
@@ -6694,6 +6832,86 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
+    // A copy, then. Made with the table let go if asked for
+    // ([`window_make_free`]; else under the table's lock): new card memory is waited
+    // for until the card has mapped it (`crate::host::mapped`), behind what
+    // the card is doing, and for those milliseconds every thread that asked
+    // for any window stood at the table (7 of 8 list threads, the views'
+    // threads and the title's remapping for 7.4 ms at a time at the pool of
+    // the boat save, run 1134: 36 ms of the list threads a frame). In place
+    // stays under the lock above: the runtime lets go of what is in place
+    // through the same table before it changes the memory.
+    if window_make_free() {
+        drop(map);
+        // One thread makes a window; those that want the same one wait for
+        // it at its key, and find it in the table.
+        let _making = WINDOWS_MAKING.claim((start, len));
+        {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(shadow) = map.get(&(start, len)) {
+                WINDOW_MADE_FREE[1].fetch_add(1, Ordering::Relaxed);
+                note(shadow);
+                return Some(shadow.clone());
+            }
+        }
+        let made = window_copy(start, len)?;
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        // (In place meanwhile, by a thread that could open the memory: that
+        // one is the window, and this copy goes, which nothing names yet.)
+        if let Some(shadow) = map.get(&(start, len)) {
+            note(shadow);
+            let there = shadow.clone();
+            drop(map);
+            drop(made);
+            return Some(there);
+        }
+        let n = WINDOW_MADE_FREE[0].fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() && n >= 64 {
+            tracing::info!(
+                "windows outside buffers: {n} copies made with the table let go (VICTORY_WINDOW_MAKE_FREE=1), {} asks waited for one being made and took it",
+                WINDOW_MADE_FREE[1].load(Ordering::Relaxed)
+            );
+        }
+        if made.card.is_some() {
+            carded(&made);
+        }
+        note(&made);
+        map.insert((start, len), made.clone());
+        return Some(made);
+    }
+    let shadow = window_copy(start, len)?;
+    if shadow.card.is_some() {
+        carded(&shadow);
+    }
+    note(&shadow);
+    map.insert((start, len), shadow.clone());
+    Some(shadow)
+}
+
+/// `VICTORY_WINDOW_MAKE_FREE=1`: a window outside buffers is made with the
+/// windows' table let go, as a title buffer's copy is
+/// (`VICTORY_BUFFER_MAKE_FREE`). Off unless asked for: at the pool of the
+/// boat save it is worth a frame a second alone and nothing on top of the
+/// buffers' (runs 1158-1182), and the still car park lost 0.15 ms a frame
+/// with it in both orders (runs 1156 and 1173). `VICTORY_AB` can turn it.
+fn window_make_free() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_WINDOW_MAKE_FREE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WINDOW_MAKE_FREE"))
+}
+
+/// Copies of windows made with the table let go ([`loose`]), and the asks
+/// that waited for one another thread was making.
+static WINDOW_MADE_FREE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A copy of the window `[start, start + len)` of title memory outside
+/// buffers, not yet in [`LOOSE`] nor among the copies with a card side
+/// ([`carded`]): in card memory the CPU maps, or in the PC's with or without
+/// a side on the card.
+fn window_copy(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
@@ -6703,10 +6921,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
         shadow.window = true;
         shadow.mapped = true;
         window_placed(1, len);
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
+        return Some(Arc::new(shadow));
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
@@ -6740,13 +6955,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
     shadow.window = true;
     window_placed(if card.is_some() { 2 } else { 3 }, len);
     shadow.card = card;
-    let shadow = Arc::new(shadow);
-    if shadow.card.is_some() {
-        carded(&shadow);
-    }
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    Some(shadow)
+    Some(Arc::new(shadow))
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,

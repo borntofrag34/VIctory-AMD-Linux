@@ -2562,6 +2562,53 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+/// Whether lists share the buffers their copies from title buffers into
+/// textures are staged in (`VICTORY_UPLOAD_POOL`, on; `0`: one made for each
+/// copy and freed when its list is reset, as before). With steps done on the
+/// card (`VICTORY_CARD_STEPS=2`) such a buffer is one shaders can write, made
+/// in memory the card must map before anything names it, and that mapping is
+/// waited for behind whatever the card is doing ([`mapped`]): some seven
+/// buffers a frame in the cutscenes of the boat save, half a millisecond to
+/// 20 ms each on a thread that translates list calls (3.5 to 10 ms of them a
+/// frame, run 1134). A list gives its buffers back when it is reset, after
+/// its last submission has run, as it does its scratch chunks
+/// ([`scratch_pool`]); kept by sizes that are powers of two from 64 KiB on.
+fn upload_pool() -> bool {
+    crate::toggled!("VICTORY_UPLOAD_POOL")
+}
+
+/// Buffers of [`HostList::upload`] no list holds ([`upload_pool`]).
+static SPARE_UPLOADS: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+/// The most bytes of them kept, and the largest one kept (a bigger one is
+/// made for its copy and freed, as before).
+const UPLOADS_KEPT: u64 = 256 << 20;
+const UPLOAD_KEPT_MOST: u64 = 64 << 20;
+/// Such buffers taken from those kept, made, and of those a list gave back
+/// the ones freed (the pool full, or something else still held one).
+static UPLOADS_POOLED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A list is done with `chunks` (it was reset after its submissions ran):
+/// kept for the next list that asks ([`upload_pool`]).
+fn give_uploads(chunks: Vec<(Chunk, u64)>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, size) in chunks {
+            // Held by the list alone: nothing else names it any more.
+            let back = if references(&chunk.buffer) == 1 { spare.give(chunk, size, UPLOADS_KEPT) } else { Some(chunk) };
+            if let Some(chunk) = back {
+                UPLOADS_POOLED[2].fetch_add(1, Ordering::Relaxed);
+                freed.push(chunk);
+            }
+        }
+    }
+    // Freed outside the lock.
+    drop(freed);
+}
+
 /// Lets go of the scratch chunks kept idle, when the system is short of
 /// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
 fn trim_spare_chunks() {
@@ -3413,8 +3460,12 @@ struct Deferred {
     /// `declared_writes`, `ask_once`, and `stale_under_flights`.
     summary: DeferredSummary,
     uploads: Vec<ID3D12Resource>,
-    /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
+    /// The bytes of `uploads` and `pooled` (counted in [`ALIVE`] while they
+    /// are held).
     upload_bytes: u64,
+    /// Buffers of [`HostList::upload`] that go back to [`SPARE_UPLOADS`] when
+    /// the list is reset ([`upload_pool`]), each with its bytes.
+    pooled: Vec<(Chunk, u64)>,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
@@ -3476,6 +3527,15 @@ impl Deferred {
         self.uploads.push(buffer);
     }
 
+    /// As [`Deferred::hold_upload`], for a buffer that goes back to
+    /// [`SPARE_UPLOADS`] when the list is reset.
+    fn hold_pooled(&mut self, chunk: Chunk, size: u64) {
+        ALIVE[6].fetch_add(1, Ordering::Relaxed);
+        ALIVE[7].fetch_add(size, Ordering::Relaxed);
+        self.upload_bytes += size;
+        self.pooled.push((chunk, size));
+    }
+
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
@@ -3488,11 +3548,13 @@ impl Deferred {
     /// Clears all per-recording entries while retaining allocated backing
     /// buffers and hash table capacities across list resets.
     fn reset(&mut self) {
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[6].fetch_sub((self.uploads.len() + self.pooled.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
         self.upload_bytes = 0;
         self.uploads.clear();
         self.copies.clear();
+        // (After the steps, which hold the buffers the card fills.)
+        give_uploads(std::mem::take(&mut self.pooled));
         self.placed_first = None;
         self.summary.ready = false;
         self.summary.has_copy_or_run = false;
@@ -3523,7 +3585,7 @@ impl Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[6].fetch_sub((self.uploads.len() + self.pooled.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
 }
@@ -8927,6 +8989,7 @@ impl HostList {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
+                && deferred.pooled.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -9226,6 +9289,32 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        // One no list holds any more, or one made to be kept ([`upload_pool`]).
+        let class = size.max(1).next_power_of_two().max(64 << 10);
+        if card_steps::stage() > 1 && class <= UPLOAD_KEPT_MOST && upload_pool() {
+            let kept = SPARE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).take(class);
+            let taken = kept.is_some();
+            let chunk = match kept {
+                Some(chunk) => chunk,
+                None => {
+                    let (buffer, data) = host.shared_buffer(class)?;
+                    name(&buffer, || format!("list upload {class:#x}, kept"));
+                    Chunk { buffer, data: data as usize }
+                }
+            };
+            let n = UPLOADS_POOLED[usize::from(!taken)].fetch_add(1, Ordering::Relaxed) + 1;
+            // (Few are made once lists give theirs back: told by those taken.)
+            if taken && n.is_power_of_two() && n >= 1024 {
+                tracing::info!(
+                    "list upload buffers (VICTORY_UPLOAD_POOL=0: one made for each copy): {n} taken from those lists gave back, {} made, {} freed when given back",
+                    UPLOADS_POOLED[1].load(Ordering::Relaxed),
+                    UPLOADS_POOLED[2].load(Ordering::Relaxed)
+                );
+            }
+            let out = (chunk.buffer.clone(), chunk.data as *mut u8);
+            self.deferred().hold_pooled(chunk, class);
+            return Some(out);
+        }
         // With [`card_steps`] the card may be the one that fills it.
         let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
         name(&buffer, || format!("list upload {size:#x}"));
