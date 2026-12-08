@@ -6923,7 +6923,11 @@ fn window_copy(start: u64, len: u64) -> Option<Arc<Shadow>> {
         window_placed(1, len);
         return Some(Arc::new(shadow));
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    // (One made and mapped ahead if there is: `crate::host::ready`.)
+    let (buffer, data) = match crate::host::ready::take(len) {
+        Some(made) => made,
+        None => host()?.shared_buffer(len)?,
+    };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.

@@ -5304,6 +5304,7 @@ fn late_line(frames: f64) {
     }
     crate::land::log(frames);
     inflight::log(frames);
+    ready::log(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -5353,6 +5354,7 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 mod inflight;
+pub(crate) mod ready;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod count;
@@ -12931,6 +12933,13 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_made(size, true)
+    }
+
+    /// [`Self::shared_buffer`]; with `wait` false its mapping on the card is
+    /// not waited for here: the caller does, once for all it made
+    /// ([`Self::mapped_wait`]), before it hands any of them out ([`ready`]).
+    pub(crate) fn shared_buffer_made(&self, size: u64, wait: bool) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -12969,7 +12978,9 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    if wait {
+                        mapped(&self.device)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -12984,6 +12995,19 @@ impl Host {
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
+            }
+        }
+    }
+
+    /// Waits until all memory made so far is mapped on the card
+    /// ([`mapped_now`], whatever `VICTORY_MAPPED_BATCH` says). `false`: it
+    /// could not be waited for.
+    pub(crate) fn mapped_wait(&self) -> bool {
+        match mapped_now(&self.device) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "the mapping of new card memory could not be waited for");
+                false
             }
         }
     }
