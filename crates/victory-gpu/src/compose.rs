@@ -4,6 +4,10 @@
 //!
 //! From the codec-d/cool_fox fork (641835a4, 581b0cb9). Only with
 //! `VICTORY_PLANES=1` ([`on`]); else the first plane is shown alone, as before.
+//!
+//! On an HDR10 output (`VICTORY_HDR=1`, [`crate::hdr`]) the scene is PQ and
+//! the interface SDR: they are blended in linear light, the interface at
+//! paper white (Darner's compose, ec9cb749 and 0c5888c9).
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -13,10 +17,11 @@ use windows::core::{PCSTR, s};
 
 use crate::host::Host;
 
-const SOURCE: &str = r#"
+pub(crate) const SOURCE: &str = r#"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
+cbuffer Output : register(b0) { uint pq; float paper_white; };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint id : SV_VertexID) {
     V v;
@@ -24,12 +29,49 @@ V vs(uint id : SV_VertexID) {
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
+// SMPTE ST 2084 (PQ): a signal and linear light as a fraction of 10000 nits.
+static const float PQ_M1 = 0.1593017578125;
+static const float PQ_M2 = 78.84375;
+static const float PQ_C1 = 0.8359375;
+static const float PQ_C2 = 18.8515625;
+static const float PQ_C3 = 18.6875;
+float3 pq_to_linear(float3 n) {
+    float3 p = pow(saturate(n), 1.0 / PQ_M2);
+    return pow(max(p - PQ_C1, 0) / (PQ_C2 - PQ_C3 * p), 1.0 / PQ_M1);
+}
+float3 linear_to_pq(float3 l) {
+    float3 p = pow(saturate(l), PQ_M1);
+    return pow((PQ_C1 + PQ_C2 * p) / (1 + PQ_C3 * p), PQ_M2);
+}
+// Linear BT.709 to linear BT.2020, a row for each output channel.
+float3 bt709_to_bt2020(float3 c) {
+    return float3(
+        dot(float3(0.6274039, 0.3292830, 0.0433131), c),
+        dot(float3(0.0690973, 0.9195404, 0.0113623), c),
+        dot(float3(0.0163914, 0.0880133, 0.8955953), c));
+}
+// An HDR10 scene with the SDR interface (gamma 2.2, BT.709, premultiplied)
+// over it at paper white, blended in linear light.
+float4 ps_pq(float4 s, float4 o) {
+    float a = saturate(o.a);
+    float3 colour = saturate(o.rgb / max(a, 0.00001));
+    float3 ui = bt709_to_bt2020(pow(colour, 2.2)) * (paper_white / 10000.0);
+    float3 l = ui * a + pq_to_linear(saturate(s.rgb)) * (1 - a);
+    return float4(saturate(linear_to_pq(l)), 1);
+}
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    if (pq != 0) {
+        return ps_pq(s, o);
+    }
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
 "#;
+
+/// Root constants after the planes' table: whether the output is HDR10 (PQ),
+/// then the interface's paper white in nits.
+const CONSTANTS: u32 = 2;
 
 /// Whether a second presented plane is composed over the first
 /// (`VICTORY_PLANES`; on by default, `0` turns it off). It acts only when
@@ -43,6 +85,8 @@ pub(crate) fn on() -> bool {
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// The back buffer's format (an HDR10 output is R10G10B10A2).
+    format: DXGI_FORMAT,
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
 }
@@ -103,9 +147,21 @@ fn root_blob() -> windows::core::Result<ID3DBlob> {
         ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
         ..Default::default()
     };
+    let output = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: 0,
+                Num32BitValues: CONSTANTS,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+    };
+    let parameters = [textures, output];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: 1,
-        pParameters: &textures,
+        NumParameters: parameters.len() as u32,
+        pParameters: parameters.as_ptr(),
         NumStaticSamplers: 1,
         pStaticSamplers: &sampler,
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
@@ -160,6 +216,7 @@ impl Composer {
             Ok(Composer {
                 root,
                 pso,
+                format,
                 views: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
@@ -223,6 +280,11 @@ impl Composer {
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
+            let constants = [
+                u32::from(self.format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::active()),
+                crate::hdr::paper_white().to_bits(),
+            ];
+            list.SetGraphicsRoot32BitConstants(1, CONSTANTS, constants.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
