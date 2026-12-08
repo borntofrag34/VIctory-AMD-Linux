@@ -33,7 +33,7 @@ const KEYS: [(Cheat, Option<Cheat>); 10] = [
     (Cheat::ClearWanted, None),
     (Cheat::TeleportWaypoint, None),
     (Cheat::HourForward, Some(Cheat::HourBack)),
-    (Cheat::NextWeather, None),
+    (Cheat::NextWeather, Some(Cheat::DynamicWeather)),
     (Cheat::FreezeClock(true), None),
     (Cheat::Heal, None),
     (Cheat::RepairVehicle, None),
@@ -164,6 +164,7 @@ mod tests {
         let said = describe();
         assert!(said.starts_with("Ctrl+Alt+1 "), "{said}");
         assert!(said.contains("Ctrl+Alt+Shift+6 "), "{said}");
+        assert!(said.contains("Ctrl+Alt+Shift+7 dynamic weather"), "{said}");
         assert!(said.contains("Ctrl+Alt+0 "), "{said}");
     }
 }

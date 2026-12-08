@@ -56,8 +56,10 @@ enum Cheat {
     HourBack,
     /// The clock stopped, or running again.
     FreezeClock(bool),
-    /// The game's next weather.
+    /// The next of the game's weather types, at once and locked there.
     NextWeather,
+    /// The weather the game's own again (no type forced or locked).
+    DynamicWeather,
     /// The player's health back to full.
     Heal,
     /// The player's vehicle repaired.
@@ -66,7 +68,7 @@ enum Cheat {
 
 impl Cheat {
     /// One of each kind (the toggles' values do not matter).
-    const ALL: [Cheat; 12] = [
+    const ALL: [Cheat; 13] = [
         Cheat::Invincible(true),
         Cheat::VehicleInvincible(true),
         Cheat::InfiniteAmmo(true),
@@ -77,6 +79,7 @@ impl Cheat {
         Cheat::HourBack,
         Cheat::FreezeClock(true),
         Cheat::NextWeather,
+        Cheat::DynamicWeather,
         Cheat::Heal,
         Cheat::RepairVehicle,
     ];
@@ -92,7 +95,8 @@ impl Cheat {
             Cheat::HourForward => "clock +1 hour",
             Cheat::HourBack => "clock -1 hour",
             Cheat::FreezeClock(_) => "stop or start the clock",
-            Cheat::NextWeather => "next weather",
+            Cheat::NextWeather => "next weather (locked)",
+            Cheat::DynamicWeather => "dynamic weather again",
             Cheat::Heal => "heal",
             Cheat::RepairVehicle => "repair vehicle",
         }

@@ -5,7 +5,7 @@
 //!
 //! Offsets, names and bytes from ReTerryDavis/ReVIctory
 //! `crates/victory-hle/src/title_cheats.rs` (main, GPL-3.0-or-later); every
-//! one of the 44 compared here was checked against our copy of the image
+//! one of the 47 compared here was checked against our copy of the image
 //! (2026-12-08, all equal to the file's bytes).
 
 use super::Cheat;
@@ -70,10 +70,29 @@ pub(super) const VEHICLE_PARTS: usize = 0x505_72a0;
 pub(super) const REPAIR_PART: usize = 0x3d2_e580;
 
 // Weather and clock.
-pub(super) const NEXT_WEATHER: usize = 0x237_20a0;
+/// `(index, flags)`: weather type `index` at once (from and to, and the
+/// forced type); flags bit 0 locks it, which the game's weather update and
+/// its calendar then leave alone. Does nothing for an index past the count.
+pub(super) const WEATHER_SET_IMMEDIATE: usize = 0x237_1e60;
+/// The forced type off (-1), the pause byte cleared.
+pub(super) const WEATHER_CLEAR_FORCED: usize = 0x237_0e70;
+/// The override off: from and to back to the calendar's (a no-op while no
+/// override is set).
+pub(super) const WEATHER_CLEAR_OVERRIDE: usize = 0x237_2030;
+/// `(hash) -> index`: finds a weather type in the table (compared for the
+/// two globals it reads: the count and the table).
+const WEATHER_FIND_BY_HASH: usize = 0x1cd_5210;
+/// `[+0xab45e80]`: how many weather types; `[+0xab45eb8]`: their table
+/// (0x38 bytes each, the name's hash first).
+pub(super) const WEATHER_COUNT: usize = 0xab4_5e80;
+pub(super) const WEATHER_TABLE: usize = 0xab4_5eb8;
 /// `[+0xab46190]`, `[+0xab46194]`: the weather types blended from and to.
 pub(super) const WEATHER_FROM: usize = 0xab4_6190;
 pub(super) const WEATHER_TO: usize = 0xab4_6194;
+/// `[+0xab461ac]`: the lock byte (flags bit 0 of the immediate set);
+/// `[+0xab461c8]`: the hold's end, which the immediate set zeroes.
+pub(super) const WEATHER_LOCKED: usize = 0xab4_61ac;
+pub(super) const WEATHER_HOLD_UNTIL_EPOCH: usize = 0xab4_61c8;
 /// `(hour, minute, second)`: the game's clock skip (moves the date on a day
 /// when the hour has passed); `+0x1ab9b20` sets the clock exactly.
 pub(super) const ADVANCE_CLOCK: usize = 0x301_39e0;
@@ -110,7 +129,7 @@ struct Check {
 }
 
 #[rustfmt::skip]
-const CHECKS: [Check; 44] = [
+const CHECKS: [Check; 47] = [
     Check { what: "task queue", at: RUN_IN_PHASE, hex: "41565657534883ec484889d78b059a2fb20665488b14255800000089ce488b04c280b808000000007505e8e55d2f0565488b042558000000488b08488b810014" },
     Check { what: "closure copy", at: COPY_U32, hex: "4885c974048b028901c3" },
     Check { what: "empty function", at: NOTHING, hex: "c3" },
@@ -154,7 +173,10 @@ const CHECKS: [Check; 44] = [
     Check { what: "set clock thunk", at: 0x301_3920, hex: "e9fb61aafe" },
     Check { what: "set clock", at: SET_CLOCK_EXACT, hex: "5657534883ec50c5fc100591320a094589c14189d089ca488d742430488d0d8d320a09488d3d76320a09c5fc1106c744242000000000c5f877e8c21b4003c605" },
     Check { what: "clock update", at: CLOCK_UPDATE, hex: "565755534883ec58c5f8297c2440c5f829742430c60565dfdc0700e8200e0eff488d0de9ac6409bab207000089c6e8ddfce30389c32b0509089f06c5fa2ac0c5fa593d197dc404890593888607e89e23b2ff89c789c0803dd3c16a0900891de1079f06c4e1f22af0c5c259c6c5fa1105940505077539e87595a60384c07530803dabc16a09007527e85317b00184c07512833d94079f06017409803d99079f06017521" },
-    Check { what: "next weather", at: NEXT_WEATHER, hex: "565753c5fa1005ed407d08c5fa100d294ec50331c04c8d1dc43d7d08c5f82ec80f96c031d231ff418b848310030000ffc0f735a93d7d08448b151e417d088b353c3e7d084189d18d4eff4589d0428d040131d2f7f64863c2420fb69418a40000004139d175114963d8420fb6941ba40000004139d1746041ffc031d2ffc74489c0f7f64189d039f776c331c0c5f82ec80f97c031d231ff4129c24101f24489d0f7f64189d031c04963d8420fb6941ba40000004139d1741341ffc0ffc04139f0440f44c739f076df4963d84401c131d289c8f7f64863c24489057e407d08420fb68418a4000000890503407d08420fb6841ba40000008905f83f7d085b5f5ec3" },
+    Check { what: "set weather immediate", at: WEATHER_SET_IMMEDIATE, hex: "56574883ec28390d14407d08764f89d689cfe8c9eaffff89f289f9c70543437d080000000083e202d1eae851e8a1ffc5f057c9b9ffffffff41b001893def427d08893ded427d08893d1f437d08e8feefffff4080e601408835ef427d084883c4285f5ec3" },
+    Check { what: "weather table", at: WEATHER_FIND_BY_HASH, hex: "8b05be0ce7084885c0741d488b15b60ce7084531c042390cc27505428b4cc20449ffc04c39c075ed8b15420ce708b8ffffffff4885d2741b4c8b0d690ce7084531c0413909740d49ffc04983c1384c39c275efc34489c0c3" },
+    Check { what: "weather clear forced", at: WEATHER_CLEAR_FORCED, hex: "4883ec28c5f057c9b9ffffffff41b001c70542537d08ffffffffe821000000c6053a537d080031c94883c428e97fffffff" },
+    Check { what: "weather clear override", at: WEATHER_CLEAR_OVERRIDE, hex: "833de1437d0800785ec705d5437d08ffffffff8b0d83417d0885c9780aba01000000e909feffff48630d9e417d08448b0dbb3e7d0831d24c8d05123e7d08428d4409ff41f7f14863c2420fb68400a4000000890508417d08420fb68401a40000008905fd407d08c3" },
 ];
 
 /// The checks every cheat needs (the queue and the player).
@@ -232,7 +254,15 @@ fn needs(cheat: Cheat) -> Vec<&'static str> {
             vec!["advance clock", "set clock thunk", "set clock"]
         }
         Cheat::FreezeClock(_) => vec!["clock update"],
-        Cheat::NextWeather => vec!["next weather"],
+        Cheat::NextWeather => vec!["set weather immediate", "weather table"],
+        // The override's clear goes on to the immediate set when a type is
+        // still forced; that function's bytes also hold the lock's and the
+        // hold's addresses written here.
+        Cheat::DynamicWeather => vec![
+            "weather clear forced",
+            "weather clear override",
+            "set weather immediate",
+        ],
     }
 }
 

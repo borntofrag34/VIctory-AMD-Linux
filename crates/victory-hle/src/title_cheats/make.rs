@@ -6,7 +6,8 @@
 //! (`set_entity_full_godmode`, `set_vehicle_godmode`), infinite ammo
 //! (`set_ped_infinite_ammo`, `refill_ammo_once`), the waypoint teleport and
 //! its wait for the ground (`teleport_to_waypoint`, `tick_pending_teleport`),
-//! the clock and the weather; the overlay feed's calls are log lines here.
+//! the clock and the weather (`set_weather_immediate`, locked,
+//! `clear_weather_override`); the overlay feed's calls are log lines here.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -712,22 +713,71 @@ fn freeze_clock(base: usize, on: bool) -> Result<String, String> {
     .to_owned())
 }
 
-fn next_weather(base: usize) -> String {
-    let types = || {
-        Some((
-            peek(base + WEATHER_FROM, 4)? as u32,
-            peek(base + WEATHER_TO, 4)? as u32,
-        ))
+/// The weather types blended from and to.
+fn weather(base: usize) -> Option<(u32, u32)> {
+    Some((
+        peek(base + WEATHER_FROM, 4)? as u32,
+        peek(base + WEATHER_TO, 4)? as u32,
+    ))
+}
+
+/// The hash of weather type `index`'s name (its table entry's first word).
+fn weather_hash(base: usize, index: u32) -> Option<u32> {
+    let table = peek(base + WEATHER_TABLE, 8)? as usize;
+    if table == 0 {
+        return None;
+    }
+    peek(table + index as usize * 0x38, 4).map(|v| v as u32)
+}
+
+/// The weather type after the one coming (the last wraps to the first),
+/// set at once and locked: the game's weather update and its calendar put
+/// back whatever `+0x23720a0` (the game's own next weather) moved to.
+fn next_weather(base: usize) -> Result<String, String> {
+    let count = peek(base + WEATHER_COUNT, 4).map_or(0, |v| v as u32);
+    if count == 0 || count > 256 {
+        return Err(format!("the game has {count} weather types"));
+    }
+    let (from, to) = weather(base).ok_or("the weather cannot be read")?;
+    let index = (to % count + 1) % count;
+    type SetImmediate = unsafe extern "system" fn(u32, u32);
+    // SAFETY: compared at load; (index, flags), the index below the count,
+    // flags bit 0 the lock.
+    unsafe { game::<SetImmediate>(base, WEATHER_SET_IMMEDIATE)(index, 1) };
+    let hash = weather_hash(base, index).map_or_else(String::new, |h| format!(", hash {h:#010x}"));
+    let locked = if peek(base + WEATHER_LOCKED, 1) == Some(1) {
+        "locked"
+    } else {
+        "the lock byte not set"
     };
-    let before = types();
-    type Step = unsafe extern "system" fn();
-    // SAFETY: compared at load; no arguments.
-    unsafe { game::<Step>(base, NEXT_WEATHER)() };
-    match (before, types()) {
-        (Some(was), Some(now)) => {
-            format!("weather types {}/{} -> {}/{}", was.0, was.1, now.0, now.1)
-        }
-        _ => "weather moved on".to_owned(),
+    Ok(match weather(base) {
+        Some(now) => format!(
+            "weather types {from}/{to} -> {}/{} (type {index} of 0..{count}{hash}, {locked})",
+            now.0, now.1
+        ),
+        None => format!("weather type {index} of 0..{count}{hash}, {locked}"),
+    })
+}
+
+/// The weather the game's own again: the forced type and the override
+/// cleared, the lock and the hold off.
+fn dynamic_weather(base: usize) -> String {
+    let before = weather(base);
+    type Clear = unsafe extern "system" fn();
+    // SAFETY: compared at load; no arguments. The forced type first: the
+    // override's clear would set it again.
+    unsafe {
+        game::<Clear>(base, WEATHER_CLEAR_FORCED)();
+        game::<Clear>(base, WEATHER_CLEAR_OVERRIDE)();
+    }
+    poke(base + WEATHER_LOCKED, 0_u8);
+    poke(base + WEATHER_HOLD_UNTIL_EPOCH, 0_i32);
+    match (before, weather(base)) {
+        (Some(was), Some(now)) => format!(
+            "dynamic weather again (types {}/{} -> {}/{})",
+            was.0, was.1, now.0, now.1
+        ),
+        _ => "dynamic weather again".to_owned(),
     }
 }
 
@@ -737,6 +787,7 @@ pub(super) fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
     let needs_player = !matches!(
         cheat,
         Cheat::NextWeather
+            | Cheat::DynamicWeather
             | Cheat::HourForward
             | Cheat::HourBack
             | Cheat::FreezeClock(_)
@@ -831,7 +882,8 @@ pub(super) fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         Cheat::HourForward => move_clock(base, true),
         Cheat::HourBack => move_clock(base, false),
         Cheat::FreezeClock(on) => freeze_clock(base, on),
-        Cheat::NextWeather => Ok(next_weather(base)),
+        Cheat::NextWeather => next_weather(base),
+        Cheat::DynamicWeather => Ok(dynamic_weather(base)),
         Cheat::Heal => {
             let id = peek(ped + ENTITY_ID, 4).ok_or("the player cannot be read")? as u32;
             // SAFETY: compared at load; the heal cheat's own guard.
