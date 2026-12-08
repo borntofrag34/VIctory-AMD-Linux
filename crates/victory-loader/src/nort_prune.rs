@@ -32,14 +32,14 @@
 //! 41.2 fps standing at the spawn, the card -0.84 ms a frame. Here (car
 //! park, RX 7900 GRE, runs 1241-1252): the world radiance cache's 12 sites
 //! darken the shade (its traces miss but still bring the sky's light in);
-//! the other three, left out alone, change the picture by -0.4 to -2.4 of
-//! 255 and the frame within the noise (58.5 -> 59.0 fps, p90 low 48.9 ->
-//! 49.5).
+//! the other three still darken it a little (the shade at a fixed frame 2
+//! of 56 of 255 lower in all 5 runs, 1248-1252 and 1268/1270) for a frame
+//! within the noise (59.3 -> 59.9 fps): off by default.
 //!
 //! `VICTORY_NORT_PRUNE`:
-//! - unset or `1`: the three sites that leave the picture as it is (screen
-//!   probes' and reflections' bin loops, tiled local lights' gather);
-//! - `0`, `off`: the title as it is;
+//! - unset, `0`: the title as it is;
+//! - `1`, `on`: the three sites that darken it least (screen probes' and
+//!   reflections' bin loops, tiled local lights' gather);
 //! - `2`, `tier2`: the 15 sites, the radiance cache's too (darker shade);
 //! - `3`, `tier3`: tier 2 and tier 3 (also the screen probes' traced ray
 //!   binning and trace, which take the fallback, and the reflections'
@@ -281,7 +281,7 @@ const TIER3_SITES: &[Site] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Off,
-    /// Tier 2 without the world radiance cache's sites (the default): the
+    /// Tier 2 without the world radiance cache's sites (`1`): the
     /// cache's traces bring the sky's light in even with no structure built,
     /// and leaving them out darkens the shade (runs 1241-1246).
     Safe,
@@ -294,14 +294,15 @@ fn darkens(site: &Site) -> bool {
     site.what.starts_with("wrc")
 }
 
-/// Parses `VICTORY_NORT_PRUNE`: unset or `1` -> [`Mode::Safe`], `0`/`off`
-/// -> off, `2`/`tier2` -> tier 2 (darker shade), `3`/`tier3` -> tier 3.
+/// Parses `VICTORY_NORT_PRUNE`: unset, `0`, anything else -> off, `1`/`on`
+/// -> [`Mode::Safe`], `2`/`tier2` -> tier 2 (darker shade), `3`/`tier3` ->
+/// tier 3.
 pub fn parse(value: Option<&str>) -> Mode {
     match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false" | "no") => Mode::Off,
+        Some("1" | "on" | "true" | "yes") => Mode::Safe,
         Some("2" | "tier2") => Mode::Tier2,
         Some("3" | "tier3" | "aggressive") => Mode::Tier3,
-        _ => Mode::Safe,
+        _ => Mode::Off,
     }
 }
 
@@ -427,7 +428,8 @@ mod tests {
 
     #[test]
     fn parses_modes_and_respects_rt_active() {
-        assert_eq!(parse(None), Mode::Safe);
+        assert_eq!(parse(None), Mode::Off);
+        assert_eq!(parse(Some("")), Mode::Off);
         assert_eq!(parse(Some("1")), Mode::Safe);
         assert_eq!(parse(Some("on")), Mode::Safe);
         assert_eq!(parse(Some("2")), Mode::Tier2);
