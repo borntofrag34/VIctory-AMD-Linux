@@ -162,6 +162,32 @@
 #                                     shader reading memory given back (two lost devices on
 #                                     Windows, 2026-11-25): none here in the runs made, see there
 #                                     for what was run. VICTORY_KEEP_FREED=1 as a KEY=VALUE: kept
+#   VICTORY_PLACED_ORDER=1            a copy the card does at its place in a list no longer makes
+#                                     the whole submission wait for every flight in the air: what
+#                                     is done on the card in front of the lists is let through by
+#                                     the order, the submission is cut behind the copy's list, and
+#                                     the constant buffers of the copy's own list read the copy's
+#                                     destination on the card (VICTORY_CONSTANTS_FROM_COPY, on
+#                                     with it; issue #131). Boat save, by turns, runs
+#                                     cmp-i131-h1/h2: at 1920x1080 interview 88.2 -> 91.6 fps
+#                                     (p90 low 75.9 -> 85.6), boat 52.3 -> 54.4, cafe 64.9 ->
+#                                     66.9, pool 32.8 -> 31.3 (in its noise); at 3840x2160
+#                                     interview 45.6 -> 47.5, boat 33.4 -> 35.9, pool 23.6 ->
+#                                     23.4. With the title's own detail at 3840x2160 the pool
+#                                     loses (23.0 -> 20.9, runs cmp-i131-w1-w3). =0 as a
+#                                     KEY=VALUE: as before
+#   VICTORY_FETCH_IN_FLIGHT=1         the pieces of the card's copies that shaders wrote come down
+#                                     with the flight that wrote them (its compare list copies
+#                                     those a compare flagged lately into the PC's memory), not by
+#                                     a fetch of the landing's on the copy queue, of which about
+#                                     one a frame waited for every draw sent before it (issue
+#                                     #131). Boat save, by turns: at 3840x2160 (runs cmp-i131-g1
+#                                     to g3) cafe 40.2 -> 40.7 fps (p90 low 32.5 -> 35.3), boat
+#                                     36.5 -> 38.0 (30.8 -> 33.9), pool 23.6 -> 24.6, interview
+#                                     49.1 -> 49.1; at 1920x1080 with the title's own detail (runs
+#                                     cmp-i131-j1, j2) pool 30.9 -> 33.7 (22.8 -> 24.3), cafe
+#                                     65.1 -> 66.1 (48.2 -> 51.4), boat's p90 low 45.1 -> 49.7.
+#                                     =2: every piece, no faster. =0 as a KEY=VALUE: as before
 #   VICTORY_NORT_PRUNE=1              three of the title's ray-tracing passes that find nothing
 #                                     with RT off left out (screen probes', reflections' bin
 #                                     loops, tiled local lights' gather; ReVIctory #288, issue
@@ -274,6 +300,6 @@ exec "$here/play.sh" --start "${options[@]}" "$exe" \
     VICTORY_JOIN_PARTS_DRAWS=500 VICTORY_WC_NO_BACK=1 VICTORY_CARD_TOUCHED=1 VICTORY_WINDOWS_BAR_MB=4096 VICTORY_AMBIENT_SPECULAR=1 VICTORY_AMBIENT_ONCE=1 \
     VICTORY_ASK_ONE_WAVE=1 VICTORY_SWEEP_ASYNC=1 VICTORY_AMBIENT_SPECULAR_BOUND=1 VICTORY_AMBIENT_SPECULAR_ALPHA=1 VICTORY_SKIP_BINK=intro \
     VICTORY_TEXTURE_HASH_EVERY=64 VICTORY_CLAMP_SCAN=1 VICTORY_UNCLAMPED=1 VICTORY_TEXTURE_ROOM_PERCENT=97 VICTORY_KILL_CONTINUE=1 VICTORY_ALIAS_SHARE=1 VICTORY_AMBIENT_ALPHA=1 VICTORY_DIRECT_PROTECT=1 VICTORY_GUARD_SPIN=200 VICTORY_WRITE_SITES=auto VICTORY_PRESENT_RELEASE=2 VICTORY_DSTORAGE_LIBDEFLATE=1 \
-    VICTORY_SHADOW_CASCADES=2 VICTORY_LOD_SCALE=0.35 VICTORY_LOW_SHADOWS=low VICTORY_SMALL_CULL=2.5 VICTORY_KEEP_FREED=0 VICTORY_NORT_PRUNE=1 \
+    VICTORY_SHADOW_CASCADES=2 VICTORY_LOD_SCALE=0.35 VICTORY_LOW_SHADOWS=low VICTORY_SMALL_CULL=2.5 VICTORY_KEEP_FREED=0 VICTORY_NORT_PRUNE=1 VICTORY_PLACED_ORDER=1 VICTORY_FETCH_IN_FLIGHT=1 \
     VICTORY_KBM_GTA=1 VICTORY_MOUSE_CAMERA=direct VICTORY_PROMPTS=keyboard VICTORY_CHEATS=1 \
     "${fsr[@]}" "${settings[@]}"
