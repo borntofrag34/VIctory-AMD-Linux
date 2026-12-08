@@ -7,38 +7,55 @@ runs it on Linux under Proton with vkd3d-proton, on AMD Radeon cards (RADV), ray
 **This repository contains no game files, code or assets.** You need your own copy of the
 game. It is not affiliated with or endorsed by the game's developer or publisher.
 
-## Performance (2026-12-07)
+## Performance (2026-12-08)
 
 One PC: Radeon RX 7900 GRE 16 GB, Ryzen 9 9900X, 46 GB RAM, CachyOS (kernel 7.3.7), Mesa
-26.3.1, Proton Experimental. Series X profile, ray tracing off, a 1920x1080 picture, from
-`scripts/play-1080p.sh` with the frame limit lifted.
+26.3.1, Proton Experimental. Series X profile, ray tracing off, from `scripts/play-1080p.sh`
+with the frame limit lifted. "Card busy" is the share of the time the card spends on the game's
+frames: at 100 % the card is what limits the frame rate, below it our processor side is.
+
+A 1920x1080 picture (the script as it is):
 
 | Scene | Average | p90 low | Worst second | Card busy |
 |---|---|---|---|---|
-| Café and police cutscene | **65 fps** | 48 | 46 | 91 % |
-| Lucia's interview (cutscene) | **95 fps** | 82 | 49 | 98 % |
-| The pool (a crowded outdoor shot) | **33 fps** | 24 | 24 | 72 % |
-| Jason's boat (cutscene) | **55 fps** | 46 | 45 | 95 % |
-| That whole run, 30 to 195 s | **73 fps** | 50 | 23 | |
-| Free roam, standing in a town car park | **65 to 68 fps** | 58 to 60 | | 94 % |
+| Café and police cutscene | **72 fps** | 57 | 50 | 95 % |
+| Lucia's interview (cutscene) | **100 fps** | 92 | 63 | 100 % |
+| The pool (a crowded outdoor shot) | **36 fps** | 26 | 26 | 77 % |
+| Jason's boat (cutscene) | **60 fps** | 52 | 49 | 99 % |
+| That whole run, 30 to 195 s | **79 fps** | 56 | 26 | |
+| Free roam, standing in a town car park (2026-12-07) | **65 to 68 fps** | 58 to 60 | | 94 % |
+
+A 3840x2160 picture (`scripts/play-lab.sh`: drawn at 2560x1440, FSR 3.1.6 `quality`):
+
+| Scene | Average | p90 low | Worst second | Card busy |
+|---|---|---|---|---|
+| Café and police cutscene | **41 fps** | 35 | 32 | 98 % |
+| Lucia's interview (cutscene) | **49 fps** | 43 | 38 | 100 % |
+| The pool (a crowded outdoor shot) | **25 fps** | 18 | 19 | 74 % |
+| Jason's boat (cutscene) | **38 fps** | 34 | 33 | 99 % |
+| That whole run, 30 to 195 s | **43 fps** | 35 | 19 | |
 
 "p90 low" is the frame rate of the slowest tenth of the frames. The cutscenes are the mean of
-six runs of 200 s from our own save (runs 1175-1190; they differ by 0.2 to 0.5 fps, 2 fps in
-the boat scene); the car park is a save another player shared (runs 1173, 1183).
+three runs of 215 s from our own save at each size (runs cmp-i131-r1 to r3 and cmp-i131-g1 to
+g3; they differ by 0.3 to 1 fps); the car park is a save another player shared, measured on
+2026-12-07 before the last changes (runs 1173, 1183) and not again.
 
 What is in these figures:
 
-- **The script limits the title to 60 fps.** The table is with
-  `scripts/play-1080p.sh VICTORY_FRAME_INTERVAL_MS=8.333` (and MangoHud's own limit lifted,
+- **The script limits the title to 60 fps.** The tables are with
+  `VICTORY_FRAME_INTERVAL_MS=8.333` (and MangoHud's own limit lifted,
   `MANGOHUD_CONFIG=read_cfg,fps_limit=0`); as launched, the interview and the café stop at 60.
-- **The picture is upscaled**: drawn at 1129x635, brought to 1920x1080 by the AMD driver's FSR
+- **The picture is upscaled**: at 1920x1080 it is drawn at 1129x635 and brought up by FSR 3.1.6
   (`balanced`).
 - **The detail is reduced**: two shadow cascades, low shadows, nearer levels of detail, small
-  objects culled (58 -> 64 fps in the car park).
+  objects culled (58 -> 64 fps in the car park), and three of the title's ray-tracing passes
+  that find nothing with ray tracing off are left out.
+- **The pool is the slow scene at both sizes**, and the card is not what holds it there (74 to
+  77 % busy): 5,800 to 9,300 draws a frame, paced by our processor side
+  ([docs/linux-wine.md](docs/linux-wine.md), issue #131).
 - **Memory**: 11 to 13 GB of the card's 16 GB, about 16 GB of RAM for the process.
 - **Not measured with these settings**: driving through town (about 30 fps driven on
-  2026-12-04, before the detail was reduced), a long session, another card. At 3840x2160
-  drawn at 2560x1440: 32 fps on 2026-12-01 ([docs/lab.md](docs/lab.md)).
+  2026-12-04, before the detail was reduced), a long session, another card.
 
 It was 2.3 fps in the first scene before this work, and about 30 when the game was first
 played through its opening on 2026-11-28 ([docs/playability.md](docs/playability.md)).
