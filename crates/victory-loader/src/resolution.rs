@@ -41,11 +41,12 @@
 //!   3840x2160 screen (`video/uiResolution`), and with `video/uiOverlay`
 //!   presents it as a second plane over the scene. At a smaller output
 //!   without that, tips, prompts and subtitles keep their 3840x2160 size in
-//!   pixels. `VICTORY_UI_PLANE_720=1` (with `VICTORY_OUTPUT=1280x720` or
-//!   `1920x1080`; [`ui_plane`]) asks for the overlay with an interface of
-//!   3840x2160, three or two times the scene each way, and for the display
-//!   pool the title has for two planes (82 MiB in place of 64); the host
-//!   composes the second plane onto the first (`VICTORY_PLANES`).
+//!   pixels. `VICTORY_UI_PLANE_720=1` (with `VICTORY_OUTPUT=1280x720`,
+//!   `1920x1080` or `2560x1440`; [`ui_plane`]) asks for the overlay with an
+//!   interface of 3840x2160, three, two or one and a half times the scene
+//!   each way, and for the display pool the title has for two planes (82 MiB
+//!   in place of 64; 96 MiB at 2560x1440, whose two planes are 91.4); the
+//!   host composes the second plane onto the first (`VICTORY_PLANES`).
 
 use crate::frame_rate::Patched;
 
@@ -480,8 +481,8 @@ pub unsafe fn apply_output(base: usize, size: usize) {
 unsafe fn apply(base: usize, size: usize, scale_and_upscaler: bool) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
-        // Set the two-plane video configuration (a 1280x720 or 1920x1080
-        // scene under a 3840x2160 interface) only when both display-pool
+        // Set the two-plane video configuration (a 1280x720, 1920x1080 or
+        // 2560x1440 scene under a 3840x2160 interface) only when both display-pool
         // requirements have been verified and applied. Until then the title
         // may still use its original single-plane settings.
         let separate_ui = ui_plane::requested(
@@ -493,7 +494,7 @@ unsafe fn apply(base: usize, size: usize, scale_and_upscaler: bool) {
             unsafe {
                 [&OUTPUT, &POOL_CHECK, &ui_plane::POOL].iter().all(|site| matches(base, size, site) == Patched::Done)
                     && write(base, size, &POOL_CHECK, &pool_check_code()) == Patched::Done
-                    && write(base, size, &ui_plane::POOL, &ui_plane::SPLIT_POOL) == Patched::Done
+                    && write(base, size, &ui_plane::POOL, &ui_plane::pool((w, h))) == Patched::Done
             }
         };
         if separate_ui {
