@@ -29,16 +29,24 @@
 //!
 //! Measured by its author (Zalthor, RX 9070 XT, Windows, FSR 4.1.2
 //! performance 1080p to 4K, their `builtin:cruise` route): tier 2 36.0 ->
-//! 41.2 fps standing at the spawn, +2.6 and +2.1 fps driving, the card
-//! -0.84 ms a frame; tier 3 -1.19 ms. Not measured here yet: off unless
-//! asked.
+//! 41.2 fps standing at the spawn, the card -0.84 ms a frame. Here (car
+//! park, RX 7900 GRE, runs 1241-1252): the world radiance cache's 12 sites
+//! darken the shade (its traces miss but still bring the sky's light in);
+//! the other three, left out alone, change the picture by -0.4 to -2.4 of
+//! 255 and the frame within the noise (58.5 -> 59.0 fps, p90 low 48.9 ->
+//! 49.5).
 //!
 //! `VICTORY_NORT_PRUNE`:
-//! - unset, `0`, `off`: the title as it is;
-//! - `1`, `on`: tier 2 (the 15 sites below);
-//! - `2`, `aggressive`: tier 2 and tier 3 (also the screen probes' traced
-//!   ray binning and trace, which take the fallback, and the reflections'
+//! - unset or `1`: the three sites that leave the picture as it is (screen
+//!   probes' and reflections' bin loops, tiled local lights' gather);
+//! - `0`, `off`: the title as it is;
+//! - `2`, `tier2`: the 15 sites, the radiance cache's too (darker shade);
+//! - `3`, `tier3`: tier 2 and tier 3 (also the screen probes' traced ray
+//!   binning and trace, which take the fallback, and the reflections'
 //!   traces after the screen-space march).
+//!
+//! `VICTORY_NORT_PRUNE_SITES=<group>,...` keeps only the sites of those
+//! groups (`screenprobe`, `reflections`, `wrc`, `deferred_tiled`).
 //!
 //! Never with `VICTORY_BVH_BUILDER=1`: then the rays can hit.
 
@@ -273,17 +281,27 @@ const TIER3_SITES: &[Site] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Off,
+    /// Tier 2 without the world radiance cache's sites (the default): the
+    /// cache's traces bring the sky's light in even with no structure built,
+    /// and leaving them out darkens the shade (runs 1241-1246).
+    Safe,
     Tier2,
     Tier3,
 }
 
-/// Parses `VICTORY_NORT_PRUNE`: `1`/`on` -> tier 2, `2`/`aggressive` ->
-/// tier 3; anything else, and unset, off (not measured here yet).
+/// The sites of the world radiance cache, left in place by [`Mode::Safe`].
+fn darkens(site: &Site) -> bool {
+    site.what.starts_with("wrc")
+}
+
+/// Parses `VICTORY_NORT_PRUNE`: unset or `1` -> [`Mode::Safe`], `0`/`off`
+/// -> off, `2`/`tier2` -> tier 2 (darker shade), `3`/`tier3` -> tier 3.
 pub fn parse(value: Option<&str>) -> Mode {
     match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "true" | "yes" | "tier2") => Mode::Tier2,
-        Some("2" | "tier3" | "aggressive") => Mode::Tier3,
-        _ => Mode::Off,
+        Some("0" | "off" | "false" | "no") => Mode::Off,
+        Some("2" | "tier2") => Mode::Tier2,
+        Some("3" | "tier3" | "aggressive") => Mode::Tier3,
+        _ => Mode::Safe,
     }
 }
 
@@ -334,13 +352,16 @@ unsafe fn write_site(base: usize, size: usize, site: &Site) -> Patched {
 }
 
 #[cfg(windows)]
-unsafe fn apply_sites(base: usize, size: usize, sites: &[Site]) -> usize {
+unsafe fn apply_sites(base: usize, size: usize, sites: &[Site], safe: bool) -> usize {
     let mut applied = 0usize;
     // `VICTORY_NORT_PRUNE_SITES=<group>[,<group>...]`: only the sites whose
     // description begins with one of those (`screenprobe`, `reflections`,
     // `wrc`, `deferred_tiled`), to find which of them darkens the picture.
     let only = std::env::var("VICTORY_NORT_PRUNE_SITES").ok();
     for site in sites {
+        if safe && darkens(site) {
+            continue;
+        }
         if let Some(only) = &only
             && !only.split(',').any(|g| !g.trim().is_empty() && site.what.starts_with(g.trim()))
         {
@@ -383,11 +404,12 @@ pub unsafe fn apply_asked(base: usize, size: usize, rt_active: bool) -> usize {
         return 0;
     }
     // SAFETY: caller's contract.
-    let mut applied = unsafe { apply_sites(base, size, TIER2_SITES) };
-    let mut total = TIER2_SITES.len();
+    let safe = mode == Mode::Safe;
+    let mut applied = unsafe { apply_sites(base, size, TIER2_SITES, safe) };
+    let mut total = TIER2_SITES.iter().filter(|site| !(safe && darkens(site))).count();
     if mode == Mode::Tier3 {
         // SAFETY: caller's contract.
-        applied += unsafe { apply_sites(base, size, TIER3_SITES) };
+        applied += unsafe { apply_sites(base, size, TIER3_SITES, false) };
         total += TIER3_SITES.len();
     }
     tracing::info!(
@@ -405,17 +427,18 @@ mod tests {
 
     #[test]
     fn parses_modes_and_respects_rt_active() {
-        assert_eq!(parse(None), Mode::Off);
-        assert_eq!(parse(Some("")), Mode::Off);
-        assert_eq!(parse(Some("1")), Mode::Tier2);
-        assert_eq!(parse(Some("on")), Mode::Tier2);
-        assert_eq!(parse(Some("2")), Mode::Tier3);
+        assert_eq!(parse(None), Mode::Safe);
+        assert_eq!(parse(Some("1")), Mode::Safe);
+        assert_eq!(parse(Some("on")), Mode::Safe);
+        assert_eq!(parse(Some("2")), Mode::Tier2);
+        assert_eq!(parse(Some("3")), Mode::Tier3);
         assert_eq!(parse(Some("aggressive")), Mode::Tier3);
         for off in ["0", "off", "FALSE", " no "] {
             assert_eq!(parse(Some(off)), Mode::Off);
         }
         assert_eq!(asked(true), Mode::Off);
         assert_eq!(TIER2_SITES.len(), 15);
+        assert_eq!(TIER2_SITES.iter().filter(|site| !darkens(site)).count(), 3);
         assert_eq!(TIER3_SITES.len(), 4);
     }
 
@@ -451,7 +474,7 @@ mod tests {
     #[test]
     fn a_site_outside_the_image_is_left_alone() {
         // SAFETY: every site lies past `size` 0, so nothing is read.
-        assert_eq!(unsafe { apply_sites(0, 0, TIER2_SITES) }, 0);
+        assert_eq!(unsafe { apply_sites(0, 0, TIER2_SITES, false) }, 0);
     }
 
     #[cfg(windows)]
