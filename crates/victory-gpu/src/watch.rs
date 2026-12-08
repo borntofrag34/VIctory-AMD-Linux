@@ -2037,7 +2037,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         }
     };
     if pages.is_empty() {
-        // Nothing written: with `VICTORY_PUBLISH_RANGE`, what the guards
+        // Nothing written: with `VICTORY_PUBLISH_RANGE` (on), what the guards
         // found clean (or knew for placeholders) is known by its bits from
         // now on, so the next asking of the range needs neither the guards
         // nor the kernel. (The range is still held.)
@@ -3062,8 +3062,8 @@ fn publish(pages: &[usize]) {
 
 /// Whether an asking that went to the guards publishes every clean or
 /// placeholder block of its range ([`publish_range`]), not only the blocks it
-/// found written and made clean again ([`publish`]): `VICTORY_PUBLISH_RANGE=1`
-/// (A/B-able by that name; off: as before).
+/// found written and made clean again ([`publish`]): on by default
+/// (`VICTORY_PUBLISH_RANGE=0`: as before; A/B-able by that name).
 ///
 /// From ReTerryDavis/ReVIctory PR #297 (Zalthor) with the `watch.rs` half of
 /// their `ad297b1`, issue #59. Why it holds: a block clean in [`Guards`] is
@@ -3072,14 +3072,17 @@ fn publish(pages: &[usize]) {
 /// asking that publishes it has just answered "not written" for it anyway.
 /// Their numbers (RX 9070 XT, Windows): the submitting thread's refresh wait
 /// 2.19 -> 1.49 ms a frame, view ranges asked block by block 47-59 -> 6-12 a
-/// frame, mean fps unchanged, p1 low +7 to +11 %. Not measured here yet.
+/// frame, mean fps unchanged, p1 low +7 to +11 %. Here (boat save by turns,
+/// runs 1253-1258): neutral, and idle there, since `published()` answers by
+/// the bits only for a range clean whole and no range asked there is; on by
+/// default for the scenes and machines where a range does end clean whole.
 fn publish_whole() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_PUBLISH_RANGE") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PUBLISH_RANGE").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PUBLISH_RANGE").is_none_or(|v| v != "0"))
 }
 
 /// Publishes the clean or placeholder (`held`) blocks of `[first, last)`
