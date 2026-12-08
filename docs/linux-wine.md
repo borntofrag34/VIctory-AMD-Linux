@@ -4439,3 +4439,22 @@ from 1,442 (6.4 GB) to 2,252 (10.2 GB). Over all threads a copy's refresh is 45 
 frame, 1.5 ms of it on the chain that paces the frame; the title's `CopyPageMappings` beside it takes
 10.7 ms a frame in 3.2 calls (one of 36.7 ms). Not measured: how much of what is made is a window over
 memory another window already holds.
+
+**The window copies, looked into (`VICTORY_WINDOWS_AHEAD`, off by default; runs cmp-i131-w1-win,
+w2-free, w3-nores, a1-ahead, b1, b2).** The pool's long list calls are waits: at 148 s the list threads
+spend 135 ms a frame in calls of 50 us or more, 124 of them waiting, 95 ms at the windows' table
+(`shadow::loose`), which a thread holds while the buffer of the window it makes waits for its mapping
+on the card (`Host::shared_buffer` -> `mapped_with`: 1.6 to 8.7 ms a time). `VICTORY_WINDOW_MAKE_FREE=1`
+moves the wait to the mapping's own lock (pool 23.7 fps, as without). `VICTORY_WAIT_RESIDENT=0`, no
+wait at all, **hung the card 30 s into its run** (`ring gfx_0.0.0 timeout`, the device removed, the
+ring reset by the kernel): that wait is a safety under RADV too. `VICTORY_WINDOWS_AHEAD=1`
+(`host/ready.rs`) has a thread of its own keep buffers of the sizes asked for lately made and mapped,
+and a window takes one that is ready: the table's wait is gone, 2.6 to 6.2 buffers a frame are taken
+ready and 0 to 0.2 asks find none. By turns, two runs a side at 3840x2160 with preset B: pool 24.3 ->
+24.1 fps (p90 low 18.0 -> 17.9), cafe 40.9 -> 41.0, interview 49.1 -> 49.3, boat 37.1 -> 37.3 (32.5 ->
+33.2). Nothing: those waits were not on the chain that paces the frame (1.7 ms a frame of long list
+calls lie on it). On that chain at 148 s are the title's render thread (10 ms a frame) and 10 ms of
+waits of the heap pass's threads for the mapping of the title buffers' copies they make
+(`shared_buffer` and `uav_buffer`, 21 waits a frame, up to 22 ms a time), which buffers made ahead by
+size do not cover; at 150 and 152 s the card is (17 to 21 ms a frame of 26 to 29). Not checked: a
+film with the switch on.
