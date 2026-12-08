@@ -2653,6 +2653,10 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
+    /// With [`inflight`]: where the flights bring the pieces of their
+    /// declared ranges down themselves (PC memory, its mapping, the places
+    /// given out in it); made when first asked for.
+    flown: Option<(ID3D12Resource, usize, inflight::Ring)>,
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
     taken: u32,
@@ -3274,6 +3278,9 @@ struct CardPlan {
     sends: Option<send::Memory>,
     /// With [`upq`]: the copy list and buffer what went up came through.
     up: Option<upq::Slot>,
+    /// With [`inflight`]: the pieces its compare list brought down itself
+    /// (copy, offsets in it, place in the ring), sorted.
+    flown: Vec<inflight::Piece>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4263,6 +4270,29 @@ fn log_blame(frames: f64) {
             },
         );
     }
+}
+
+thread_local! {
+    /// [`fill_behind`]'s answer that [`HostList::constants_from_copy`] left
+    /// for the fill asked for right behind it on this thread: the list, the
+    /// fill, the list's steps then.
+    static BEHIND: std::cell::Cell<Option<((usize, usize, usize, usize), crate::port_rt::Behind)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Where a fill of `[src, src + len)` recorded now finds its bytes, given the
+/// list's steps from its first copy at its place on (`crate::port_rt::behind`).
+/// Without `VICTORY_PORT_RT=1` it looks back at most [`place::LOOK_BACK`] steps.
+fn fill_behind(deferred: &Deferred, first: usize, src: usize, len: usize) -> crate::port_rt::Behind {
+    let steps = &deferred.copies[first.min(deferred.copies.len())..];
+    let look_back = if crate::port_rt::on() { usize::MAX } else { place::LOOK_BACK };
+    let seen = steps.iter().rev().take(look_back).map(|step| match step {
+        Step::Placed(p) => crate::port_rt::Seen::Placed { dst: p.dst, src: p.src, len: p.len, from_upload: p.copies_upload() },
+        &Step::Copy(d, _, n) => crate::port_rt::Seen::Writes(d, d + n),
+        &Step::GpuWrite(_, a, n) => crate::port_rt::Seen::Writes(a, a + n),
+        Step::Run(_) => crate::port_rt::Seen::Anything,
+        _ => crate::port_rt::Seen::Nothing,
+    });
+    crate::port_rt::behind(seen, src, len)
 }
 
 /// Whether flights that write `written` stop a read of `len` bytes at `src`.
@@ -5273,6 +5303,7 @@ fn late_line(frames: f64) {
         );
     }
     crate::land::log(frames);
+    inflight::log(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -5321,6 +5352,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod inflight;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod count;
@@ -5328,7 +5360,7 @@ mod pace;
 mod panel;
 mod dots;
 pub(crate) mod place;
-pub(crate) use place::fill_placed_source;
+pub(crate) use place::{constants_from_copy, fill_placed_source};
 pub(crate) mod rec;
 mod send;
 mod upq;
@@ -5880,6 +5912,7 @@ impl Host {
                 batch,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
+                flown: None,
                 taken: 0,
                 out: 0,
             })
@@ -6163,6 +6196,7 @@ impl Host {
             looks,
             sends: own.map(send::Own::memory),
             up,
+            flown: Vec::new(),
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -6219,6 +6253,7 @@ impl Host {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
+            let mut brought: Vec<inflight::Piece> = Vec::new();
             // SAFETY: the list's last run finished (its submission was
             // waited for, and it came back after that); live buffers; the
             // compare's own root signature.
@@ -6295,10 +6330,51 @@ impl Host {
                         CARD_PASSES[4].fetch_add(dispatches, Ordering::Relaxed);
                         CARD_PASSES[5].fetch_add(lists.iter().map(|l| u64::from(l.count)).sum::<u64>(), Ordering::Relaxed);
                     }
+                    // With `inflight`: every piece of the declared ranges
+                    // comes down with the flight, as it is when the flight
+                    // ends (read here as the compare reads it).
+                    if inflight::on() && relay() {
+                        if work.flown.is_none() {
+                            work.flown = self.shared_buffer(inflight::BYTES).map(|(buffer, data)| {
+                                name(&buffer, || "what shaders wrote, brought down by the flights".into());
+                                (buffer, data as usize, inflight::Ring::new(inflight::BYTES))
+                            });
+                        }
+                        if let Some((buffer, _, ring)) = work.flown.as_mut() {
+                            let recent = inflight::recent();
+                            let mut seen = std::collections::HashSet::new();
+                            let mut bytes = 0u64;
+                            'ranges: for r in plan.ranges.iter().filter(|r| !r.picked) {
+                                let copy = Arc::as_ptr(&r.shadow) as usize;
+                                for p in 0..r.span.pieces {
+                                    if !inflight::all() && !recent.likely(r.shadow.id(), r.span.first + p) {
+                                        continue;
+                                    }
+                                    let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                                    if lo >= hi || !seen.insert((copy, lo, hi)) {
+                                        continue;
+                                    }
+                                    let len = (hi - lo) as u64;
+                                    if bytes + len > inflight::PLAN_BYTES {
+                                        break 'ranges;
+                                    }
+                                    let Some(place) = ring.take(len) else {
+                                        break 'ranges;
+                                    };
+                                    list.CopyBufferRegion(&*buffer, ring.offset(place), &r.shadow.buffer, lo as u64, len);
+                                    brought.push((copy, lo, hi, place));
+                                    bytes += len;
+                                }
+                            }
+                            inflight::count(0, bytes);
+                        }
+                    }
                     list.Close()?;
                     list.cast()
                 })()
             };
+            brought.sort_unstable();
+            plan.flown = brought;
             match recorded {
                 Ok(list) => plan.check = Some(list),
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
@@ -6421,6 +6497,10 @@ impl Host {
         };
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
+        // With `inflight`: the pieces as asked for (copy, piece, offsets), in
+        // the order of their flights, and the last plan that flagged each.
+        let mut asked: Vec<(usize, u32, usize, usize)> = Vec::new();
+        let mut last_flagged: std::collections::HashMap<(usize, u32), usize> = std::collections::HashMap::new();
         if let (Some(fetch), Some(first)) = (fetch.as_mut(), plans.iter().map(|p| p.1).min()) {
             fetch.had.landing(first);
         }
@@ -6432,7 +6512,11 @@ impl Host {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
             let mut seen = std::collections::HashSet::new();
-            for &(plan, behind) in plans {
+            let mut recent = inflight::on().then(inflight::recent);
+            if let Some(recent) = recent.as_mut() {
+                recent.next();
+            }
+            for (n, &(plan, behind)) in plans.iter().enumerate() {
                 plan.picked_found(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
@@ -6447,6 +6531,9 @@ impl Host {
                     })
                     .collect();
                 let fetched = flagged_pieces(&flags);
+                for &piece in &fetched {
+                    last_flagged.insert(piece, n);
+                }
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
@@ -6455,6 +6542,9 @@ impl Host {
                     for p in 0..r.span.pieces {
                         if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
                             continue;
+                        }
+                        if let Some(recent) = recent.as_mut() {
+                            recent.flagged(r.shadow.id(), r.span.first + p);
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
@@ -6470,6 +6560,7 @@ impl Host {
                                 upcheck::fetched(r.shadow.id(), lo);
                             }
                             seen.insert((copy, lo, hi));
+                            asked.push((copy, r.span.first + p, lo, hi));
                             pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
                         }
@@ -6545,7 +6636,54 @@ impl Host {
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
         // event are this thread's.
-        let ran = unsafe {
+        // With `inflight`: the pieces are down already if every one of them
+        // is in what the last flight that flagged it brought, and the ring
+        // has not come round over them.
+        let in_flight = copy_queue.is_some() && check.is_none() && inflight::on() && {
+            let flown: Option<Vec<inflight::Piece>> = asked
+                .iter()
+                .map(|&(copy, piece, lo, hi)| {
+                    let plan = plans[*last_flagged.get(&(copy, piece))?].0;
+                    Some((copy, lo, hi, inflight::find(&plan.flown, copy, lo, hi)?))
+                })
+                .collect();
+            let landed: Vec<inflight::Piece> =
+                pieces.iter().map(|(shadow, lo, hi, at)| (std::sync::Arc::as_ptr(shadow) as usize, *lo, *hi, *at)).collect();
+            let ring = || {
+                let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+                work.as_ref().and_then(|w| w.flown.as_ref().map(|(_, from, ring)| (*from, *ring)))
+            };
+            let good = |ring: &inflight::Ring, flown: &[inflight::Piece]| flown.iter().all(|p| ring.holds(p.3));
+            match (flown.as_ref().and_then(|flown| inflight::jobs(&landed, flown)), flown, ring()) {
+                (Some(jobs), Some(flown), Some((from, at_first))) if good(&at_first, &flown) => {
+                    for &(place, to, bytes) in &jobs {
+                        // SAFETY: a place in the ring's mapping that a flight
+                        // the card has run wrote, and the piece's place in
+                        // the fetch's memory, which is this thread's.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                (from + at_first.offset(place) as usize) as *const u8,
+                                (data + to as usize) as *mut u8,
+                                bytes,
+                            );
+                        }
+                    }
+                    // (Not given out again while they were read.)
+                    ring().is_some_and(|(_, now)| good(&now, &flown))
+                }
+                _ => false,
+            }
+        };
+        if inflight::on() {
+            inflight::count(if in_flight { 1 } else { 2 }, 1);
+            if in_flight {
+                inflight::count(3, pieces.len() as u64);
+            }
+        }
+        let ran = if in_flight {
+            Ok(behind)
+        } else {
+            unsafe {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
@@ -6583,6 +6721,7 @@ impl Host {
                 WaitForSingleObject(event, INFINITE);
                 Ok(after)
             })()
+            }
         };
         let after = match ran {
             Ok(after) => after,
@@ -9092,6 +9231,9 @@ impl HostList {
     /// Else `src`. Without `VICTORY_PORT_RT=1` it looks back at most
     /// [`place::LOOK_BACK`] steps.
     fn forward_fill(&self, src: usize, len: usize) -> usize {
+        // (An answer [`HostList::constants_from_copy`] left is for the fill
+        // asked for right behind it, this one or none.)
+        let known = BEHIND.take();
         let rt = crate::port_rt::on();
         if len == 0 || !(rt || place::fill_placed_source()) {
             return src;
@@ -9101,22 +9243,43 @@ impl HostList {
         let Some(first) = deferred.placed_first else {
             return src;
         };
-        let steps = &deferred.copies[first.min(deferred.copies.len())..];
-        let look_back = if rt { usize::MAX } else { place::LOOK_BACK };
-        let seen = steps.iter().rev().take(look_back).map(|step| match step {
-            Step::Placed(p) => crate::port_rt::Seen::Placed { dst: p.dst, src: p.src, len: p.len, from_upload: p.copies_upload() },
-            &Step::Copy(d, _, n) => crate::port_rt::Seen::Writes(d, d + n),
-            &Step::GpuWrite(_, a, n) => crate::port_rt::Seen::Writes(a, a + n),
-            Step::Run(_) => crate::port_rt::Seen::Anything,
-            _ => crate::port_rt::Seen::Nothing,
-        });
-        match crate::port_rt::forwarded(seen, src, len) {
-            Some(from) => {
+        let key = (std::ptr::from_ref(self) as usize, src, len, deferred.copies.len());
+        let behind = match known {
+            Some((k, behind)) if k == key => behind,
+            _ => fill_behind(&deferred, first, src, len),
+        };
+        match behind {
+            crate::port_rt::Behind::Source(from) => {
                 crate::port_rt::count(crate::port_rt::FORWARDED);
                 from
             }
-            None => src,
+            _ => src,
         }
+    }
+
+    /// For a table's constant buffer of `[src, src + len)` recorded now
+    /// ([`place::constants_from_copy`]): the host copy the card reads it out
+    /// of where it is, with no fill. That is the destination's host copy of
+    /// a copy at its place ahead in this list, out of a host copy that
+    /// shaders write, which holds all of these bytes and is the last step of
+    /// the list that writes any of them (`crate::port_rt::behind`). `None`:
+    /// filled as before ([`HostList::constants`]).
+    pub(crate) fn constants_from_copy(&self, src: usize, len: usize) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        if len == 0 || !place::constants_from_copy() {
+            return None;
+        }
+        let deferred = self.deferred();
+        let first = deferred.placed_first?;
+        let steps = deferred.copies.len();
+        let behind = fill_behind(&deferred, first, src, len);
+        if let crate::port_rt::Behind::Card(back) = behind
+            && let Some(Step::Placed(p)) = steps.checked_sub(back + 1).and_then(|i| deferred.copies.get(i))
+        {
+            return Some(p.shadow.clone());
+        }
+        // The fill that follows asks the same of the same steps.
+        BEHIND.set(Some(((std::ptr::from_ref(self) as usize, src, len, steps), behind)));
+        None
     }
 
     /// The host address of `len` bytes of scratch memory that hold the title

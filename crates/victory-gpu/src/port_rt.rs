@@ -91,40 +91,72 @@ pub(crate) enum Seen {
     Nothing,
 }
 
-/// Where a fill of `[src, src + len)` recorded now takes its bytes, given the
-/// list's steps so far, last first; `None`: out of `src` itself. See the
-/// module: the last step that writes any of them is a copy at its place that
-/// holds all of them, copies out of upload memory, is not onto itself, and
-/// nothing after it writes its source.
-pub(crate) fn forwarded(steps: impl Iterator<Item = Seen>, src: usize, len: usize) -> Option<usize> {
-    let to = src.checked_add(len)?;
-    if len == 0 {
-        return None;
-    }
+/// Where a fill of `[src, src + len)` recorded now finds its bytes ([`behind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Behind {
+    /// In title memory when the list is submitted, as any fill.
+    Title,
+    /// At this address: the source of a copy at its place out of upload
+    /// memory ([`forwarded`]).
+    Source(usize),
+    /// On the card, in the destination's host copy of a copy at its place:
+    /// the step this many back from the last one (0: the last). That copy is
+    /// the last step that writes any of the bytes, it holds all of them, and
+    /// it copies a host copy that shaders write, so the CPU has nothing to
+    /// take them out of before the flights that write it have landed
+    /// (`crate::host::place::constants_from_copy`).
+    Card(usize),
+}
+
+/// Where a fill of `[src, src + len)` recorded now finds its bytes, given the
+/// list's steps so far, last first. See the module and [`Behind`]: the last
+/// step that writes any of them is a copy at its place that holds all of
+/// them; out of upload memory, not onto itself, and nothing after it writes
+/// its source: its source; out of a host copy shaders write: the card.
+pub(crate) fn behind(steps: impl Iterator<Item = Seen>, src: usize, len: usize) -> Behind {
+    let Some(to) = src.checked_add(len).filter(|_| len != 0) else {
+        return Behind::Title;
+    };
     let meet = |a: usize, b: usize, c: usize, d: usize| a < d && c < b;
     // What the steps after it write.
     let mut later: Vec<(usize, usize)> = Vec::new();
-    for step in steps {
+    for (back, step) in steps.enumerate() {
         let (from, until) = match step {
             Seen::Placed { dst, src: from, len: n, from_upload } => {
                 if meet(dst, dst + n, src, to) {
-                    let holds = dst <= src && to <= dst + n;
+                    if !(dst <= src && to <= dst + n) {
+                        return Behind::Title;
+                    }
+                    if !from_upload {
+                        return Behind::Card(back);
+                    }
                     let moved = later.iter().any(|&(a, b)| meet(a, b, from, from + n));
                     let apart = !meet(from, from + n, dst, dst + n);
-                    return (holds && !moved && apart && from_upload).then(|| from + (src - dst));
+                    return if !moved && apart { Behind::Source(from + (src - dst)) } else { Behind::Title };
                 }
                 (dst, dst + n)
             }
             Seen::Writes(a, b) => (a, b),
-            Seen::Anything => return None,
+            Seen::Anything => return Behind::Title,
             Seen::Nothing => continue,
         };
         if meet(from, until, src, to) {
-            return None;
+            return Behind::Title;
         }
         later.push((from, until));
     }
-    None
+    Behind::Title
+}
+
+/// Where a fill of `[src, src + len)` recorded now takes its bytes on the
+/// CPU, given the list's steps so far, last first; `None`: out of `src`
+/// itself ([`behind`]'s [`Behind::Source`]).
+#[cfg(test)]
+pub(crate) fn forwarded(steps: impl Iterator<Item = Seen>, src: usize, len: usize) -> Option<usize> {
+    match behind(steps, src, len) {
+        Behind::Source(from) => Some(from),
+        _ => None,
+    }
 }
 
 /// The port's line of the frame lines, per frame: printed with the switch on
@@ -151,7 +183,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Seen, forwarded};
+    use super::{Behind, Seen, behind, forwarded};
 
     fn placed(dst: usize, src: usize, len: usize) -> Seen {
         Seen::Placed { dst, src, len, from_upload: true }
@@ -196,6 +228,33 @@ mod tests {
         // Empty, or past the end of the address space.
         assert_eq!(walk(&[placed(0x1000, 0x8000, 0xb0)], 0x1000, 0), None);
         assert_eq!(walk(&[placed(0x1000, 0x8000, 0xb0)], usize::MAX, 2), None);
+    }
+
+    /// `VICTORY_CONSTANTS_FROM_COPY`: the copy takes a host copy that shaders
+    /// write, so the bytes are on the card alone until the flights land.
+    #[test]
+    fn a_fill_behind_a_copy_of_what_shaders_wrote_is_read_on_the_card() {
+        let card = |dst, src, len| Seen::Placed { dst, src, len, from_upload: false };
+        let walk = |steps: &[Seen], src, len| behind(steps.iter().rev().copied(), src, len);
+        // The pool's case: 0x278 bytes copied, their first 0xf0 read as constants.
+        assert_eq!(walk(&[card(0x1000, 0x8000, 0x278)], 0x1000, 0xf0), Behind::Card(0));
+        // The step it is, counted back from the last; steps elsewhere between.
+        let between = [card(0x1000, 0x8000, 0x278), Seen::Nothing, Seen::Writes(0x9000, 0x9100), card(0x3000, 0x4000, 16)];
+        assert_eq!(walk(&between, 0x10f0, 0xf0), Behind::Card(3));
+        // Onto itself, or its source written afterwards: the card did the copy at its place all the same.
+        assert_eq!(walk(&[card(0x1000, 0x1040, 0x100)], 0x1000, 0x40), Behind::Card(0));
+        assert_eq!(walk(&[card(0x1000, 0x8000, 0x278), Seen::Writes(0x8010, 0x8020)], 0x1000, 0xf0), Behind::Card(1));
+        // Not all of it; a later write of the bytes (a CPU copy, a shader); a step of ours.
+        assert_eq!(walk(&[card(0x1000, 0x8000, 0xb0)], 0x1080, 0x40), Behind::Title);
+        assert_eq!(walk(&[card(0x1000, 0x8000, 0x278), Seen::Writes(0x10a0, 0x10b0)], 0x1000, 0xf0), Behind::Title);
+        assert_eq!(walk(&[card(0x1000, 0x8000, 0x278), Seen::Anything], 0x1000, 0xf0), Behind::Title);
+        // The last writer is another copy: out of upload memory (its source), or one that holds only a part.
+        let upload = Seen::Placed { dst: 0x1000, src: 0x9000, len: 0x278, from_upload: true };
+        assert_eq!(walk(&[card(0x1000, 0x8000, 0x278), upload], 0x1000, 0xf0), Behind::Source(0x9000));
+        assert_eq!(walk(&[card(0x1000, 0x8000, 0x278), card(0x1000, 0x9000, 0x10)], 0x1000, 0xf0), Behind::Title);
+        // Nothing ahead, empty.
+        assert_eq!(walk(&[], 0x1000, 0xf0), Behind::Title);
+        assert_eq!(walk(&[card(0x1000, 0x8000, 0x278)], 0x1000, 0), Behind::Title);
     }
 
     #[test]

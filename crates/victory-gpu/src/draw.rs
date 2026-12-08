@@ -4488,6 +4488,15 @@ impl State {
                                 }
                             }
                         }
+                        // Behind a copy at its place of what shaders wrote,
+                        // in this list: the card reads the bytes where that
+                        // copy put them (`VICTORY_CONSTANTS_FROM_COPY`).
+                        if let Some(shadow) = list.constants_from_copy(address as usize, size as usize)
+                            && host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size)
+                        {
+                            crate::port_cbv::from_copy();
+                            continue;
+                        }
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         let Some((buffer, gpu)) = list.constants(address as *const u8, size as usize, slot) else {
                             host.make_null(index);

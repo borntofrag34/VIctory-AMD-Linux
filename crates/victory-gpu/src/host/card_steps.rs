@@ -94,7 +94,7 @@ pub(super) fn stage() -> u32 {
 /// opening), and one copy of a few hundred bytes a frame writes into it at its
 /// place in a list. The whole submission was refused for it, and stood 40 to
 /// 60 ms until the flights had landed (run n19).
-fn placed_order() -> bool {
+pub(super) fn placed_order() -> bool {
     // Renderer port RT: this order is its part 1.
     if crate::port_rt::on() {
         return true;
@@ -215,18 +215,63 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
         let mut deferred = list.deferred();
         deferred.ensure_summary();
         let Deferred { copies: steps, summary, .. } = &*deferred;
-        if summary.refresh_spans.iter().any(|(shadow, from, to)| {
+        if let Some((shadow, from, to)) = summary.refresh_spans.iter().find(|(shadow, from, to)| {
             copies
                 .iter()
                 .any(|w| w.from < *to && *from < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow)))
         }) {
+            #[cfg(feature = "diagnostics")]
+            copied_read_log(copies, "a refresh of another host copy", shadow.span(), (*from, *to));
+            let _ = (shadow, from, to);
             return true;
         }
         summary.blocking_indices.iter().any(|&idx| match steps[idx as usize] {
-            Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < to && from < w.to),
+            Step::Host(_, (from, to)) => {
+                let read = copies.iter().any(|w| w.from < to && from < w.to);
+                #[cfg(feature = "diagnostics")]
+                if read {
+                    copied_read_log(copies, "a step of ours that reads title memory", (0, 0), (from, to));
+                }
+                read
+            }
             _ => false,
         })
     })
+}
+
+/// Diagnostics (`VICTORY_COPIED_READ_LOG=<n>`, the first n times):
+/// [`copied_read`] found a submission in the way of copies done on the card
+/// that have not landed: what reads (`what`, of the host copy `span`, the
+/// range `read`), and the copies it meets (their destination, the host copy
+/// they went through) of how many in the air.
+#[cfg(feature = "diagnostics")]
+fn copied_read_log(copies: &[Writer], what: &str, span: (u64, u64), read: (usize, usize)) {
+    static LEFT: OnceLock<std::sync::atomic::AtomicI64> = OnceLock::new();
+    let left = LEFT.get_or_init(|| {
+        std::sync::atomic::AtomicI64::new(std::env::var("VICTORY_COPIED_READ_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    });
+    if left.load(Ordering::Relaxed) <= 0 || left.fetch_sub(1, Ordering::Relaxed) <= 0 {
+        return;
+    }
+    let met: Vec<String> = copies
+        .iter()
+        .filter(|w| w.from < read.1 && read.0 < w.to)
+        .take(6)
+        .map(|w| {
+            let through = w.shadow.as_ref().map_or((0, 0), |s| s.span());
+            format!("{:#x}+{:#x} through the host copy {:#x}+{:#x}", w.from, w.to - w.from, through.0, through.1)
+        })
+        .collect();
+    tracing::info!(
+        "a copy done on the card is in the way (VICTORY_COPIED_READ_LOG): {what}, of the host copy {:#x}+{:#x}, {:#x}+{:#x}; \
+         it meets, of {} such copies in the air: {}",
+        span.0,
+        span.1,
+        read.0,
+        read.1 - read.0,
+        copies.len(),
+        met.join("; "),
+    );
 }
 
 /// What a step of a submission does to title memory, as the plan sees it.
@@ -1279,6 +1324,63 @@ impl Taken {
     }
 }
 
+/// Diagnostics (`VICTORY_BEHIND_LOG=<n>`, the first n times): a submission
+/// refused for [`BEHIND_PLACED`]: what the order would say
+/// (`VICTORY_PLACED_ORDER=1`), and for each copy at its place the steps that
+/// read or write its bytes (the list of the submission, the step in it).
+#[cfg(feature = "diagnostics")]
+fn behind_log(does: &[Does], steps: &[(usize, usize)], runs: &[&HostList]) {
+    static LEFT: OnceLock<std::sync::atomic::AtomicI64> = OnceLock::new();
+    let left = LEFT.get_or_init(|| {
+        std::sync::atomic::AtomicI64::new(std::env::var("VICTORY_BEHIND_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    });
+    if left.load(Ordering::Relaxed) <= 0 || left.fetch_sub(1, Ordering::Relaxed) <= 0 {
+        return;
+    }
+    let at = |i: usize| {
+        let list = runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
+        format!("{}.{}", list.map_or(-1, |l| l as i64), steps[i].1)
+    };
+    let mut behind = None;
+    let ordered = plan(does, stage(), true, &mut behind);
+    let ordered = match (ordered, behind) {
+        (Ok(taken), _) => format!("let through, {} steps on the card", taken.len()),
+        (Err(why), Some((p, r))) => format!("refused ({why}): the copy {} and the step {} behind it", at(p), at(r)),
+        (Err(why), None) => format!("refused ({why})"),
+    };
+    let mut found = Vec::new();
+    for (p, d) in does.iter().enumerate() {
+        let Does::Placed { dst, src, len } = *d else {
+            continue;
+        };
+        let (to, from) = ((dst, dst + len), (src, src + len));
+        let mut touching = Vec::new();
+        for (i, o) in does.iter().enumerate() {
+            let text = match *o {
+                Does::Fill { src: a, len: n, asked, to: slot } if meet((a, a + n), to) => {
+                    format!("{} fill {a:#x}+{n:#x} asked={asked} slot={slot}", at(i))
+                }
+                Does::Copy { dst: d, src: a, len: n, asked } if meet((a, a + n), to) || meet((d, d + n), to) || meet((d, d + n), from) => {
+                    format!("{} copy {d:#x}+{n:#x} from {a:#x} asked={asked}", at(i))
+                }
+                Does::Read { from: a, to: b, asked } if meet((a, b), to) => format!("{} read {a:#x}..{b:#x} asked={asked}", at(i)),
+                _ => continue,
+            };
+            touching.push(text);
+        }
+        if !touching.is_empty() {
+            found.push(format!("placed {} {dst:#x}+{len:#x} from {src:#x}: {}", at(p), touching.join(", ")));
+        }
+    }
+    let asked = does.iter().filter(|d| matches!(d, Does::Fill { asked: true, .. } | Does::Copy { asked: true, .. })).count();
+    tracing::info!(
+        "refused behind a copy at its place (VICTORY_BEHIND_LOG): {} lists, {} steps, {asked} asked; by the order: {ordered}; {}",
+        runs.len(),
+        does.len(),
+        found.join(" | "),
+    );
+}
+
 impl Host {
     /// With flights in the air: if what keeps `runs` from being prepared
     /// now is reads of title memory that can all be done on the card
@@ -1334,7 +1436,11 @@ impl Host {
         let chosen = plan(&does, stage(), by_order, &mut None);
         if does.iter().any(|d| matches!(d, Does::Placed { .. })) {
             match (&chosen, by_order) {
-                (Err(BEHIND_PLACED), false) => crate::port_rt::count(crate::port_rt::REFUSED_OFF),
+                (Err(BEHIND_PLACED), false) => {
+                    crate::port_rt::count(crate::port_rt::REFUSED_OFF);
+                    #[cfg(feature = "diagnostics")]
+                    behind_log(&does, &steps, runs);
+                }
                 (Ok(_), true) if plan(&does, stage(), false, &mut None) == Err(BEHIND_PLACED) => {
                     crate::port_rt::count(crate::port_rt::BY_ORDER)
                 }

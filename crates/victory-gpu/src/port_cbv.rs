@@ -48,8 +48,9 @@ pub(crate) fn in_place_on() -> bool {
 
 /// Since the last line: tables' constant buffers given in place, their bytes;
 /// copied as before because not in place, because not on 16 bytes; title
-/// slots' constant buffers whose twin is a raw view.
-static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// slots' constant buffers whose twin is a raw view; tables' constant buffers
+/// read out of the host copy a copy at its place in their list wrote.
+static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A table's constant buffer of `size` bytes was given in place.
 /// Accumulated per-thread and flushed every 256 calls to avoid cross-core
@@ -83,6 +84,12 @@ pub(crate) fn twinned() {
     STATS[4].fetch_add(1, Relaxed);
 }
 
+/// A table's constant buffer is read out of the host copy that a copy at its
+/// place ahead in its list wrote (`crate::host::constants_from_copy`).
+pub(crate) fn from_copy() {
+    STATS[5].fetch_add(1, Relaxed);
+}
+
 /// Whether a constant buffer at host address `gpu` can be a raw view of
 /// those bytes: on 16 bytes.
 pub(crate) fn raw_ok(gpu: u64) -> bool {
@@ -97,12 +104,15 @@ pub(crate) fn log(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9)).collect();
     tracing::info!(
         "renderer port 5 (VICTORY_PORT_CBV=1) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied, \
-         no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers with a raw twin",
+         no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers with a raw twin; \
+         {:.2} read out of the host copy a copy at its place in their list wrote (VICTORY_CONSTANTS_FROM_COPY={})",
         s[0],
         s[1] / 1024.0,
         s[2],
         s[3],
         s[4],
+        s[5],
+        u8::from(crate::host::constants_from_copy()),
     );
 }
 

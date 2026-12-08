@@ -70,6 +70,57 @@ pub(crate) fn fill_placed_source() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_PLACED_SOURCE").is_none_or(|v| v != "0"))
 }
 
+/// Whether a table's constant buffer behind a copy at its place, in the same
+/// list, that holds all of its bytes and copies a host copy shaders write is
+/// read by the card out of the destination's host copy, where the copy has
+/// just put the bytes ([`HostList::constants_from_copy`]):
+/// `VICTORY_CONSTANTS_FROM_COPY`. On with `VICTORY_PLACED_ORDER=1` (or
+/// `VICTORY_PORT_RT=1`), which it was measured with and which needs it to act
+/// (below), and with renderer port 5 (the shaders read constants as raw
+/// bytes, `crate::port_cbv`); `=1`: without the order too; `=0`: filled on
+/// the CPU at submission, as before.
+///
+/// The fill reads title memory at the copy's destination when the list is
+/// submitted. Flights in the air declare those bytes written (the same copy
+/// of earlier frames), and the copy's source is what shaders wrote, which is
+/// on the card alone until its flight lands: so the submission stood until
+/// every flight had landed, the copy was then done in title memory too
+/// ([`Placed::prepare`]) and the fill read it there. The card could not bring
+/// the bytes in front of the lists either: the copy is in the fill's own list
+/// (`card_steps`, `BEHIND_PLACED`; with the order "left to wait").
+///
+/// The card has the bytes where the draw reads them, in the list's order:
+/// the copy wrote them into the destination's host copy just ahead, and no
+/// step of the list since writes them (`crate::port_rt::behind`). They are
+/// what the CPU's copy and fill gave after the wait where nothing else of
+/// the submission writes the source between the flights and the copy, and
+/// what the console reads there otherwise.
+///
+/// Why the order needs it. A frame of the boat save is one submission of 18
+/// lists; a list in its middle copies two to six stretches at their place
+/// (0x30 to 0x1002 bytes, out of title memory in place), and constant
+/// buffers of the same list and of lists ahead of and behind it read two of
+/// the destinations (runs cmp-i131-d2/d3, `VICTORY_BEHIND_LOG`). Without the
+/// order every such submission is refused and waits for all flights: at a 4K
+/// output the submitting thread's largest wait in every scene, 6.7 to 19 ms
+/// a frame in 0.3 to 0.9 waits ("a fill of upload memory", runs
+/// cmp-k1/k3/k4-nokeep, issue #131). With the order the readers ahead of the
+/// copy are let through and the submission is cut behind the copy's list for
+/// those in later lists, but a reader in the copy's own list left it to wait
+/// all the same (0.60 of 0.63 submissions a frame at the boat, runs 544 and
+/// 545, issue #81). With this those readers are no step any more: 0.00 left
+/// to wait, 0.92 cut a frame, no wait for a fill left (run cmp-i131-d3).
+pub(crate) fn constants_from_copy() -> bool {
+    if !crate::port_cbv::on() {
+        return false;
+    }
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    match *ASKED.get_or_init(|| std::env::var_os("VICTORY_CONSTANTS_FROM_COPY").map(|v| v != "0")) {
+        Some(on) => on,
+        None => card_steps::placed_order(),
+    }
+}
+
 /// The steps a fill looks back at for [`fill_placed_source`] without the
 /// port (MJ26's bound): a list's fills come by the thousand.
 pub(super) const LOOK_BACK: usize = 512;
