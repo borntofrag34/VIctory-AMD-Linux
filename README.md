@@ -72,6 +72,7 @@ cp victory.example.toml victory.toml     # then set your paths as Wine sees them
 cargo xwin build --locked --profile diag -p victory --features diagnostics --target x86_64-pc-windows-msvc
 scripts/play.sh --cmd shaders            # every shader of the title translated, once
 GAME_EXE=<your copy's executable> scripts/play-1080p.sh
+scripts/play-1080p.sh --warm             # after a first run: every pipeline it met made ahead, with a running count
 ```
 
 - `scripts/play-1080p.sh`: 1920x1080, the fastest settings measured. `KEY=VALUE` words after

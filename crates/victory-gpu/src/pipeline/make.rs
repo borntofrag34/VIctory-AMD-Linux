@@ -351,7 +351,7 @@ fn lost(slot: usize) {
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
-    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+    if one_less() {
         drained();
     }
     if let Err(e) = spawn_worker(screens_only, worker_stack()) {
@@ -459,6 +459,30 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
+}
+
+/// Pipelines ever queued, and of them those done with (made, loaded, refused
+/// or given up): what the count on the picture shows (`crate::host`'s
+/// `count`).
+static COUNTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// One more pipeline waits ([`WAITING`]).
+fn one_more() {
+    COUNTED[0].fetch_add(1, Ordering::Relaxed);
+    PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+}
+
+/// One pipeline less waits; whether it was the last.
+fn one_less() -> bool {
+    COUNTED[1].fetch_add(1, Ordering::Relaxed);
+    WAITING.fetch_sub(1, Ordering::Relaxed) == 1
+}
+
+/// Pipelines done with and ever queued since the start, and those waiting
+/// now.
+pub(crate) fn progress() -> (u64, u64, u64) {
+    let queued = COUNTED[0].load(Ordering::Relaxed);
+    (COUNTED[1].load(Ordering::Relaxed).min(queued), queued, WAITING.load(Ordering::Relaxed))
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -843,7 +867,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
             p.requested_at.get_or_init(Instant::now);
         }
         if new {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            one_more();
         }
         // (One woken could be a worker that takes passes over the screen
         // alone: it would leave the pipeline to nobody.)
@@ -950,7 +974,7 @@ fn spawn_worker(screens_only: bool, stack: Option<usize>) -> std::io::Result<(us
                 queue.slow_now -= 1;
                 AVAILABLE.notify_all();
             }
-            if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+            if one_less() {
                 drained();
             } else {
                 super::library::save(false);
@@ -1014,7 +1038,7 @@ fn watch_worker_group(mut workers: Vec<(usize, bool, std::thread::JoinHandle<()>
                     queue.slow_now -= 1;
                     AVAILABLE.notify_all();
                 }
-                WAITING.fetch_sub(1, Ordering::Relaxed);
+                one_less();
                 tracing::warn!(
                     worker = i,
                     shaders = ?p.shaders,

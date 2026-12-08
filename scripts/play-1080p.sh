@@ -162,6 +162,9 @@
 # VICTORY_PORT_CBV=1 has shaders of its own in the cache: the first launch with it translates
 # them as it goes and stutters, unless they were made ahead
 # (warm-set.sh VICTORY_PORT_CBV=1, two minutes: docs/linux-wine.md, Tools).
+# --warm: no run; every pipeline the title created in earlier runs is made ahead with this
+# line's settings, a running count in the terminal (play.sh, --warm; WARM_ARGS="--used": only
+# those earlier runs drew with).
 # GAME_EXE: the title's executable (default ~/Games/GTA6/game_scarlett_master.exe).
 set -euo pipefail
 

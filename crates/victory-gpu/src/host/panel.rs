@@ -22,7 +22,7 @@ use super::{Host, HostList, transition};
 const EVERY: Duration = Duration::from_millis(250);
 
 /// Base 5x7 glyph bitmap size.
-const GLYPH: (u32, u32) = (5, 7);
+pub(super) const GLYPH: (u32, u32) = (5, 7);
 
 /// Logical canvas dimensions (1x at <=1600p, 2x at 4K).
 const BASE_W: u32 = 540;
@@ -36,17 +36,17 @@ const HISTORY: usize = 172;
 const UPLOADS: usize = 4;
 
 // Palette (sRGB 0..255).
-const BG: [u8; 3] = [18, 20, 25];
-const BORDER: [u8; 3] = [56, 62, 74];
+pub(super) const BG: [u8; 3] = [18, 20, 25];
+pub(super) const BORDER: [u8; 3] = [56, 62, 74];
 const GRAPH_BG: [u8; 3] = [11, 13, 17];
 const GRAPH_GRID: [u8; 3] = [44, 48, 58];
 const GRAPH_FLOOR: [u8; 3] = [112, 62, 34];
-const BAR_BG: [u8; 3] = [34, 38, 46];
+pub(super) const BAR_BG: [u8; 3] = [34, 38, 46];
 const BAR_FILL_LO: [u8; 3] = [88, 212, 232];
-const BAR_FILL_HI: [u8; 3] = [116, 178, 252];
-const LABEL: [u8; 3] = [108, 178, 252];
-const WHITE: [u8; 3] = [240, 243, 248];
-const MUTED: [u8; 3] = [170, 178, 192];
+pub(super) const BAR_FILL_HI: [u8; 3] = [116, 178, 252];
+pub(super) const LABEL: [u8; 3] = [108, 178, 252];
+pub(super) const WHITE: [u8; 3] = [240, 243, 248];
+pub(super) const MUTED: [u8; 3] = [170, 178, 192];
 const SEP: [u8; 3] = [96, 104, 118];
 const GREEN: [u8; 3] = [138, 236, 72];
 const YELLOW: [u8; 3] = [245, 208, 66];
@@ -130,17 +130,18 @@ const fn glyph(c: u8) -> [u8; 7] {
 }
 
 /// The box's size in pixels.
+#[cfg(test)]
 const fn size(scale: u32) -> (u32, u32) {
     (BASE_W * scale, BASE_H * scale)
 }
 
 /// Integer scale for the swap-chain height: 1x up to 1440p, 2x at 4K.
-fn scale(height: u32) -> u32 {
+pub(super) fn scale(height: u32) -> u32 {
     if height >= 1800 { 2 } else { 1 }
 }
 
 /// Bytes per pixel for a supported swap-chain format.
-fn bpp(format: DXGI_FORMAT) -> Option<usize> {
+pub(super) fn bpp(format: DXGI_FORMAT) -> Option<usize> {
     match format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM => Some(4),
         DXGI_FORMAT_R16G16B16A16_FLOAT => Some(8),
@@ -189,18 +190,18 @@ fn encode(format: DXGI_FORMAT, [r, g, b]: [u8; 3], dst: &mut [u8]) {
 }
 
 /// Simple RGB software canvas in logical coordinates (`BASE_W x BASE_H`).
-struct Canvas {
+pub(super) struct Canvas {
     w: usize,
     h: usize,
     rgb: Vec<[u8; 3]>,
 }
 
 impl Canvas {
-    fn new(w: u32, h: u32, fill: [u8; 3]) -> Canvas {
+    pub(super) fn new(w: u32, h: u32, fill: [u8; 3]) -> Canvas {
         Canvas { w: w as usize, h: h as usize, rgb: vec![fill; (w * h) as usize] }
     }
 
-    fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
+    pub(super) fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
         let x1 = (x + w).min(self.w as u32) as usize;
         let y1 = (y + h).min(self.h as u32) as usize;
         for yy in (y as usize).min(y1)..y1 {
@@ -208,7 +209,7 @@ impl Canvas {
         }
     }
 
-    fn border(&mut self, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
+    pub(super) fn border(&mut self, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
         if w == 0 || h == 0 {
             return;
         }
@@ -220,7 +221,7 @@ impl Canvas {
 
     /// Draws `text` at `(x, y)` with integer glyph pixel size `px` (`2` => 10x14).
     /// Returns the ending `x` coordinate.
-    fn text(&mut self, mut x: u32, y: u32, px: u32, color: [u8; 3], text: &str) -> u32 {
+    pub(super) fn text(&mut self, mut x: u32, y: u32, px: u32, color: [u8; 3], text: &str) -> u32 {
         let step = (GLYPH.0 + 1) * px;
         for ch in text.bytes() {
             let bits = glyph(ch.to_ascii_uppercase());
@@ -251,7 +252,7 @@ impl Canvas {
     }
 
     /// Packs the logical canvas scaled by `scale` into swap-chain bytes.
-    fn pack(&self, scale: u32, format: DXGI_FORMAT, pitch: usize) -> Vec<u8> {
+    pub(super) fn pack(&self, scale: u32, format: DXGI_FORMAT, pitch: usize) -> Vec<u8> {
         let bytes = bpp(format).unwrap_or(4);
         let s = scale as usize;
         let out_h = self.h * s;
@@ -643,10 +644,12 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     c
 }
 
-/// The buffers of a box that size and format.
-struct Buffers {
-    format: DXGI_FORMAT,
-    scale: u32,
+/// The buffers of a box of some size and format.
+pub(super) struct Buffers {
+    pub(super) format: DXGI_FORMAT,
+    pub(super) scale: u32,
+    /// The box in pixels.
+    size: (u32, u32),
     pitch: u32,
     uploads: Vec<(ID3D12Resource, *mut u8)>,
     card: ID3D12Resource,
@@ -662,8 +665,9 @@ struct Buffers {
 unsafe impl Send for Buffers {}
 
 impl Buffers {
-    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(scale);
+    /// For a box of `base` logical dots, `scale` pixels each.
+    pub(super) fn new(host: &Host, format: DXGI_FORMAT, scale: u32, base: (u32, u32)) -> Option<Buffers> {
+        let (width, height) = (base.0 * scale, base.1 * scale);
         let pitch = (width * bpp(format)? as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
@@ -688,15 +692,76 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, uploaded: false })
+        Some(Buffers { format, scale, size: (width, height), pitch, uploads, card: card?, turn: 0, fresh: false, uploaded: false })
     }
 
-    fn write(&mut self, snap: &Snapshot) {
-        let picture = paint_hud(snap).pack(self.scale, self.format, self.pitch as usize);
+    /// The box's next picture: `canvas`, of the logical size the box was made for.
+    pub(super) fn write(&mut self, canvas: &Canvas) {
+        let picture = canvas.pack(self.scale, self.format, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
         self.fresh = true;
+    }
+
+    /// Records the copy of the box onto `back`, a buffer of the swap chain of
+    /// `(width, height)` pixels and the box's format in the state to be copied
+    /// into, with the box's corner at `at` (what does not fit is left out).
+    pub(super) fn copy(&mut self, list: &HostList, back: &ID3D12Resource, at: (u32, u32), (width, height): (u32, u32)) {
+        let (w, h) = self.size;
+        if at.0 >= width || at.1 >= height {
+            return;
+        }
+        let list = &list.list;
+        // SAFETY: an open list and live resources; the box lies within both.
+        unsafe {
+            if std::mem::take(&mut self.fresh) {
+                if self.uploaded {
+                    list.ResourceBarrier(&[transition(
+                        &self.card,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+                list.CopyResource(&self.card, &self.uploads[self.turn].0);
+                list.ResourceBarrier(&[transition(
+                    &self.card,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                self.uploaded = true;
+            }
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&self.card),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: self.format,
+                            Width: w,
+                            Height: h,
+                            Depth: 1,
+                            RowPitch: self.pitch,
+                        },
+                    },
+                },
+            };
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(back),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let part = D3D12_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: w.min(width - at.0),
+                bottom: h.min(height - at.1),
+                back: 1,
+            };
+            list.CopyTextureRegion(&to, at.0, at.1, 0, &from, Some(&part));
+        }
     }
 }
 
@@ -865,65 +930,15 @@ impl Panel {
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             // (What the card may still read stays: a picture's size changes once or twice in a run.)
             std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, format, scale);
+            self.buffers = Buffers::new(host, format, scale, (BASE_W, BASE_H));
             self.failed = self.buffers.is_none();
             self.changed = true;
         }
         let Some(buffers) = &mut self.buffers else { return };
         if std::mem::take(&mut self.changed) {
-            buffers.write(snap);
+            buffers.write(&paint_hud(snap));
         }
-        let (w, h) = size(scale);
-        let list = &list.list;
-        // SAFETY: an open list and live resources; the box lies within both.
-        unsafe {
-            if std::mem::take(&mut buffers.fresh) {
-                if buffers.uploaded {
-                    list.ResourceBarrier(&[transition(
-                        &buffers.card,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
-                }
-                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
-                list.ResourceBarrier(&[transition(
-                    &buffers.card,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
-                buffers.uploaded = true;
-            }
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&buffers.card),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: format,
-                            Width: w,
-                            Height: h,
-                            Depth: 1,
-                            RowPitch: buffers.pitch,
-                        },
-                    },
-                },
-            };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(back),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            let part = D3D12_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: w.min(width),
-                bottom: h.min(height),
-                back: 1,
-            };
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
-        }
+        buffers.copy(list, back, (0, 0), (width, height));
         self.cost += began.elapsed();
     }
 }
