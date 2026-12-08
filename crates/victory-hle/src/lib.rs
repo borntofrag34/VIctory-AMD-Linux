@@ -18,6 +18,24 @@ pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 
 pub mod modules;
+/// The direct 1:1 mouse camera (`VICTORY_MOUSE_CAMERA=direct|native|1`, with
+/// `VICTORY_KBM_GTA=1`; off by default), for the launcher to place.
+#[cfg(windows)]
+pub use modules::gameinput::mousehook;
+/// Keyboard driving, pilot-seat keys and the vehicle camera's auto-centre for
+/// the keyboard-and-mouse layer (`VICTORY_KBM_GTA=1`; off without it), for
+/// the launcher to place.
+#[cfg(windows)]
+pub use modules::gameinput::vehicle;
+/// The mouse on the title's world map for the keyboard-and-mouse layer
+/// (`VICTORY_KBM_GTA=1`; `VICTORY_MAP_MOUSE=0` off), for the launcher to place.
+#[cfg(windows)]
+pub use modules::gameinput::mapmouse;
+/// Keyboard key caps in place of the title's Xbox button pictures for the
+/// keyboard-and-mouse layer (`VICTORY_KBM_GTA=1`; `VICTORY_PROMPTS`), for the
+/// launcher to place.
+#[cfg(windows)]
+pub use modules::gameinput::prompts;
 mod registry;
 pub mod runtime;
 

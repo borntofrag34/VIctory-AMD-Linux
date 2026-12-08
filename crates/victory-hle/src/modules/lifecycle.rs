@@ -303,6 +303,13 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // The keyboard-and-mouse layer (`VICTORY_KBM_GTA=1`; nothing without
+    // it): Raw Input and the wheel while the mouse is captured, the focus
+    // coming and going, the pointer hidden over the window while captured.
+    // Everything but a hidden pointer's `WM_SETCURSOR` goes on to the title.
+    if let Some(answer) = super::gameinput::window_message(hwnd, message, wparam, lparam) {
+        return answer;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {

@@ -317,6 +317,33 @@ pub fn run(
         // volumetrics, tree tessellation; each off without its switch.
         // SAFETY: as above.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+        // The direct 1:1 mouse camera (VICTORY_MOUSE_CAMERA=direct, with
+        // VICTORY_KBM_GTA=1; off by default): the title's look function adds
+        // the mouse's counts to its camera deltas. The build and the hooked
+        // bytes are checked first; otherwise the mouse stays on the right
+        // stick.
+        // SAFETY: as above.
+        unsafe { victory_hle::mousehook::install_if_asked(image.base(), size, retail) };
+        // Keyboard driving, the pilot-seat keys and the vehicle camera's
+        // auto-centre (with VICTORY_KBM_GTA=1; VICTORY_KEYBOARD_DRIVING,
+        // VICTORY_VEHICLE_AUTO_CENTER or controls.ini): where the player
+        // sits is read, and the auto-centre call redirected when it is to be
+        // held. The retail build and the call's bytes only.
+        // SAFETY: as above.
+        unsafe { victory_hle::vehicle::install_if_asked(image.base(), size, retail) };
+        // The mouse on the world map (with VICTORY_KBM_GTA=1; off with
+        // VICTORY_MAP_MOUSE=0): the map handler's update, bind, unbind and
+        // destructor, its camera getter's call and its cursor-centring call.
+        // The retail build and each hooked site's bytes only.
+        // SAFETY: as above.
+        unsafe { victory_hle::mapmouse::install_if_asked(image.base(), size, retail) };
+        // Key caps from controls.ini in place of the title's Xbox button
+        // pictures (with VICTORY_KBM_GTA=1; VICTORY_PROMPTS=auto|keyboard|
+        // xbox): the UI runtime's movie address pointer answers the icon
+        // movie with a redrawn copy. The retail build and the sites' bytes
+        // only.
+        // SAFETY: as above.
+        unsafe { victory_hle::prompts::install_if_asked(image.base(), size, retail) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

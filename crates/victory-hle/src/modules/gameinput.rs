@@ -3,6 +3,19 @@
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
+//!
+//! With `VICTORY_KBM_GTA=1` (off by default) the stand-in pad is a PC
+//! keyboard-and-mouse layer instead: keys from `controls.ini` ([`controls`]),
+//! the captured mouse turning the right stick (or the title's camera itself,
+//! `VICTORY_MOUSE_CAMERA`, [`mousehook`]), its buttons the triggers and
+//! shoulders, its wheel the D-pad; at the wheel of a vehicle the keys drive
+//! and in the pilot's seat they fly ([`vehicle`]); on the world map the
+//! mouse is let go and drives the map's cursor (`mapmouse`). Ported from
+//! ReTerryDavis/ReVIctory `gameinput.rs` and `vehicle.rs` (d8d805e, f015b67:
+//! the mouse look, its capture and button edges, the seat read) and
+//! gamingwithhomie/larp `gameinput/mouse.rs` and `vehicle.rs` (37fa8a2b: the
+//! bindings, the click that captures, the wheel, keyboard driving), both
+//! GPL-3.0-or-later; the map's mouse from larp `mapmouse.rs` (Darner's).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -20,6 +33,39 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+use controls::Mouse;
+
+/// The keyboard-and-mouse layer's bindings, from `controls.ini`.
+mod controls;
+/// The direct 1:1 mouse camera (`VICTORY_MOUSE_CAMERA`).
+#[cfg(windows)]
+pub mod mousehook;
+/// Raw Input mouse counts for the layer (`VICTORY_MOUSE_RAW`).
+#[cfg(windows)]
+mod rawmouse;
+/// Where the player sits for the layer's vehicle keys, and the vehicle
+/// camera's auto-centre (`VICTORY_KEYBOARD_DRIVING`,
+/// `VICTORY_VEHICLE_AUTO_CENTER`).
+pub mod vehicle;
+/// The mouse on the title's world map (`VICTORY_MAP_MOUSE`).
+#[cfg(windows)]
+pub mod mapmouse;
+/// Key caps in the title's button prompts (`VICTORY_PROMPTS`).
+#[cfg(windows)]
+pub mod prompts;
+#[cfg(windows)]
+use mapmouse::{open as map_open, pressed as map_pressed};
+
+/// No world map hooks off Windows: never open, nothing pressed.
+#[cfg(not(windows))]
+fn map_open() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn map_pressed(pad: PadState) -> PadState {
+    pad
+}
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -113,9 +159,213 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// The mouse, for the keyboard-and-mouse layer: nothing without it.
+    /// `active`: the stand-in pad is there for the title (else a host pad
+    /// has it, and the mouse is let go).
+    fn mouse(&mut self, _active: bool) -> Mouse {
+        Mouse::default()
+    }
 }
 
-/// `VICTORY_KEYS_DRIVE=1` ([`fallback`]); off by default.
+/// The keyboard-and-mouse layer (`VICTORY_KBM_GTA=1`, also `true`, `yes`,
+/// `on`); off by default, and then nothing here touches the mouse.
+fn kbm() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var("VICTORY_KBM_GTA").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+        if on {
+            tracing::info!(
+                "keyboard and mouse layer on (VICTORY_KBM_GTA): a left click in the window captures the mouse, F2 or Esc lets it go"
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// Whether the layer has captured the mouse (clipped to the window, hidden):
+/// set by the poll thread, cleared by it or by the window's procedure when
+/// the window loses the focus.
+#[cfg(windows)]
+static CAPTURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The window lost the focus while captured: the poll thread lets go.
+#[cfg(windows)]
+static LET_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Wheel movement (120 a notch) since the poll thread last looked.
+#[cfg(windows)]
+static WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The stand-in pad: the keyboard-and-mouse layer's (where the player sits,
+/// as the poll last read it), or the fixed table's ([`fallback`]) without it.
+fn stand_in(keys: &[KeyState], mouse: Mouse) -> PadState {
+    if kbm() {
+        let at = vehicle::situation();
+        // On the open world map the keys move the map, not a vehicle, and
+        // the left button does not punch.
+        let at = if map_open() {
+            vehicle::Situation {
+                seat: Some(vehicle::Seat::None),
+                cinematic: false,
+                unarmed: None,
+                ..at
+            }
+        } else {
+            at
+        };
+        let controls = controls::current();
+        let pad = controls.pad_at(keys, mouse, at);
+        // `ads_sensitivity`: whether a weapon is aimed on foot, for the
+        // mouse look's next counts.
+        controls.note_aiming(at, &pad);
+        // The map's clicks: short presses of A, B, X, the shoulders, the
+        // triggers (nothing while it is closed).
+        map_pressed(pad)
+    } else {
+        fallback(keys)
+    }
+}
+
+/// Mouse motion (counts) to a right stick: a velocity that decays with a
+/// 45 ms half-life, so a flick lasts until the next frames read it and
+/// settles to rest (ReVIctory's `MouseLook`).
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct MouseLook {
+    vx: f32,
+    vy: f32,
+}
+
+#[cfg(any(windows, test))]
+impl MouseLook {
+    const BASE_SENS: f32 = 0.022;
+    const HALF_LIFE_SECS: f32 = 0.045;
+    const DEADZONE: f32 = 0.015;
+
+    fn reset(&mut self) {
+        self.vx = 0.0;
+        self.vy = 0.0;
+    }
+
+    fn step(&mut self, dx: i32, dy: i32, dt: Duration, sens: f32, invert_y: bool) -> (f32, f32) {
+        let dt_secs = dt.as_secs_f32().clamp(0.001, 0.25);
+        let decay = 0.5_f32.powf(dt_secs / Self::HALF_LIFE_SECS);
+        let scale = Self::BASE_SENS * sens;
+        let y_sign = if invert_y { 1.0 } else { -1.0 };
+        self.vx = (self.vx * decay + dx as f32 * scale).clamp(-1.0, 1.0);
+        self.vy = (self.vy * decay + dy as f32 * scale * y_sign).clamp(-1.0, 1.0);
+        // Only what is left of a decay snaps to rest, so that one count at
+        // a low sensitivity is never dropped.
+        if dx == 0 && self.vx.abs() < Self::DEADZONE {
+            self.vx = 0.0;
+        }
+        if dy == 0 && self.vy.abs() < Self::DEADZONE {
+            self.vy = 0.0;
+        }
+        (self.vx, self.vy)
+    }
+}
+
+/// The mouse's five buttons, by press: one pressed while the mouse was not
+/// captured (on the window's frame, in another window, the click that
+/// captures) counts only once let go and pressed again (ReVIctory's
+/// `MouseButtons`).
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct MouseButtons {
+    seeded: bool,
+    prev: [bool; 5],
+    held: [bool; 5],
+}
+
+#[cfg(any(windows, test))]
+impl MouseButtons {
+    fn reset(&mut self) {
+        *self = MouseButtons::default();
+    }
+
+    fn update(&mut self, down: [bool; 5], eligible: bool) -> [bool; 5] {
+        if !self.seeded {
+            self.seeded = true;
+            self.prev = down;
+            self.held = [false; 5];
+            return self.held;
+        }
+        for ((&is_down, prev), held) in down.iter().zip(&mut self.prev).zip(&mut self.held) {
+            if !is_down {
+                *held = false;
+            } else if !*prev && eligible {
+                *held = true;
+            }
+            *prev = is_down;
+        }
+        self.held
+    }
+}
+
+/// The wheel's notches as D-pad presses the title sees: each holds its
+/// direction for [`WheelPulse::HOLD`], then lets go for [`WheelPulse::GAP`]
+/// before the next. One poll's press (8 ms) could fall between two of the
+/// title's reads.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WheelPulse {
+    /// Movement not yet a whole notch (120 a notch).
+    rest: i32,
+    /// Notches waiting, their sign the direction.
+    pending: i32,
+    /// The press under way (its direction) or the pause after it (0), and
+    /// when it ends.
+    phase: Option<(i32, Instant)>,
+}
+
+#[cfg(any(windows, test))]
+impl WheelPulse {
+    const HOLD: Duration = Duration::from_millis(50);
+    const GAP: Duration = Duration::from_millis(40);
+    /// Notches kept waiting at most; a fast spin skips the rest.
+    const MOST: i32 = 3;
+
+    /// Adds `delta` (wheel units) and gives the direction pressed now.
+    fn step(&mut self, delta: i32, now: Instant) -> i32 {
+        let total = self.rest.saturating_add(delta);
+        let notches = total / 120;
+        self.rest = total % 120;
+        if notches != 0 {
+            // A notch the other way drops those still waiting.
+            if self.pending.signum() == -notches.signum() {
+                self.pending = 0;
+            }
+            self.pending = (self.pending + notches).clamp(-Self::MOST, Self::MOST);
+        }
+        if let Some((dir, until)) = self.phase {
+            if now < until {
+                return dir;
+            }
+            if dir != 0 {
+                self.phase = Some((0, until + Self::GAP));
+                if now < until + Self::GAP {
+                    return 0;
+                }
+            }
+            self.phase = None;
+        }
+        if self.pending == 0 {
+            return 0;
+        }
+        let dir = self.pending.signum();
+        self.pending -= dir;
+        self.phase = Some((dir, now + Self::HOLD));
+        dir
+    }
+}
+
+/// `VICTORY_KEYS_DRIVE=1` ([`fallback`]); off by default. With the layer on
+/// (`VICTORY_KBM_GTA=1`) the move up / down keys press the triggers where
+/// keyboard driving does not know the seat or is off (`controls`).
 fn drive_keys() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_KEYS_DRIVE").is_some_and(|v| v == "1"))
@@ -472,12 +722,19 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        // Where the player sits, for the layer's vehicle keys: read here,
+        // outside our locks (nothing without the layer and its switches).
+        vehicle::refresh();
+        let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            let keys = source.keys();
+            let active = self.one_pad || pads.iter().all(Option::is_none);
+            (pads, keys, source.mouse(active))
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let events = self
+            .state()
+            .poll(&self.devices, self.one_pad, pads, keys, mouse);
         self.deliver(events);
     }
 
@@ -523,11 +780,15 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: Mouse,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads
+                .into_iter()
+                .flatten()
+                .fold(stand_in(&keys, mouse), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -536,7 +797,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(stand_in(&keys, mouse)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1156,14 +1417,83 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// What the title window's procedure tells the keyboard-and-mouse layer
+/// (`crate::modules::lifecycle` calls this first for every message): Raw
+/// Input packets and wheel turns while captured, the focus coming (Raw Input
+/// is registered on the window's own thread) and going (the mouse is let go
+/// at once), and the pointer hidden over the window while captured. `Some`:
+/// the message is answered here. Without `VICTORY_KBM_GTA=1`, `None` at once.
+#[cfg(windows)]
+pub(crate) fn window_message(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> Option<isize> {
+    use std::sync::atomic::AtomicBool;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    /// The pointer was hidden over the window.
+    static HIDDEN: AtomicBool = AtomicBool::new(false);
+    if !kbm() {
+        return None;
+    }
+    // The open world map takes the mouse's messages (the title still gets
+    // them): all of them, or only the wheel with `VICTORY_MAP_MOUSE=wheel`.
+    if mapmouse::on_message(hwnd, message, wparam, lparam) {
+        return None;
+    }
+    let let_go = || {
+        mapmouse::on_focus_lost();
+        if CAPTURED.swap(false, Ordering::AcqRel) {
+            LET_GO.store(true, Ordering::Release);
+            // SAFETY: a null rectangle lets the pointer go anywhere.
+            unsafe { wm::ClipCursor(std::ptr::null()) };
+        }
+    };
+    match message {
+        wm::WM_INPUT => rawmouse::input(lparam),
+        wm::WM_MOUSEWHEEL => {
+            if CAPTURED.load(Ordering::Relaxed) {
+                // The high word of `wparam`: signed, 120 a notch.
+                let delta = i32::from((wparam >> 16) as u16 as i16);
+                WHEEL.fetch_add(delta, Ordering::Relaxed);
+            }
+        }
+        wm::WM_SETFOCUS => {
+            rawmouse::ensure(hwnd as isize);
+        }
+        wm::WM_ACTIVATE if wparam & 0xFFFF != 0 => {
+            rawmouse::ensure(hwnd as isize);
+        }
+        wm::WM_ACTIVATE | wm::WM_KILLFOCUS | wm::WM_DESTROY => let_go(),
+        wm::WM_ACTIVATEAPP if wparam == 0 => let_go(),
+        wm::WM_SETCURSOR if lparam as u32 & 0xFFFF == wm::HTCLIENT => {
+            if CAPTURED.load(Ordering::Relaxed) {
+                HIDDEN.store(true, Ordering::Relaxed);
+                // SAFETY: on the window's thread; no cursor over its client.
+                unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                return Some(1);
+            }
+            if HIDDEN.swap(false, Ordering::Relaxed) {
+                // Back to the arrow; the title's procedure may set its own.
+                // SAFETY: on the window's thread; the system's arrow.
+                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
     use std::time::{Duration, Instant};
 
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1174,10 +1504,24 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        ClipCursor, GetCursorPos, GetForegroundWindow, GetWindowInfo, GetWindowThreadProcessId,
+        HTCLIENT, PostMessageW, SetCursorPos, WINDOWINFO, WM_MOUSEMOVE, WM_SETCURSOR,
     };
 
+    use super::controls::{Key, MB_LEFT, MB_MIDDLE, MB_RIGHT, MB_X1, MB_X2};
     use super::*;
+
+    /// The mouse buttons' virtual keys and bits.
+    const MOUSE_BUTTONS: [(i32, u32); 5] = [
+        (0x01, MB_LEFT),
+        (0x02, MB_RIGHT),
+        (0x04, MB_MIDDLE),
+        (0x05, MB_X1),
+        (0x06, MB_X2),
+    ];
+    const VK_LBUTTON: i32 = 0x01;
+    const VK_ESCAPE: i32 = 0x1B;
+    const VK_F2: i32 = 0x71;
 
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
@@ -1219,6 +1563,299 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        /// The keyboard-and-mouse layer's mouse (untouched without it).
+        mouse: MouseHost,
+    }
+
+    /// The layer's mouse on the poll thread: its capture, look and buttons
+    /// (ReVIctory's `Host` mouse fields, larp's click that captures).
+    #[derive(Default)]
+    struct MouseHost {
+        captured: bool,
+        /// The last captured poll read Raw Input counts (not cursor deltas):
+        /// the pointer is where the device left it, not in the middle.
+        raw_live: bool,
+        /// The client rectangle (screen) the pointer is clipped to.
+        clipped: Option<(i32, i32, i32, i32)>,
+        /// Captured since the last poll: the pointer goes to the middle once.
+        just_captured: bool,
+        f2_was_down: bool,
+        click_was_down: bool,
+        /// Where the cursor path put the pointer last.
+        anchor: (i32, i32),
+        last_poll: Option<Instant>,
+        look: MouseLook,
+        buttons: MouseButtons,
+        wheel: WheelPulse,
+        /// Let go because the world map opened: taken back when it closes
+        /// (larp's `MAP_RELEASED`).
+        map_released: bool,
+    }
+
+    impl Drop for MouseHost {
+        fn drop(&mut self) {
+            self.unclip();
+        }
+    }
+
+    impl MouseHost {
+        fn clip(&mut self, rect: (i32, i32, i32, i32)) {
+            if rect.2 <= rect.0 || rect.3 <= rect.1 || self.clipped == Some(rect) {
+                return;
+            }
+            let r = RECT {
+                left: rect.0,
+                top: rect.1,
+                right: rect.2,
+                bottom: rect.3,
+            };
+            // SAFETY: a rectangle in screen coordinates.
+            if unsafe { ClipCursor(&r) } != 0 {
+                self.clipped = Some(rect);
+            }
+        }
+
+        fn unclip(&mut self) {
+            if self.clipped.take().is_some() {
+                // SAFETY: a null rectangle lets the pointer go anywhere.
+                unsafe { ClipCursor(std::ptr::null()) };
+            }
+        }
+
+        fn capture(&mut self, hwnd: HWND) {
+            self.captured = true;
+            self.just_captured = true;
+            self.look.reset();
+            self.last_poll = None;
+            self.wheel = WheelPulse::default();
+            WHEEL.store(0, Ordering::Relaxed);
+            LET_GO.store(false, Ordering::Relaxed);
+            rawmouse::begin();
+            CAPTURED.store(true, Ordering::Release);
+            refresh_cursor(hwnd);
+            tracing::info!(
+                "mouse captured (VICTORY_KBM_GTA): F2, Esc or leaving the window lets it go"
+            );
+        }
+
+        /// Lets the mouse go (a no-op when it is not captured but for the
+        /// clip, which goes whatever happens).
+        fn release(&mut self, hwnd: Option<HWND>, why: &'static str) {
+            self.unclip();
+            if self.captured {
+                self.captured = false;
+                rawmouse::end();
+                CAPTURED.store(false, Ordering::Release);
+                mousehook::clear_motion();
+                if let Some(hwnd) = hwnd {
+                    // Raw Input left the hidden pointer where the device
+                    // moved it: back to the middle, as the cursor path
+                    // kept it.
+                    if self.raw_live
+                        && let Some((left, top, right, bottom)) = client_rect_screen(hwnd)
+                    {
+                        let _ =
+                            recenter_cursor(left + (right - left) / 2, top + (bottom - top) / 2);
+                    }
+                    refresh_cursor(hwnd);
+                }
+                tracing::info!(why, "mouse let go (VICTORY_KBM_GTA)");
+            }
+            self.raw_live = false;
+            self.just_captured = false;
+            self.look.reset();
+            self.last_poll = None;
+            self.buttons.reset();
+            self.wheel = WheelPulse::default();
+            WHEEL.store(0, Ordering::Relaxed);
+        }
+
+        /// One poll (ReVIctory's `mouse_pad`, without its overlay).
+        fn poll(&mut self, active: bool) -> Mouse {
+            // The world map (`VICTORY_MAP_MOUSE`; never open without its
+            // hooks): looked at once a poll.
+            let on_map = mapmouse::refresh();
+            let Some(hwnd) = foreground_window() else {
+                self.map_released = false;
+                self.release(None, "focus lost");
+                return Mouse::default();
+            };
+            if !active {
+                self.map_released = false;
+                self.release(Some(hwnd), "a host pad has the stand-in");
+                return Mouse::default();
+            }
+            if LET_GO.swap(false, Ordering::AcqRel) {
+                self.release(Some(hwnd), "the window lost the focus");
+            }
+            // The open map takes the whole mouse (its cursor, clicks, drag
+            // and wheel go through `mapmouse`): let go until it closes, then
+            // taken back; no click or F2 captures meanwhile.
+            if on_map && mapmouse::lets_go() {
+                if self.captured {
+                    self.release(Some(hwnd), "the world map opened");
+                    self.map_released = true;
+                }
+                self.f2_was_down = key_down(VK_F2);
+                self.click_was_down = key_down(VK_LBUTTON);
+                // Buttons held now count only once let go and pressed again.
+                let _ = self
+                    .buttons
+                    .update(MOUSE_BUTTONS.map(|(vk, _)| key_down(vk)), false);
+                return Mouse::default();
+            }
+            if std::mem::take(&mut self.map_released) && !self.captured {
+                self.capture(hwnd);
+            }
+            let controls = controls::current();
+            // F2 captures and lets go; Esc and the keys bound to the pad's
+            // Menu (the pause menu wants a pointer) let go.
+            let f2 = key_down(VK_F2);
+            if f2 && !self.f2_was_down {
+                if self.captured {
+                    self.release(Some(hwnd), "F2");
+                } else {
+                    self.capture(hwnd);
+                }
+            }
+            self.f2_was_down = f2;
+            if self.captured && (key_down(VK_ESCAPE) || controls.menu_held(down)) {
+                self.release(Some(hwnd), "menu key");
+            }
+            let Some((c_left, c_top, c_right, c_bottom)) = client_rect_screen(hwnd) else {
+                self.release(Some(hwnd), "no client area");
+                return Mouse::default();
+            };
+            let mut pos = POINT::default();
+            // SAFETY: room for the point.
+            if unsafe { GetCursorPos(&mut pos) } == 0 {
+                self.release(Some(hwnd), "no cursor position");
+                return Mouse::default();
+            }
+            let in_client =
+                (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
+            // A left click in the window captures the mouse (larp); that
+            // click presses nothing (`eligible` below is from before it).
+            let eligible = self.captured;
+            let click = key_down(VK_LBUTTON);
+            // Not in the title's menus: they take no mouse, and a capture
+            // would only hide the cursor there.
+            if click
+                && !self.click_was_down
+                && !self.captured
+                && in_client
+                && !mousehook::title_menu_open()
+            {
+                self.capture(hwnd);
+            }
+            self.click_was_down = click;
+            let held = self
+                .buttons
+                .update(MOUSE_BUTTONS.map(|(vk, _)| key_down(vk)), eligible);
+            if !self.captured {
+                return Mouse::default();
+            }
+
+            self.clip((c_left, c_top, c_right, c_bottom));
+            let now = Instant::now();
+            let dt = self
+                .last_poll
+                .replace(now)
+                .map_or(POLL, |prev| now.saturating_duration_since(prev));
+            // Raw Input counts once the sink delivers, cursor deltas until.
+            let raw = rawmouse::take();
+            let (cx, cy) = (
+                c_left + (c_right - c_left) / 2,
+                c_top + (c_bottom - c_top) / 2,
+            );
+            let (dx, dy) = if std::mem::take(&mut self.just_captured) {
+                // One warp per capture puts the hidden pointer in the
+                // window and gives the cursor path its anchor.
+                let Some(anchor) = recenter_cursor(cx, cy) else {
+                    self.release(Some(hwnd), "the pointer could not be moved");
+                    return Mouse::default();
+                };
+                self.anchor = anchor;
+                raw.unwrap_or((0, 0))
+            } else if let Some(counts) = raw {
+                counts
+            } else {
+                let moved = (pos.x - self.anchor.0, pos.y - self.anchor.1);
+                if moved != (0, 0) {
+                    let Some(anchor) = recenter_cursor(cx, cy) else {
+                        self.release(Some(hwnd), "the pointer could not be moved");
+                        return Mouse::default();
+                    };
+                    self.anchor = anchor;
+                }
+                moved
+            };
+            self.raw_live = raw.is_some();
+            // On the map with `VICTORY_MAP_MOUSE=wheel` the mouse moves
+            // nothing (the keys move the map, the wheel zooms).
+            let (dx, dy) = if on_map { (0, 0) } else { (dx, dy) };
+            if (dx, dy) != (0, 0) {
+                // `VICTORY_VEHICLE_AUTO_CENTER=auto` holds the camera for a
+                // while after motion.
+                vehicle::note_mouse_motion();
+            }
+            let (mut look_x, mut look_y) =
+                self.look
+                    .step(dx, dy, dt, controls.look_sensitivity(), controls.invert_y);
+            // `VICTORY_MOUSE_CAMERA`: while the title asks for its look
+            // camera and no wheel or menu may be up, the counts turn the
+            // camera and the right stick rests; otherwise they stay on the
+            // stick, and what was banked for the camera is dropped.
+            if mousehook::active() {
+                mousehook::refresh_radial_wheel_cache();
+                if mousehook::camera_live() {
+                    mousehook::add_motion(dx, dy);
+                    self.look.reset();
+                    (look_x, look_y) = (0.0, 0.0);
+                } else {
+                    mousehook::clear_motion();
+                }
+            }
+            let buttons = MOUSE_BUTTONS
+                .iter()
+                .zip(held)
+                .filter(|(_, on)| *on)
+                .fold(0u32, |all, ((_, bit), _)| all | *bit);
+            Mouse {
+                buttons,
+                wheel: self.wheel.step(WHEEL.swap(0, Ordering::AcqRel), now),
+                look_x,
+                look_y,
+            }
+        }
+    }
+
+    /// Whether a virtual key is down now.
+    fn key_down(vk: i32) -> bool {
+        // SAFETY: a plain query.
+        unsafe { GetAsyncKeyState(vk) < 0 }
+    }
+
+    /// Whether a bound key or button is down now.
+    fn down(key: Key) -> bool {
+        let vk = match key {
+            Key::Vk(vk) => i32::from(vk),
+            // SAFETY: a plain query.
+            Key::Place(scan) => (unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) }) as i32,
+            Key::Mouse(bit) => MOUSE_BUTTONS
+                .iter()
+                .find(|(_, b)| *b == bit)
+                .map_or(0, |(vk, _)| *vk),
+        };
+        vk != 0 && key_down(vk)
+    }
+
+    /// Has the window's procedure run `WM_SETCURSOR` now, so the pointer
+    /// hides or shows without waiting for it to move.
+    fn refresh_cursor(hwnd: HWND) {
+        let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
+        // SAFETY: a message posted to our own window.
+        unsafe { PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam) };
     }
 
     impl Source for Host {
@@ -1284,6 +1921,13 @@ mod host {
             };
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
+        }
+
+        fn mouse(&mut self, active: bool) -> Mouse {
+            if !kbm() {
+                return Mouse::default();
+            }
+            self.mouse.poll(active)
         }
     }
 
@@ -1414,6 +2058,53 @@ mod host {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
             process == GetCurrentProcessId()
         }
+    }
+
+    /// The foreground window if it is one of ours.
+    fn foreground_window() -> Option<HWND> {
+        let mut process = 0;
+        // SAFETY: plain queries; a null window gives process 0.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return None;
+            }
+            GetWindowThreadProcessId(hwnd, &mut process);
+            (process == GetCurrentProcessId()).then_some(hwnd)
+        }
+    }
+
+    /// Puts the pointer at `(cx, cy)` and reads back where it is (scaling
+    /// may round it): `None` when either call fails.
+    fn recenter_cursor(cx: i32, cy: i32) -> Option<(i32, i32)> {
+        // SAFETY: a plain call.
+        if unsafe { SetCursorPos(cx, cy) } == 0 {
+            return None;
+        }
+        let mut settled = POINT::default();
+        // SAFETY: room for the point.
+        if unsafe { GetCursorPos(&mut settled) } == 0 {
+            return None;
+        }
+        Some((settled.x, settled.y))
+    }
+
+    /// The window's client area in screen coordinates; `None` for one under
+    /// 64 pixels (minimised).
+    fn client_rect_screen(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+        let mut info = WINDOWINFO {
+            cbSize: size_of::<WINDOWINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: room for the information, its size set.
+        if unsafe { GetWindowInfo(hwnd, &mut info) } == 0 {
+            return None;
+        }
+        let rc = info.rcClient;
+        if rc.right - rc.left < 64 || rc.bottom - rc.top < 64 {
+            return None;
+        }
+        Some((rc.left, rc.top, rc.right, rc.bottom))
     }
 
     #[test]
@@ -1850,5 +2541,84 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn without_the_layer_the_mouse_changes_nothing() {
+        // The layer is off in tests: the stand-in is the fixed table's,
+        // whatever the mouse would say.
+        let keys = [key(b'W'), key(0x0D)];
+        let mouse = Mouse {
+            buttons: controls::MB_LEFT,
+            wheel: 1,
+            look_x: 1.0,
+            look_y: -1.0,
+        };
+        assert!(!kbm());
+        assert_eq!(stand_in(&keys, mouse), fallback(&keys));
+    }
+
+    #[test]
+    fn mouse_look_smooths_counts_into_a_stick_and_settles() {
+        let mut look = MouseLook::default();
+        let poll = Duration::from_millis(8);
+        let (x, y) = look.step(10, -10, poll, 1.0, false);
+        // Right is right; the mouse pushed away (up) is the stick up.
+        assert!(x > 0.2 && y > 0.2, "{x} {y}");
+        let (x2, _) = look.step(0, 0, poll, 1.0, false);
+        assert!(x2 < x && x2 > 0.0);
+        let (_, inverted) = MouseLook::default().step(0, -10, poll, 1.0, true);
+        assert!(inverted < 0.0);
+        for _ in 0..100 {
+            look.step(0, 0, poll, 1.0, false);
+        }
+        assert_eq!(look.step(0, 0, poll, 1.0, false), (0.0, 0.0));
+        assert_eq!(MouseLook::default().step(1000, 0, poll, 1.0, false).0, 1.0);
+    }
+
+    #[test]
+    fn a_mouse_button_counts_from_a_press_while_captured() {
+        const LEFT_ONLY: [bool; 5] = [true, false, false, false, false];
+        const BOTH: [bool; 5] = [true, true, false, false, false];
+        const RIGHT_ONLY: [bool; 5] = [false, true, false, false, false];
+        // Held when first seen: not a press.
+        assert_eq!(MouseButtons::default().update(LEFT_ONLY, true), [false; 5]);
+        // Pressed while not captured (the click that captures): nothing
+        // until let go and pressed again.
+        let mut b = MouseButtons::default();
+        b.update([false; 5], false);
+        assert_eq!(b.update(LEFT_ONLY, false), [false; 5]);
+        assert_eq!(b.update(LEFT_ONLY, true), [false; 5]);
+        b.update([false; 5], true);
+        assert_eq!(b.update(BOTH, true), BOTH);
+        assert_eq!(b.update(RIGHT_ONLY, true), RIGHT_ONLY);
+    }
+
+    #[test]
+    fn wheel_notches_hold_the_d_pad_long_enough_to_be_seen() {
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        let mut w = WheelPulse::default();
+        assert_eq!(w.step(240, t), 1);
+        assert_eq!(w.step(0, ms(49)), 1);
+        assert_eq!(w.step(0, ms(50)), 0);
+        assert_eq!(w.step(0, ms(89)), 0);
+        assert_eq!(w.step(0, ms(90)), 1);
+        assert_eq!(w.step(0, ms(140)), 0);
+        assert_eq!(w.step(0, ms(200)), 0);
+        // Half notches add up; the other way is -1.
+        assert_eq!(w.step(60, ms(300)), 0);
+        assert_eq!(w.step(60, ms(310)), 1);
+        assert_eq!(w.step(-120, ms(400)), -1);
+        // A turn the other way drops the notches waiting.
+        let mut w = WheelPulse::default();
+        assert_eq!(w.step(360, t), 1);
+        assert_eq!(w.step(-120, ms(10)), 1);
+        assert_eq!(w.step(0, ms(100)), -1);
+        assert_eq!(w.step(0, ms(200)), 0);
+        // A fast spin keeps three at most.
+        let mut w = WheelPulse::default();
+        assert_eq!(w.step(120 * 10, t), 1);
+        assert_eq!(w.pending, 2);
     }
 }
