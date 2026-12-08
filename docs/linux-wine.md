@@ -4419,5 +4419,23 @@ the pool are therefore not what holds it.
 its submitting thread works 20 ms a frame (12,800 refreshes, 6 ms; the write watch, 3 ms), the title's
 thread still waits for its value 6 to 8 ms a frame, and in one of three timelines of the run with `=2`
 18 ms a frame of the chain are the sweep's thread (cmp-i131-f1-flight, 152 s): not looked into. Why a
-copy-queue fetch waits for the drawing queue at all is the driver's or the kernel's and open. The
-issue's questions 4 (xmem) and 5 (window copies) were not looked at.
+copy-queue fetch waits for the drawing queue at all is the driver's or the kernel's and open.
+
+**Against xmem, and the window copies (the issue's questions 4 and 5).** At the issue's own conditions
+(the title's own detail, filmed; runs cmp-i131-x1-own, x2-own) we are now at cafe 39.3 (33.1), interview
+47.7 (41.8), pool 22.8 and 25.1 (18.0), boat 36.4 (32.0) against xmem's 34.4, 41.5, 28.0 and 32.7 of
+the morning: 11 to 15 % ahead where the card paces the frame, 14 % behind in the pool. xmem's pool is
+paced by the card (20 to 21 ms a frame waiting for it, 3 to 4 preparing); with the title's memory being
+the card's own it has none of what fills our frame there (cmp-i131-g3-on at 150 s, a 40.7 ms frame):
+host copies brought up to date (34.6 MB in 6.1 ms of buffers and windows, 20.0 MB in 7.7 ms of
+textures, 2.7 ms asking the write watch), what shaders wrote landed and told to the title (12.1 ms of
+the relay), and the guards (list threads wait 9.6 ms a frame for them, 0.2 to 3.4 in the other scenes;
+0.7 settles a frame for pages remapped under flights' writes, 1.2 for the 256 lists in the air).
+`VICTORY_UM` (pull request #95) stays parked: unified memory wins this scene only, and our port was not
+run at the pool (it needs the patched RADV, a prefix of its own and Enter by hand). The window copies
+are part of it: between 142 and 158 s 1,981 shared buffers are made, 6.3 GB, about 16 MB a frame, so
+nearly half of the 34.6 MB refreshed a frame is the first fill of copies being made; windows alive go
+from 1,442 (6.4 GB) to 2,252 (10.2 GB). Over all threads a copy's refresh is 45 ms of thread time a
+frame, 1.5 ms of it on the chain that paces the frame; the title's `CopyPageMappings` beside it takes
+10.7 ms a frame in 3.2 calls (one of 36.7 ms). Not measured: how much of what is made is a window over
+memory another window already holds.
