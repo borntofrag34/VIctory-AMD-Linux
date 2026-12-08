@@ -33,6 +33,8 @@ mod crash;
 pub mod descriptor_sites;
 pub mod detail;
 pub mod frame_rate;
+#[cfg(windows)]
+pub mod graphics_menu;
 pub mod prepare;
 pub(crate) mod publish;
 #[cfg(windows)]

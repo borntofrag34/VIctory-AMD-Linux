@@ -344,6 +344,18 @@ pub fn run(
         // only.
         // SAFETY: as above.
         unsafe { victory_hle::prompts::install_if_asked(image.base(), size, retail) };
+        // The title's own settings tabs it hides on this build (ReVIctory's
+        // graphics_menu, VICTORY_GRAPHICS_MENU=0 leaves the title alone):
+        // Graphics and Dev (FPS / CPU / GPU counter, first person), the
+        // mouse sensitivity, first-person and HDR settings, and Exit Game in
+        // the pause menu.
+        // SAFETY: as above.
+        unsafe { victory_loader::graphics_menu::apply_asked(image.base(), size) };
+        // That Exit Game ends the title as the window's close button does,
+        // not with the scripts' load-last-save (VICTORY_EXIT_GAME=0 leaves it
+        // to the title).
+        // SAFETY: as above.
+        unsafe { victory_hle::install_exit_game(image.base(), size) };
     }
     // Story-mode cheats asked for with key chords, made by the title's own
     // functions on its task queue 4 (`VICTORY_CHEATS=1`; off by default,
