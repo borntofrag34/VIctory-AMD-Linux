@@ -317,6 +317,13 @@ pub fn run(
         // volumetrics, tree tessellation; each off without its switch.
         // SAFETY: as above.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+        // The title's ray-tracing passes that find nothing when no structure
+        // is built (ReVIctory PR #288, issue #120): left out with
+        // VICTORY_NORT_PRUNE=1 (tier 2) or 2 (tier 3), never with
+        // VICTORY_BVH_BUILDER=1.
+        let rt_active = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        // SAFETY: as above.
+        unsafe { victory_loader::nort_prune::apply_asked(image.base(), size, rt_active) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
