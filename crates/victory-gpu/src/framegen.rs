@@ -901,7 +901,7 @@ impl Presentation {
             tracing::info!(
                 frame = shown.frame,
                 render = ?self.held[slot].as_ref().map(|i| i.frame.render),
-                screen = ?display,
+                screen = ?shown.size,
                 interface_plane = shown.over.is_some(),
                 "FidelityFX frame generation: the first frame generated"
             );

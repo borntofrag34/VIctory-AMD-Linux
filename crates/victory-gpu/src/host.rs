@@ -11732,7 +11732,7 @@ impl Presenter {
     /// frame; the real one, in the next, is held for the pace's thread
     /// ([`crate::framegen`]). `false` if the real one is not shown.
     fn show_generated(&mut self, index: u32, frame: u64) -> bool {
-        let mut showing = crate::timeline::span("the host's Present (generated)");
+        let showing = crate::timeline::span("the host's Present (generated)");
         // SAFETY: our own live swap chain, under the presenter's lock.
         let status = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
         let now = crate::clock::Instant::now();
