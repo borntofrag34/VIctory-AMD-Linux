@@ -217,7 +217,10 @@ if [[ $series_s == 1 ]]; then
 fi
 # A folder of our own, not a game's: the Steam folder this pointed at was uninstalled one day
 # and the script went back to the title's upscaler without a word.
-fx="${FIDELITYFX_DIR:-$HOME/.local/share/victory/fidelityfx}"
+# Since 2026-12-08 the folder of AMD's FidelityFX SDK 2.4.0 DLLs (upscaler and loader, from its
+# signedbin: FSR 3.1.6 offered; frame generation's beside them); the older folder
+# (~/.local/share/victory/fidelityfx, FSR 3.1.5) stays for the measured runs that name it.
+fx="${FIDELITYFX_DIR:-$HOME/.local/share/victory/fidelityfx-sdk240}"
 # FSR 4.1.2: AMD's amdxcffx64.dll of a recent driver (26.11.2: 2.4.0.4541), put beside
 # victory.exe, where Proton's amdxc64.dll looks first; without it the prefix's own (Proton
 # Experimental's, 4.1.1 with its INT8 path for RDNA 3) and VICTORY_FSR_VERSION=4.1.1.
@@ -237,6 +240,11 @@ done
 if [[ "$fx" != none && -f "$fx/amd_fidelityfx_upscaler_dx12.dll" ]]; then
     p="$(realpath -m "$fx")"
     fsr=(VICTORY_FIDELITYFX_DIR="Z:${p//\//\\}" VICTORY_FSR_4K=balanced)
+    # FSR 3.1.6 unless the line names a version: the SDK 2.4.0 upscaler DLL in that folder
+    # (4.1.1, 3.1.6, 2.3.4 offered), as Carlos asked on 2026-12-08; the driver's "4.1.2" cost
+    # what FSR 3 costs on the GRE anyway. VICTORY_FSR_VERSION=4.1.2 (driver) or 4.1.1 (Proton's
+    # INT8) as a KEY=VALUE for FSR 4.
+    if [[ -z "$version" ]]; then version=3.1.6; fsr+=(VICTORY_FSR_VERSION=3.1.6); fi
     if [[ -f "$lib" ]]; then
         for dir in "$here"/../target/x86_64-pc-windows-msvc/*/; do
             [[ -f "$dir/victory.exe" ]] && ! cmp -s "$lib" "$dir/amdxcffx64.dll" && cp "$lib" "$dir/amdxcffx64.dll" || true
@@ -244,7 +252,6 @@ if [[ "$fx" != none && -f "$fx/amd_fidelityfx_upscaler_dx12.dll" ]]; then
         echo "FSR ${version:-4.1.2} $preset from $fx and $lib (FIDELITYFX_DIR=none: the title's upscaler)"
     else
         for dir in "$here"/../target/x86_64-pc-windows-msvc/*/; do rm -f "$dir/amdxcffx64.dll" || true; done
-        fsr+=(VICTORY_FSR_VERSION=4.1.1)
         echo "FSR ${version:-4.1.1} $preset from $fx, Proton's (no $lib; FIDELITYFX_DIR=none: the title's upscaler)"
     fi
 elif [[ "$fx" != none ]]; then
