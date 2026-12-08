@@ -60,6 +60,9 @@ use victory_loader::callhook::{self, Regs};
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The title image for [`title_menu_open`]: set on the retail build whenever
+/// the keyboard-and-mouse layer is on, with or without the look hook.
+static MENU_BASE: AtomicUsize = AtomicUsize::new(0);
 /// The after stub the hooked function returns to (see `callhook`).
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Cached "wheel or menu may be open" flag, refreshed on the 8 ms input poll
@@ -463,6 +466,17 @@ fn current_wheel() -> Wheel {
     }
 }
 
+/// Whether the title shows a menu (frontend, pause menu or a user or system
+/// pause): a left click then does not capture the mouse, the cursor stays.
+/// Off the retail build or with the layer off: `false`.
+pub(crate) fn title_menu_open() -> bool {
+    let base = MENU_BASE.load(Ordering::Acquire);
+    base != 0
+        && [UI_FRONTEND_ACTIVE, USER_PAUSE, MENU_PAUSE, SYS_PAUSE]
+            .iter()
+            .any(|&at| read_u8(base + at).is_some_and(|b| b != 0))
+}
+
 /// Refreshes the cached wheel/menu state from the 8 ms input poll thread.
 /// Returns whether the mouse must stay on the stick (wheel/menu up or
 /// unknown). With the hook off: no reads, `false`.
@@ -643,6 +657,9 @@ fn prologue_at(base: usize, size: usize) -> Option<[u8; LOOK_PULL_PROLOGUE.len()
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install_if_asked(base: usize, size: usize, retail: bool) {
+    if retail && super::kbm() {
+        MENU_BASE.store(base, Ordering::Release);
+    }
     if !wanted() {
         return;
     }

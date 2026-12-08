@@ -1731,7 +1731,14 @@ mod host {
             // click presses nothing (`eligible` below is from before it).
             let eligible = self.captured;
             let click = key_down(VK_LBUTTON);
-            if click && !self.click_was_down && !self.captured && in_client {
+            // Not in the title's menus: they take no mouse, and a capture
+            // would only hide the cursor there.
+            if click
+                && !self.click_was_down
+                && !self.captured
+                && in_client
+                && !mousehook::title_menu_open()
+            {
                 self.capture(hwnd);
             }
             self.click_was_down = click;
