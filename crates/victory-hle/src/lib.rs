@@ -11,6 +11,8 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+#[cfg(windows)]
+mod exit_game;
 mod host;
 mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -32,6 +34,20 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;
+
+/// Makes the pause menu's **Exit Game** item end the title as its window's
+/// close button does, rather than the scripts loading the last save
+/// (`victory_loader::graphics_menu` shows the item; build 1.0.2.1;
+/// `VICTORY_EXIT_GAME=0` leaves it to the title). From ReTerryDavis/ReVIctory
+/// 861af2f, itself gamingwithhomie/larp #613 (GPL-3.0-or-later).
+///
+/// # Safety
+/// The image stays mapped and no thread runs its code yet.
+#[cfg(windows)]
+pub unsafe fn install_exit_game(base: usize, size: usize) {
+    // SAFETY: forwarded from the caller.
+    unsafe { exit_game::install(base, size) };
+}
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

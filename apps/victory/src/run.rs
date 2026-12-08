@@ -317,6 +317,18 @@ pub fn run(
         // volumetrics, tree tessellation; each off without its switch.
         // SAFETY: as above.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+        // The title's own settings tabs it hides on this build (ReVIctory's
+        // graphics_menu, VICTORY_GRAPHICS_MENU=0 leaves the title alone):
+        // Graphics and Dev (FPS / CPU / GPU counter, first person), the
+        // mouse sensitivity, first-person and HDR settings, and Exit Game in
+        // the pause menu.
+        // SAFETY: as above.
+        unsafe { victory_loader::graphics_menu::apply_asked(image.base(), size) };
+        // That Exit Game ends the title as the window's close button does,
+        // not with the scripts' load-last-save (VICTORY_EXIT_GAME=0 leaves it
+        // to the title).
+        // SAFETY: as above.
+        unsafe { victory_hle::install_exit_game(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

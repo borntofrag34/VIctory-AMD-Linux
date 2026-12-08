@@ -3970,3 +3970,23 @@ lobomfz/VIctory-xmem PR 257 (prinzjo). In `legacy_mul` (`crates/victory-shader/s
   - `776d835d` swings 0.52-0.67 ms between runs without the change, so its 0.51 ms says nothing.
 - **Picture.** Boat save, Lucia's interview, captured at 95-112 s: run 838 (base, i108 at 5145a2b0d) against run 839 (with it). The same shots; lips and skin look the same.
 - Runs 833-834 (the first with it, slow) overlapped another session's runs and are void.
+
+### The title's hidden settings tabs and Exit Game (`VICTORY_GRAPHICS_MENU`, `VICTORY_EXIT_GAME`, on; not yet run, 2026-12-08)
+
+From ReTerryDavis/ReVIctory (`graphics_menu.rs` at 663aedc, commits 36463ab and 32ee289; `exit_game.rs`
+861af2f, itself gamingwithhomie/larp #613), their tests kept. The retail build registers the settings tabs
+Controls, Controller, Gameplay, Display, UI, Camera, Audio and Account, and leaves out **Graphics** and
+**Dev**. The loader now hooks the Display tab's registration (`+0x23a5665`) to register both, wraps the
+text lookup (`+0x37580d0`) with English labels for the entries the title has no text for, and its widget
+visibility check (`+0x23a36d0`) to show the console-gated **mouse sensitivity** sliders, the
+**first-person** settings and the **HDR** toggle. The Dev tab gets two toggles: the title's own **FPS /
+CPU / GPU counter** (`+0xcac030` / `+0xcabe40`; off at start, `VICTORY_FPS_COUNTER=1`) and **Enable First
+Person** (the View button cycles Close, Medium, Far, First Person; on at start, `VICTORY_FIRST_PERSON=0`);
+both are saved in `%LOCALAPPDATA%\victory\dev_settings.ini`. The pause menu shows **Exit Game**
+(`+0x2356cc5`), and choosing it ends the title the way the window's close button does (the
+`StateDispatchScriptEvent` vtable slot `+0x62f1010`), not with the scripts' load-last-save.
+
+All 12 sites and the vtable slot were compared with our image (`b99f876b…`): same bytes, same call
+targets, none shared with another patch of ours. ReVIctory's Ultimate Edition toggle (`+0x22d1520`,
+which grants the title's paid edition entitlements) is left out. `VICTORY_GRAPHICS_MENU=0` and
+`VICTORY_EXIT_GAME=0` leave the title as it was.
