@@ -3970,3 +3970,39 @@ lobomfz/VIctory-xmem PR 257 (prinzjo). In `legacy_mul` (`crates/victory-shader/s
   - `776d835d` swings 0.52-0.67 ms between runs without the change, so its 0.51 ms says nothing.
 - **Picture.** Boat save, Lucia's interview, captured at 95-112 s: run 838 (base, i108 at 5145a2b0d) against run 839 (with it). The same shots; lips and skin look the same.
 - Runs 833-834 (the first with it, slow) overlapped another session's runs and are void.
+
+### Keyboard and mouse: the mouse, its 1:1 camera and `controls.ini` (`VICTORY_KBM_GTA`, `VICTORY_MOUSE_CAMERA`, 2026-12-08)
+
+Until now the keyboard drove a stand-in pad and the mouse did nothing. With `VICTORY_KBM_GTA=1` the stand-in pad is a PC keyboard-and-mouse layer. Off by default; without the switch nothing reads, clips or hides the mouse, and the stand-in pad is the fixed table as before.
+
+- **Capture.** A left click in the window (larp), or F2 (ReVIctory), captures the mouse: it is clipped to the window and hidden over it. The click that captures presses nothing.
+- **Release.** F2 again, Esc or any key bound to the pad's Menu (`menu`, `pause`, `map`), Alt+Tab or any loss of focus. A host pad taking the stand-in (`VICTORY_ONE_PAD=0`) lets go too.
+- **The mouse on the pad.** Left button RT (shoot), right button LT (aim), unless a binding names them. Wheel: away from you the D-pad left, towards you right (`wheel_invert` swaps them); each notch is held 50 ms, then 40 ms released, so the title sees it. Middle button: cover (RB) in the Classic PC layout, the right stick's press when nothing binds it. Side buttons: LB and RB when nothing binds them.
+- **Look.** Motion turns the right stick (ReVIctory's smoothing, 45 ms half-life). I / J / K / L still turn it while the mouse rests.
+- **Raw Input.** Motion is read as Raw Input counts (`WM_INPUT`, unaccelerated, no pointer warp), registered on the window's own thread. Until the first packet arrives, cursor deltas with a warp back to the middle are used. `VICTORY_MOUSE_RAW=0` keeps cursor deltas.
+- **Sensitivity.** `sensitivity` and `invert_y` in `controls.ini`. `VICTORY_MOUSE_SENS` (0.05 to 10) and `VICTORY_MOUSE_INVERT_Y` (0 or 1) win over the file.
+
+**`controls.ini`.** `%LOCALAPPDATA%\victory\controls.ini`, or the path `VICTORY_CONTROLS_INI` names. It is read once, at the first poll.
+- Format: larp's `docs/controls.example.ini`. `key = value` lines, `;` or `#` comments, `[sections]` ignored, UTF-8 or UTF-16 with its byte order mark.
+- Keys: larp's names and aliases (`move_up`, `sprint`, `jump`, `enter_vehicle`, `weapon_wheel`, `cover`, `crouch`, `focus`, `aim_key`, `shoot_key`, `dpad_*`, ...), and `profile`, `sensitivity`, `invert_y`, `wheel_invert`.
+- Values: keys separated by commas (`F, E`, `Q, MOUSE3`), or `none`.
+- Default: no file is larp's Classic PC profile. A binding the file leaves out keeps the profile's keys. `profile = modern` starts from larp's built-in Modern PC table instead; `custom` from Classic PC.
+- Letters and digits name a key by its place on a US QWERTY keyboard (scan code), as `VICTORY_KEYS_DRIVE` does. So `W` stays above `S` under Wine's French layout. In larp a letter is the letter the layout gives.
+- Errors: an unknown key is ignored and said (info). larp's own keys (`keyboard_driving`, `walk`, `horn`, `flight_*`, ...) are said to be larp's (info). A value that does not read is skipped with a warning, and the binding keeps its keys. The log line `keyboard and mouse: profile ...` shows what is in force.
+
+**The 1:1 camera: `VICTORY_MOUSE_CAMERA=direct` (or `native`, `1`), with `VICTORY_KBM_GTA=1`.** Off by default.
+- What it does: a hook on the title's look function (`+0xe4e3d0`) adds the captured mouse's counts to the camera's heading and pitch deltas, scaled by the title's zoom. No stick, no dead zone, no smoothing; the right stick then rests.
+- When the mouse stays on the stick: the weapon or radio wheel, a pause, shop or front-end menu, no player, or the title not asking for the camera within 100 ms (the map, loading). It also stays there when a read of the title's globals fails.
+- `VICTORY_MOUSE_CAMERA_SENS`: radians per count at sensitivity 1, default 0.0015 (0.00005 to 0.05). It is multiplied by `sensitivity`.
+- Placed only on the retail build (`b99f876b...`, as `run.rs` knows it) and only if the 8 bytes are as expected.
+- Checked against our `game_scarlett_master.exe`, through its section table: `+0xe4e3d0` is `41 57 41 56 56 57 55 53 48 83 ec 58`, after `int3` padding. Its only callers are two `call`s, at `+0x3220cd3` and `+0x420a142`. No `call`, `jmp` or `jcc` with a 32-bit offset lands inside the 8 bytes replaced. The HUD state function compared (`+0x4df8430`) is `lea rax, [rcx+0x18] ; ret` after padding. The title globals read lie in `.data`'s zero-filled part; what they mean is upstream's and was not checked. No other patch of ours touches these bytes.
+- The hook (`crates/victory-loader/src/callhook.rs`) keeps the 8 bytes it replaces in its thunk. It puts its thunk and its after-stub in one block from `console_insn::near`.
+
+**Sources** (all GPL-3.0-or-later):
+- ReTerryDavis/ReVIctory d8d805e (`rawmouse.rs`, `mousehook.rs`, `callhook.rs`, the mouse look, capture and button edges of `gameinput.rs`) and f015b67 (rebindable keys; its `bindings.txt` format not taken).
+- gamingwithhomie/larp 37fa8a2b (`gameinput/mouse.rs`, last changed in 43620b3f: key names, Classic PC and Modern tables, mouse button claims, wheel, click to capture; `docs/controls.example.ini`).
+- tyr0nsur/Darner a0c31c40 (`darner-hle/src/mousehook.rs`), where the look hook comes from.
+
+**Left out:** keyboard driving and the vehicle camera's auto-centre (ReVIctory `vehicle.rs`, larp's `keyboard_driving`; `VICTORY_KEYS_DRIVE` still drives with the fixed table, but not with the layer on), walking, puzzle drag, flight keys, the right-stick mouse hold, LMB melee, aiming sensitivity, key-cap prompts, the F1/F10 menus and writing `controls.ini` back, DualSense, SDL.
+
+**Not checked:** neither compiled nor run. CI builds and tests it (parser, wheel, button and look tests in `gameinput`, the hook's tests in `callhook`).

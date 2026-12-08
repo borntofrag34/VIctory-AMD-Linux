@@ -317,6 +317,13 @@ pub fn run(
         // volumetrics, tree tessellation; each off without its switch.
         // SAFETY: as above.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+        // The direct 1:1 mouse camera (VICTORY_MOUSE_CAMERA=direct, with
+        // VICTORY_KBM_GTA=1; off by default): the title's look function adds
+        // the mouse's counts to its camera deltas. The build and the hooked
+        // bytes are checked first; otherwise the mouse stays on the right
+        // stick.
+        // SAFETY: as above.
+        unsafe { victory_hle::mousehook::install_if_asked(image.base(), size, retail) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

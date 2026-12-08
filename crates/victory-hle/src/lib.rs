@@ -18,6 +18,10 @@ pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 
 pub mod modules;
+/// The direct 1:1 mouse camera (`VICTORY_MOUSE_CAMERA=direct|native|1`, with
+/// `VICTORY_KBM_GTA=1`; off by default), for the launcher to place.
+#[cfg(windows)]
+pub use modules::gameinput::mousehook;
 mod registry;
 pub mod runtime;
 
