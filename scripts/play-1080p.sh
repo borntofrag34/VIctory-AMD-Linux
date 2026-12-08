@@ -162,6 +162,19 @@
 #                                     shader reading memory given back (two lost devices on
 #                                     Windows, 2026-11-25): none here in the runs made, see there
 #                                     for what was run. VICTORY_KEEP_FREED=1 as a KEY=VALUE: kept
+#   VICTORY_KBM_GTA=1                 keyboard and mouse as on PC: a left click in the window
+#   VICTORY_MOUSE_CAMERA=direct       captures the mouse (F2 or Esc lets it go), the camera
+#                                     turned 1:1 by it, larp's Classic PC keys (or
+#                                     %LOCALAPPDATA%\victory\controls.ini), keyboard driving,
+#                                     the mouse on the world map, walk on G; tried by hand
+#                                     2026-12-08 (pull requests 122, 125, 126, 133). =0 as a
+#                                     KEY=VALUE: the fixed stand-in pad as before
+#   VICTORY_PROMPTS=keyboard          the title's button prompts show those keys, even when a
+#                                     host pad (Sunshine's) answers at start (pull request 132)
+#   VICTORY_CHEATS=1                  story-mode cheats on Ctrl+Alt+digit, free camera on
+#                                     Ctrl+Alt+Shift+2 (pull requests 124, 129; the keys in
+#                                     docs/linux-wine.md); nothing happens until a chord is
+#                                     pressed. =0 as a KEY=VALUE: nothing hooked
 # mimalloc is not a setting but a build feature, on by default since pull request 64 (about
 # 1 ms a frame less in town, 0.6 GB more memory, runs 374-375): VICTORY_ALLOCATOR=system as a
 # KEY=VALUE gives our code the process heap back in the same victory.exe.
@@ -246,4 +259,5 @@ exec "$here/play.sh" --start "${options[@]}" "$exe" \
     VICTORY_ASK_ONE_WAVE=1 VICTORY_SWEEP_ASYNC=1 VICTORY_AMBIENT_SPECULAR_BOUND=1 VICTORY_AMBIENT_SPECULAR_ALPHA=1 VICTORY_SKIP_BINK=intro \
     VICTORY_TEXTURE_HASH_EVERY=64 VICTORY_CLAMP_SCAN=1 VICTORY_UNCLAMPED=1 VICTORY_TEXTURE_ROOM_PERCENT=97 VICTORY_KILL_CONTINUE=1 VICTORY_ALIAS_SHARE=1 VICTORY_AMBIENT_ALPHA=1 VICTORY_DIRECT_PROTECT=1 VICTORY_GUARD_SPIN=200 VICTORY_WRITE_SITES=auto VICTORY_PRESENT_RELEASE=2 VICTORY_DSTORAGE_LIBDEFLATE=1 \
     VICTORY_SHADOW_CASCADES=2 VICTORY_LOD_SCALE=0.35 VICTORY_LOW_SHADOWS=low VICTORY_SMALL_CULL=2.5 VICTORY_KEEP_FREED=0 \
+    VICTORY_KBM_GTA=1 VICTORY_MOUSE_CAMERA=direct VICTORY_PROMPTS=keyboard VICTORY_CHEATS=1 \
     "${fsr[@]}" "${settings[@]}"
