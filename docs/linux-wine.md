@@ -3970,3 +3970,19 @@ lobomfz/VIctory-xmem PR 257 (prinzjo). In `legacy_mul` (`crates/victory-shader/s
   - `776d835d` swings 0.52-0.67 ms between runs without the change, so its 0.51 ms says nothing.
 - **Picture.** Boat save, Lucia's interview, captured at 95-112 s: run 838 (base, i108 at 5145a2b0d) against run 839 (with it). The same shots; lips and skin look the same.
 - Runs 833-834 (the first with it, slow) overlapped another session's runs and are void.
+
+### The statistics panel from xmem: `VICTORY_PANEL=1|compact|fps`, off by default (2026-12-08)
+
+`crates/victory-gpu/src/host/panel.rs` is lobomfz/VIctory-xmem's panel (7bfa6cdd, e559fb32, 483ec5cb and later) in place of the 5x7-dot one. It has TrueType text drawn by GDI (DejaVu Sans Mono, or the nearest monospace font Wine finds) and a translucent rounded box blended over the swap chain's buffer by a small shader.
+
+- **Modes.** `VICTORY_PANEL=1` (or `full`) shows the full panel at the start, `compact` a two-line strip, `fps` the frame rate alone. Unset, it is hidden until `F3`, as before.
+- **Keys** (game window in front). `F3` hides and shows it, `Shift+F3` goes to the next mode. `F3` held with an arrow moves it to that corner, with `+`/`-` makes it a step bigger or smaller, with `0` puts the size back. `VICTORY_PANEL_SCALE` (0.25 to 4) is the starting size. While `F3` is up, a frame asks for one key's state, as before.
+- **Contents.** Frame rate and time, 1 % low, worst frame, hitches, and a frame-time graph. The CPU and GPU names and the machine's RAM. Our process's and the machine's CPU. The submitting thread's time, the card's busy time and our waits, copies and texture refreshes. Draws a frame and dropped draws. VRAM used against budget, split into render targets, textures (tiles included), buffers, BVH and the rest. The texture queue, staging and live host lists. Private bytes, working set, system RAM and commit left. The render size is shown only when `VICTORY_FFX_SCALE` or `VICTORY_RENDER_SCALE` gives it.
+- **Left out of xmem's.**
+  - The `F1` settings menu (`VICTORY_MENU`): it edits xmem's `run.conf` for its `run.sh`, which we do not have.
+  - The first-run notice, which belongs to xmem's pipeline learning.
+  - Its rows for its unified-memory port (not merged here, PR #95), replaced by the card's idle time behind the submitting thread and the VRAM no kind accounts for.
+  - Our per-core CPU bars, which xmem's panel does not have.
+- **Our changes.** The shaders' root signature is built in Rust, as in `compose.rs`, not embedded in the HLSL. The shaders are compiled as 5.0.
+- **Tests.** Mode parsing; counters and short names; the render size; every mode paints text through GDI; the counters reset. `panel::tests::preview` (ignored) writes BMPs into `VICTORY_PANEL_PREVIEW`.
+- **Not checked.** Neither compiled nor run when written. On an HDR10 output (PR #118) the box would be drawn in SDR values: not handled yet.
