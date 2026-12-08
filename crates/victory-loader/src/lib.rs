@@ -24,6 +24,8 @@
 #[cfg(windows)]
 mod console_insn;
 pub mod async_compute;
+#[cfg(windows)]
+pub mod camera_hook;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;

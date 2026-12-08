@@ -1,22 +1,26 @@
 //! The keys: hold Ctrl and Alt (either side) and press a digit
-//! of the top row, Shift with it for a key's second cheat. Taken only while
+//! of the top row, Shift with it for a key's second cheat; or one of the
+//! two keys left of Backspace for the field of view. Taken only while
 //! one of our windows is in front. While Ctrl and Alt are both held the
 //! game sees no keys at all (`modules::gameinput`), so a chord never reaches
 //! its own bindings.
 //!
 //! Ctrl+Alt+F-keys are left alone: on Linux they switch virtual terminals.
 //! The digits are taken by their virtual keys, which Windows and Wine give
-//! the top row by place whatever the layout (AZERTY's `&`/`1` key is `1`).
+//! the top row by place whatever the layout (AZERTY's `&`/`1` key is `1`);
+//! other keys by their place (scan code), through the virtual key the
+//! layout gives that place.
 
 use std::time::Duration;
 
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetAsyncKeyState, MAPVK_VSC_TO_VK, MapVirtualKeyW, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::Cheat;
+use super::freecam::FovStep;
 
 /// The digit keys' virtual keys, in the order of [`KEYS`].
 const DIGITS: [u8; 10] = *b"1234567890";
@@ -28,10 +32,10 @@ const KEYS: [(Cheat, Option<Cheat>); 10] = [
         Cheat::Invincible(true),
         Some(Cheat::VehicleInvincible(true)),
     ),
-    (Cheat::InfiniteAmmo(true), None),
+    (Cheat::InfiniteAmmo(true), Some(Cheat::FreeCam(true))),
     (Cheat::NeverWanted(true), None),
     (Cheat::ClearWanted, None),
-    (Cheat::TeleportWaypoint, None),
+    (Cheat::TeleportWaypoint, Some(Cheat::TeleportToFreeCam)),
     (Cheat::HourForward, Some(Cheat::HourBack)),
     (Cheat::NextWeather, None),
     (Cheat::FreezeClock(true), None),
@@ -39,13 +43,27 @@ const KEYS: [(Cheat, Option<Cheat>); 10] = [
     (Cheat::RepairVehicle, None),
 ];
 
+/// The two keys left of Backspace, by place (scan code): minus and equals
+/// on a QWERTY keyboard, `)` and `=` on an AZERTY one. With Ctrl+Alt: the
+/// field of view narrower and wider (Shift: the game's own); while the free
+/// camera flies: its speed halved and doubled.
+pub(super) const PLACE_MINUS: u32 = 0x0c;
+pub(super) const PLACE_EQUALS: u32 = 0x0d;
+
 /// How often the keys are looked at.
 const POLL: Duration = Duration::from_millis(15);
 
-fn held(vk: u16) -> bool {
+pub(super) fn held(vk: u16) -> bool {
     // SAFETY: a plain query.
     let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
     state < 0
+}
+
+/// Whether the key at `place` (a scan code) is held, whatever the layout.
+pub(super) fn held_at(place: u32) -> bool {
+    // SAFETY: a plain query.
+    let vk = unsafe { MapVirtualKeyW(place, MAPVK_VSC_TO_VK) };
+    vk != 0 && u16::try_from(vk).is_ok_and(held)
 }
 
 /// The window in front is one of our process's (the game's).
@@ -77,6 +95,11 @@ pub(super) fn describe() -> String {
             ));
         }
     }
+    all.push(
+        "Ctrl+Alt+minus field of view narrower, Ctrl+Alt+equals wider, Ctrl+Alt+Shift+minus or \
+         equals the game's own (minus and equals: the two keys left of Backspace)"
+            .to_owned(),
+    );
     all.join(", ")
 }
 
@@ -87,6 +110,7 @@ pub(super) fn start() {
         .name("victory-cheat-keys".into())
         .spawn(|| {
             let mut was = [false; DIGITS.len()];
+            let mut fov_was = [false; 2];
             loop {
                 std::thread::sleep(POLL);
                 let chord = held(VK_CONTROL) && held(VK_MENU) && focused();
@@ -107,6 +131,24 @@ pub(super) fn start() {
                         }
                     }
                     was[i] = down;
+                }
+                for (i, place) in [PLACE_MINUS, PLACE_EQUALS].into_iter().enumerate() {
+                    let down = chord && held_at(place);
+                    if down && !fov_was[i] {
+                        let shift = held(VK_SHIFT);
+                        let step = match (shift, i) {
+                            (true, _) => FovStep::Game,
+                            (false, 0) => FovStep::Narrower,
+                            (false, _) => FovStep::Wider,
+                        };
+                        let key = format!(
+                            "Ctrl+Alt+{}{}",
+                            if shift { "Shift+" } else { "" },
+                            if i == 0 { "minus" } else { "equals" }
+                        );
+                        super::ask(Cheat::FieldOfView(step), &key);
+                    }
+                    fov_was[i] = down;
                 }
             }
         });
@@ -165,5 +207,11 @@ mod tests {
         assert!(said.starts_with("Ctrl+Alt+1 "), "{said}");
         assert!(said.contains("Ctrl+Alt+Shift+6 "), "{said}");
         assert!(said.contains("Ctrl+Alt+0 "), "{said}");
+        assert!(said.contains("Ctrl+Alt+Shift+2 free camera"), "{said}");
+        assert!(
+            said.contains("Ctrl+Alt+Shift+5 teleport to the free camera"),
+            "{said}"
+        );
+        assert!(said.contains("Ctrl+Alt+equals wider"), "{said}");
     }
 }

@@ -6,7 +6,10 @@
 //! Offsets, names and bytes from ReTerryDavis/ReVIctory
 //! `crates/victory-hle/src/title_cheats.rs` (main, GPL-3.0-or-later); every
 //! one of the 44 compared here was checked against our copy of the image
-//! (2026-12-08, all equal to the file's bytes).
+//! (2026-12-08, all equal to the file's bytes). The free camera's and the
+//! field of view's (ReVIctory ca1a3a6, 0b64e1e, 985d218): their 5 of
+//! ReVIctory's, and 6 more of ours that tie the globals and data offsets
+//! they write to the code that uses them (the same day, all equal).
 
 use super::Cheat;
 
@@ -16,8 +19,11 @@ pub(super) const PLAYER_PED: usize = 0xab5_6e38;
 pub(super) const PLAYER_VEHICLE: usize = 0xab7_60c8;
 /// The id of an entity, in it.
 pub(super) const ENTITY_ID: usize = 0x9c;
-/// An entity's fixed/frozen flag byte (bit 0: frozen).
+/// An entity's fixed/frozen flag byte (bit 0: frozen). The game's own
+/// freeze of a group of entities (`+0x7ecdc0`) sets and clears that bit
+/// along with its physics; about 25 places test it and skip their work.
 pub(super) const ENTITY_FROZEN_BYTE: usize = 0xe8;
+const ENTITY_FREEZE_GROUP: usize = 0x7e_cdc0;
 /// The task queue the game's own cheats go to.
 pub(super) const PHASE: i32 = 4;
 
@@ -102,6 +108,44 @@ pub(super) const PED_WEAPON_MGR: usize = 0x50a_b0d0;
 const PED_HAS_INF_CLIP: usize = 0x12e_22f0;
 const INV_HAS_INF_AMMO: usize = 0x14f_2070;
 
+// Free camera and field of view.
+/// `+0x4a247e0(frame, camera manager, viewport)`: builds the render viewport
+/// from the camera frame (`victory_loader::camera_hook` calls ours first).
+const CAMERA_VIEWPORT_UPDATE: usize = 0x4a2_47e0;
+/// `+0x4a248b0(frame)`, which it calls: reads the frame's position row,
+/// its sector from the two 16-bit halves of the fourth float, 32 m each.
+const CAMERA_FRAME_POSITION: usize = 0x4a2_48c0;
+/// `[+0xa02cf40]`: the active camera, as the frame (right, forward, up
+/// rows, the position with its 32 m sector packed in the fourth float, the
+/// vertical field of view at +0x50). `+0xa81940` copies it into the frame
+/// every frame (`+0x53af8b0`), then calls the function above.
+pub(super) const ACTIVE_CAMERA: usize = 0xa02_cf40;
+const CAMERA_FRAME_FROM_ACTIVE: usize = 0xa8_1b08;
+/// `+0x53af8b0` takes the field of view (1 to 130 degrees) at +0x50.
+const CAMERA_FRAME_FOV_COPY: usize = 0x53a_faa0;
+/// `[+0x98c1460]`, `[+0x9e58200]`: the camera's move over the last frame
+/// and its speed, as `+0xf51cb0` works them out.
+pub(super) const ACTIVE_CAMERA_MOVE: usize = 0x98c_1460;
+pub(super) const ACTIVE_CAMERA_SPEED: usize = 0x9e5_8200;
+const CAMERA_MOTION: usize = 0xf5_1ffe;
+/// In a camera frame: the position row and the vertical field of view.
+pub(super) const FRAME_POSITION: usize = 0x30;
+pub(super) const FRAME_FOV: usize = 0x50;
+/// In the viewport, bit 3: the previous frame's camera values are there to
+/// blend with (tested by the viewport's update at `+0x875346`).
+pub(super) const VIEWPORT_FLAGS: usize = 0x8a0;
+const VIEWPORT_PREVIOUS: usize = 0x87_5346;
+/// Streaming and detail focus (`CFocusEntityMgr`): a position and speed in
+/// place of the player's (`+0xab56f20` = 2), and the same at a priority
+/// (`+0xab56f70`, read by `+0xa81940`); cleared back to the player's.
+pub(super) const FOCUS_SET_POS_AND_VEL: usize = 0x275_ff60;
+pub(super) const FOCUS_SET_POP_OVERRIDE: usize = 0x275_ff90;
+pub(super) const FOCUS_CLEAR_POP_OVERRIDE: usize = 0x275_ffc0;
+pub(super) const FOCUS_CLEAR_DEFAULT: usize = 0x588_5500;
+/// The priority the game's own scene streamers take; it clears it as the
+/// free camera does (`+0x2650a5e`: the default focus, then priority 3).
+pub(super) const FOCUS_PRIORITY: i32 = 3;
+
 /// Code of the game's, compared at load: what, where, the bytes (hex).
 struct Check {
     what: &'static str,
@@ -110,7 +154,7 @@ struct Check {
 }
 
 #[rustfmt::skip]
-const CHECKS: [Check; 44] = [
+const CHECKS: [Check; 55] = [
     Check { what: "task queue", at: RUN_IN_PHASE, hex: "41565657534883ec484889d78b059a2fb20665488b14255800000089ce488b04c280b808000000007505e8e55d2f0565488b042558000000488b08488b810014" },
     Check { what: "closure copy", at: COPY_U32, hex: "4885c974048b028901c3" },
     Check { what: "empty function", at: NOTHING, hex: "c3" },
@@ -154,6 +198,17 @@ const CHECKS: [Check; 44] = [
     Check { what: "set clock thunk", at: 0x301_3920, hex: "e9fb61aafe" },
     Check { what: "set clock", at: SET_CLOCK_EXACT, hex: "5657534883ec50c5fc100591320a094589c14189d089ca488d742430488d0d8d320a09488d3d76320a09c5fc1106c744242000000000c5f877e8c21b4003c605" },
     Check { what: "clock update", at: CLOCK_UPDATE, hex: "565755534883ec58c5f8297c2440c5f829742430c60565dfdc0700e8200e0eff488d0de9ac6409bab207000089c6e8ddfce30389c32b0509089f06c5fa2ac0c5fa593d197dc404890593888607e89e23b2ff89c789c0803dd3c16a0900891de1079f06c4e1f22af0c5c259c6c5fa1105940505077539e87595a60384c07530803dabc16a09007527e85317b00184c07512833d94079f06017409803d99079f06017521" },
+    Check { what: "camera viewport update", at: CAMERA_VIEWPORT_UPDATE, hex: "41565657534883ec48c5f8297424304c89c64889d34889cf4885d2740b488b034889d9ff5020eb0231c04889f1488986" },
+    Check { what: "camera frame position", at: CAMERA_FRAME_POSITION, hex: "c5f96f4130c5f969c8c5f172e110c5f85bc9c5f1c6f103c4e2799835b0537301" },
+    Check { what: "camera frame from the active camera", at: CAMERA_FRAME_FROM_ACTIVE, hex: "488d1531b45a094889f9e899dd9204488b1562fae3084889f94989f0e8b72cfa03" },
+    Check { what: "camera frame fov copy", at: CAMERA_FRAME_FOV_COPY, hex: "c5fa104250c5f82e052b74c1000f8201010000c5fa100d45cedb00c5f82ec80f82ef000000c5fa114150" },
+    Check { what: "camera motion", at: CAMERA_MOTION, hex: "c55059d3c5f8292d56f49608c5782915ee61f008" },
+    Check { what: "viewport previous frame flag", at: VIEWPORT_PREVIOUS, hex: "f686a0080000080f8419020000c5fa109680080000c5f96e8688080000c5fa10a684080000c5fa10ae8c080000c5f96e7f58c5fa104f50" },
+    Check { what: "focus set pos and vel", at: FOCUS_SET_POS_AND_VEL, hex: "c705b66f3f0802000000c5f82801c5f82905ba6f3f08c5f82802c5f82905be6f" },
+    Check { what: "focus set pop override", at: FOCUS_SET_POP_OVERRIDE, hex: "443905d96f3f087f1f448905d06f3f08c5f82801c5f82905a46f3f08c5f82802" },
+    Check { what: "focus clear pop override", at: FOCUS_CLEAR_POP_OVERRIDE, hex: "390daa6f3f08750ac7059e6f3f0800000000c3cccccccccc" },
+    Check { what: "focus clear default", at: FOCUS_CLEAR_DEFAULT, hex: "c705161a2d0500000000c3cccccccccc" },
+    Check { what: "entity freeze flag", at: ENTITY_FREEZE_GROUP + 0x109, hex: "808ee8000000014889f1ba080000004531c041b101488b06ff90e0010000e93cffffff80a6e8000000fe" },
     Check { what: "next weather", at: NEXT_WEATHER, hex: "565753c5fa1005ed407d08c5fa100d294ec50331c04c8d1dc43d7d08c5f82ec80f96c031d231ff418b848310030000ffc0f735a93d7d08448b151e417d088b353c3e7d084189d18d4eff4589d0428d040131d2f7f64863c2420fb69418a40000004139d175114963d8420fb6941ba40000004139d1746041ffc031d2ffc74489c0f7f64189d039f776c331c0c5f82ec80f97c031d231ff4129c24101f24489d0f7f64189d031c04963d8420fb6941ba40000004139d1741341ffc0ffc04139f0440f44c739f076df4963d84401c131d289c8f7f64863c24489057e407d08420fb68418a4000000890503407d08420fb6841ba40000008905f83f7d085b5f5ec3" },
 ];
 
@@ -184,6 +239,14 @@ const REPAIR: [&str; 4] = [
     "vehicle repair",
     "vehicle parts",
     "part repair",
+];
+
+/// What the camera hook needs: the function it hooks and what that
+/// function is handed.
+const CAMERA: [&str; 3] = [
+    "camera viewport update",
+    "camera frame position",
+    "camera frame from the active camera",
 ];
 
 /// The checks of each cheat besides [`ALWAYS`].
@@ -227,7 +290,36 @@ fn needs(cheat: Cheat) -> Vec<&'static str> {
             "get ground z",
             "entity set world pos",
             "vehicle set world pos",
+            "entity freeze flag",
         ],
+        Cheat::FreeCam(_) => {
+            let mut all = CAMERA.to_vec();
+            all.extend([
+                "camera frame fov copy",
+                "camera motion",
+                "viewport previous frame flag",
+                "focus set pos and vel",
+                "focus set pop override",
+                "focus clear pop override",
+                "focus clear default",
+                "entity freeze flag",
+            ]);
+            all
+        }
+        Cheat::TeleportToFreeCam => {
+            let mut all = CAMERA.to_vec();
+            all.extend([
+                "entity set world pos",
+                "vehicle set world pos",
+                "entity freeze flag",
+            ]);
+            all
+        }
+        Cheat::FieldOfView(_) => {
+            let mut all = CAMERA.to_vec();
+            all.push("camera frame fov copy");
+            all
+        }
         Cheat::HourForward | Cheat::HourBack => {
             vec!["advance clock", "set clock thunk", "set clock"]
         }

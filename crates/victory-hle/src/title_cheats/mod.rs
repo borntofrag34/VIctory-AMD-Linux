@@ -23,7 +23,13 @@
 //!
 //! Every game function used is compared at load (`sites`); a cheat whose
 //! code differs is not offered (its key says so in the log).
+//!
+//! The free camera and the field of view ([`freecam`]; ReVIctory ca1a3a6,
+//! 0b64e1e, 985d218) also have the game's camera-frame function call ours
+//! first (`victory_loader::camera_hook`), installed with the switch only and
+//! only when the code they need is the expected one.
 
+mod freecam;
 mod keys;
 mod make;
 mod sites;
@@ -33,7 +39,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-pub(crate) use keys::chord_held;
+use freecam::FovStep;
 use sites::{COPY_U32, NOTHING, PHASE, PHASE_FALLBACK, RUN_IN_PHASE};
 
 /// A cheat the keys can ask for.
@@ -62,11 +68,18 @@ enum Cheat {
     Heal,
     /// The player's vehicle repaired.
     RepairVehicle,
+    /// The camera let go of the player and flown with the keys and the
+    /// mouse (the player held still meanwhile), or given back.
+    FreeCam(bool),
+    /// The player (or the vehicle) to where the free camera is.
+    TeleportToFreeCam,
+    /// The vertical field of view a step wider or narrower, or the game's.
+    FieldOfView(FovStep),
 }
 
 impl Cheat {
     /// One of each kind (the toggles' values do not matter).
-    const ALL: [Cheat; 12] = [
+    const ALL: [Cheat; 15] = [
         Cheat::Invincible(true),
         Cheat::VehicleInvincible(true),
         Cheat::InfiniteAmmo(true),
@@ -79,6 +92,9 @@ impl Cheat {
         Cheat::NextWeather,
         Cheat::Heal,
         Cheat::RepairVehicle,
+        Cheat::FreeCam(true),
+        Cheat::TeleportToFreeCam,
+        Cheat::FieldOfView(FovStep::Game),
     ];
 
     fn label(self) -> &'static str {
@@ -95,6 +111,11 @@ impl Cheat {
             Cheat::NextWeather => "next weather",
             Cheat::Heal => "heal",
             Cheat::RepairVehicle => "repair vehicle",
+            Cheat::FreeCam(_) => "free camera",
+            Cheat::TeleportToFreeCam => "teleport to the free camera",
+            Cheat::FieldOfView(FovStep::Wider) => "field of view wider",
+            Cheat::FieldOfView(FovStep::Narrower) => "field of view narrower",
+            Cheat::FieldOfView(FovStep::Game) => "the game's field of view",
         }
     }
 
@@ -105,7 +126,8 @@ impl Cheat {
             | Cheat::VehicleInvincible(on)
             | Cheat::InfiniteAmmo(on)
             | Cheat::NeverWanted(on)
-            | Cheat::FreezeClock(on) => Some(on),
+            | Cheat::FreezeClock(on)
+            | Cheat::FreeCam(on) => Some(on),
             _ => None,
         }
     }
@@ -126,6 +148,30 @@ fn running() -> bool {
     BASE.load(Relaxed) != 0
 }
 
+/// Whether the game is shown no keys now (`modules::gameinput`): the
+/// cheats' chord is held, or the free camera flies.
+pub(crate) fn keys_withheld() -> bool {
+    keys::chord_held() || freecam::flying()
+}
+
+/// Whether the game is shown its pads at rest now: the free camera flies.
+pub(crate) fn pads_withheld() -> bool {
+    freecam::flying()
+}
+
+/// Each cheat refused, and why, as one line.
+fn refusals(allowed: &[(Cheat, Result<(), String>)]) -> String {
+    allowed
+        .iter()
+        .filter_map(|(cheat, ok)| {
+            ok.as_ref()
+                .err()
+                .map(|why| format!("{}: {why}", cheat.label()))
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 /// Compares the game's functions the cheats use, hooks the task-queue
 /// function and starts the keys, when `VICTORY_CHEATS=1` asks for it and
 /// the image is the retail build (1.0.2.1) the offsets belong to; says what
@@ -144,18 +190,10 @@ pub unsafe fn install(base: usize, size: usize, retail: bool) {
         );
         return;
     }
-    // SAFETY: as the caller says (reads of the image, before the hook).
-    let allowed = unsafe { sites::verify(base, size) };
-    let refused: Vec<String> = allowed
-        .iter()
-        .filter_map(|(cheat, ok)| {
-            ok.as_ref()
-                .err()
-                .map(|why| format!("{}: {why}", cheat.label()))
-        })
-        .collect();
+    // SAFETY: as the caller says (reads of the image, before the hooks).
+    let mut allowed = unsafe { sites::verify(base, size) };
     if allowed.iter().all(|(_, ok)| ok.is_err()) {
-        tracing::warn!(why = %refused.join(" | "), "title cheats: none can be made, not installed");
+        tracing::warn!(why = %refusals(&allowed), "title cheats: none can be made, not installed");
         return;
     }
     let hook = queue_point as *const () as usize;
@@ -167,6 +205,17 @@ pub unsafe fn install(base: usize, size: usize, retail: bool) {
             "title cheats: not installed, the game's task queue cannot call ours"
         );
         return;
+    }
+    let camera = allowed
+        .iter()
+        .any(|(cheat, ok)| ok.is_ok() && freecam::uses_camera(*cheat));
+    // SAFETY: as the caller says.
+    if camera && let Err(why) = unsafe { freecam::install(base, size) } {
+        for (cheat, ok) in &mut allowed {
+            if freecam::uses_camera(*cheat) && ok.is_ok() {
+                *ok = Err(format!("the camera hook is not installed ({why})"));
+            }
+        }
     }
     for cheat in keys::at_start() {
         let ok = allowed
@@ -184,15 +233,16 @@ pub unsafe fn install(base: usize, size: usize, retail: bool) {
             );
         }
     }
+    let refused = refusals(&allowed);
     let _ = ALLOWED.set(allowed);
     BASE.store(base, Relaxed);
     keys::start();
     if refused.is_empty() {
         tracing::info!("title cheats: all the game's functions they use are the expected ones");
     } else {
-        tracing::warn!(not_offered = %refused.join(" | "), "title cheats: some are not offered");
+        tracing::warn!(not_offered = %refused, "title cheats: some are not offered");
     }
-    tracing::info!(keys = %keys::describe(), "title cheats: ready (hold Ctrl+Alt, press a digit of the top row)");
+    tracing::info!(keys = %keys::describe(), "title cheats: ready (hold Ctrl+Alt, press a digit of the top row, or minus or equals)");
 }
 
 fn same_kind(a: Cheat, b: Cheat) -> bool {

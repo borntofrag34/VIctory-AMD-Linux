@@ -55,6 +55,7 @@ pub(super) fn toggled(cheat: Cheat) -> Cheat {
         Cheat::InfiniteAmmo(_) => Cheat::InfiniteAmmo(!INF_AMMO.load(Relaxed)),
         Cheat::NeverWanted(_) => Cheat::NeverWanted(!NEVER_WANTED.load(Relaxed)),
         Cheat::FreezeClock(_) => Cheat::FreezeClock(!CLOCK_FROZEN.load(Relaxed)),
+        Cheat::FreeCam(_) => Cheat::FreeCam(!super::freecam::on()),
         other => other,
     }
 }
@@ -83,7 +84,7 @@ type Guard = unsafe extern "system" fn(u32) -> u8;
 /// # Safety
 /// `T` is the function pointer type of the function there (compared at
 /// load, `sites::verify`).
-unsafe fn game<T: Copy>(base: usize, at: usize) -> T {
+pub(super) unsafe fn game<T: Copy>(base: usize, at: usize) -> T {
     // SAFETY: by the caller; `T` is a function pointer type.
     unsafe { std::mem::transmute_copy::<usize, T>(&(base + at)) }
 }
@@ -514,7 +515,7 @@ fn refill_ammo(base: usize, ped: usize) -> bool {
     filled
 }
 
-fn set_entity_frozen(target: usize, frozen: bool) {
+pub(super) fn set_entity_frozen(target: usize, frozen: bool) {
     if let Some(flags) = peek(target + ENTITY_FROZEN_BYTE, 1) {
         let flags = flags as u8;
         let next = if frozen { flags | 1 } else { flags & !1 };
@@ -527,11 +528,11 @@ fn set_entity_frozen(target: usize, frozen: bool) {
 /// A position as the game takes it (x, y, z, w; 16-byte aligned).
 #[repr(C, align(16))]
 #[allow(dead_code)] // read by the game's code
-struct Vec4([f32; 4]);
+pub(super) struct Vec4(pub(super) [f32; 4]);
 
 /// Moves the player or the vehicle by the game's own world-position setters
 /// (they keep the physics, the attachments and a vehicle's wheels right).
-fn warp(base: usize, target: usize, in_vehicle: bool, x: f32, y: f32, z: f32) {
+pub(super) fn warp(base: usize, target: usize, in_vehicle: bool, x: f32, y: f32, z: f32) {
     let to = Vec4([x, y, z, 0.0]);
     type SetWorldPos = unsafe extern "system" fn(usize, *const Vec4, u8, u8, u8);
     let at = if in_vehicle {
@@ -740,6 +741,8 @@ pub(super) fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             | Cheat::HourForward
             | Cheat::HourBack
             | Cheat::FreezeClock(_)
+            | Cheat::FreeCam(_)
+            | Cheat::FieldOfView(_)
             | Cheat::Invincible(false)
             | Cheat::VehicleInvincible(false)
             | Cheat::InfiniteAmmo(false)
@@ -858,6 +861,9 @@ pub(super) fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
                 repair_vehicle(base, car)?
             ))
         }
+        Cheat::FreeCam(on) => super::freecam::toggle(base, on),
+        Cheat::TeleportToFreeCam => super::freecam::teleport(base, ped),
+        Cheat::FieldOfView(step) => super::freecam::field_of_view(step),
     }
 }
 
