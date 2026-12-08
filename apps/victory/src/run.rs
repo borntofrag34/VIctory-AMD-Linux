@@ -85,6 +85,7 @@ pub fn run(
         victory_hle::modules::fidelityfx::use_host_dir(dir)
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
+        frame_generation(dir);
     }
     let image = if let Some(preset) = fsr {
         anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
@@ -99,6 +100,7 @@ pub fn run(
         victory_hle::modules::fidelityfx::use_host_dir(dir)
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("loading the FSR upscaler from {}", dir.display()))?;
+        frame_generation(dir);
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
         unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
@@ -347,6 +349,21 @@ pub fn run(
     victory_hle::known_pipelines::flush();
     println!("title exited with {code}");
     Ok(())
+}
+
+/// AMD frame generation on the frames the host upscales
+/// (`VICTORY_FIDELITYFX_FRAMEGEN=1`, read here; off unless set), from
+/// `amd_fidelityfx_framegeneration_dx12.dll` in the upscaler's folder
+/// `dir`. Without the DLL a line says so and the title runs as without it.
+#[cfg(windows)]
+fn frame_generation(dir: &Path) {
+    if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_none_or(|v| v != "1") {
+        return;
+    }
+    match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
+        Ok(dll) => println!("frame gen      {dll}"),
+        Err(why) => eprintln!("VIctory: no frame generation: {why}"),
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
