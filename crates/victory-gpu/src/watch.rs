@@ -2037,6 +2037,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         }
     };
     if pages.is_empty() {
+        // Nothing written: with `VICTORY_PUBLISH_RANGE`, what the guards
+        // found clean (or knew for placeholders) is known by its bits from
+        // now on, so the next asking of the range needs neither the guards
+        // nor the kernel. (The range is still held.)
+        if guards_asked && light() && publish_whole() && !published(first * PAGE, last * PAGE) {
+            publish_range(first, last);
+        }
         // Nothing to note: the others may go on reading.
         return Some(fresh());
     }
@@ -2061,9 +2068,17 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     };
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
-    // between.)
+    // between.) With `VICTORY_PUBLISH_RANGE`, so is what they found clean
+    // and left as it was: a range with one written block no longer leaves
+    // its clean blocks to be walked one by one at every asking.
     if guards_asked && light() {
-        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+        if publish_whole() {
+            if !published(first * PAGE, last * PAGE) {
+                publish_range(first, last);
+            }
+        } else {
+            publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+        }
     }
     Some(answer)
 }
@@ -3035,6 +3050,74 @@ fn publish(pages: &[usize]) {
     let g = guards();
     for &page in pages {
         if g.clean.contains(page) || g.held.contains(page) {
+            PUBLISHED.set(page);
+            // (Put there since: whoever did clears the bit after this is
+            // set, or its own bit is found here.)
+            if BESIDE.any(page, page + 1) {
+                PUBLISHED.clear(page);
+            }
+        }
+    }
+}
+
+/// Whether an asking that went to the guards publishes every clean or
+/// placeholder block of its range ([`publish_range`]), not only the blocks it
+/// found written and made clean again ([`publish`]): `VICTORY_PUBLISH_RANGE=1`
+/// (A/B-able by that name; off: as before).
+///
+/// From ReTerryDavis/ReVIctory PR #297 (Zalthor) with the `watch.rs` half of
+/// their `ad297b1`, issue #59. Why it holds: a block clean in [`Guards`] is
+/// read-only since the asking that made it clean noted what it found, and a
+/// write to it opens it, which clears its bit first ([`PUBLISHED`]); the
+/// asking that publishes it has just answered "not written" for it anyway.
+/// Their numbers (RX 9070 XT, Windows): the submitting thread's refresh wait
+/// 2.19 -> 1.49 ms a frame, view ranges asked block by block 47-59 -> 6-12 a
+/// frame, mean fps unchanged, p1 low +7 to +11 %. Not measured here yet.
+fn publish_whole() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PUBLISH_RANGE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PUBLISH_RANGE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Publishes the clean or placeholder (`held`) blocks of `[first, last)`
+/// that are not yet, 64 blocks a word (ReVIctory PR #297's form).
+fn publish_range(first: usize, last: usize) {
+    if first >= last {
+        return;
+    }
+    if port_guard() {
+        // As in `publish`: a block's claim while its bit is set, so a fault
+        // opening it meanwhile clears the bit after this sets it.
+        let g = guards_shared();
+        for word in first / 64..last.div_ceil(64) {
+            let candidates = in_word(word * 64, first, last)
+                & !PUBLISHED.word(word)
+                & !BESIDE.word(word)
+                & (g.clean.word(word) | g.held.word(word));
+            for bit in BitsOf(candidates) {
+                let page = word * 64 + bit;
+                let _claim = Claims::wait_for(&[page]);
+                if g.clean.contains(page) || g.held.contains(page) {
+                    PUBLISHED.set(page);
+                    if BESIDE.any(page, page + 1) {
+                        PUBLISHED.clear(page);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let g = guards();
+    for word in first / 64..last.div_ceil(64) {
+        let candidates = in_word(word * 64, first, last)
+            & !PUBLISHED.word(word)
+            & !BESIDE.word(word)
+            & (g.clean.word(word) | g.held.word(word));
+        for bit in BitsOf(candidates) {
+            let page = word * 64 + bit;
             PUBLISHED.set(page);
             // (Put there since: whoever did clears the bit after this is
             // set, or its own bit is found here.)
