@@ -336,7 +336,16 @@ unsafe fn write_site(base: usize, size: usize, site: &Site) -> Patched {
 #[cfg(windows)]
 unsafe fn apply_sites(base: usize, size: usize, sites: &[Site]) -> usize {
     let mut applied = 0usize;
+    // `VICTORY_NORT_PRUNE_SITES=<group>[,<group>...]`: only the sites whose
+    // description begins with one of those (`screenprobe`, `reflections`,
+    // `wrc`, `deferred_tiled`), to find which of them darkens the picture.
+    let only = std::env::var("VICTORY_NORT_PRUNE_SITES").ok();
     for site in sites {
+        if let Some(only) = &only
+            && !only.split(',').any(|g| !g.trim().is_empty() && site.what.starts_with(g.trim()))
+        {
+            continue;
+        }
         // SAFETY: forwarded from caller's contract.
         match unsafe { write_site(base, size, site) } {
             Patched::Done => applied += 1,
