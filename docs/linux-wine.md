@@ -3784,6 +3784,37 @@ ReVictory-RDNA3 f4643bdc with its follow-up 7fa3d9b9 (larp generation, re-done b
 
 Merged as neutral (the mechanism acts, no cost, clean picture, `=0` kept). `VICTORY_SKIP_EMPTY_LISTS=0` sends every list.
 
+### Idle copies given back: `VICTORY_KEEP_FREED=0` in the play line (2026-12-08)
+
+Asked after the comparison with other builds at a 4K output (3840x2160 from 2560x1440, FSR 3.1.6 quality, the title's own detail, ray tracing off): our process showed 17.6-19.8 GB resident, xmem's 4.4, larp-amd's 7.9, and our pool scene of the boat save ran at 12-16 fps in two runs.
+
+**What the 20 GB are** (`/proc/<pid>/smaps` summed by kind of mapping, every 5 s through a boat run):
+- 10-14 GB are the title's page pool, Wine's shared memory. The pool is 6,236 MB; it is mapped twice (the title's views, and our own whole view of the section, `Section::kept`), and the kernel counts a page once for each mapping: about 6.5 GB of pages. The memory map line says the same (12,472 MB mapped, where run 1073 of 2026-12-06 had 6,236).
+- 6-7 GB are private: about 3 GB of the title's heaps, 3 GB below 4 GB, 0.9 GB elsewhere. larp-amd's process has as much (6.9 GB).
+- The resident set is a poor measure across builds: memory lent to the card's driver is in no process's count. xmem's 4.4 GB leave out 9.6 GB of it (its unified memory puts the title's graphics memory there). What the PC loses in a boat run (`MemAvailable` before the launch minus its lowest): ours 19-22 GB, xmem about 14, larp-amd about 10.
+
+**What grows.** The host copies of windows of title memory outside buffers (`shared_buffer`: the PC's memory, the card's driver's): 9.5 GB at the interview, 12.9-16.7 GB at the pool, over 6.2-7.5 GB of title memory. 4,096 MB of them are in the card's memory (`VICTORY_WINDOWS_BAR_MB`), the rest in the PC's. With `VICTORY_KEEP_FREED` (on since 2026-11-25) a window nothing uses stays five minutes while 12 GiB are free, so in a run of a few minutes none goes. At the pool the driver's memory passes 13 GB and the kernel swaps the game out (zram): 2.6-3.4 GB of the process in a minute in the runs that collapsed.
+
+**Measured, boat save at the 4K output, by turns, four runs a side** (fps / p90 low by scene, scenes lined up by the films' cuts):
+
+| | Pool | Boat | Swapped out (peak) | Driver's memory at the end |
+|---|---|---|---|---|
+| Kept (default) | 22.3 / 16.3, 12.3 / 6.2, 23.9 / 19.0, 21.8 / 15.4 | 32.9, 31.4, 33.0, 32.9 | 0, 2.6 GB, 0, 1.1 GB | 10.8-14.6 GB |
+| `VICTORY_KEEP_FREED=0` | 24.0 / 18.3, 24.2 / 18.9, 23.6 / 17.7, 23.5 / 19.4 | 33.1, 33.0, 33.2, 33.2 | 0 | 4.8-5.3 GB |
+
+- The café (37 fps) and the interview (45) are the same on both sides. The peak of what the PC loses is the same too (about 20 GB at the pool): the windows in use at once are what they are.
+- Car park, same output, two runs a side: 39.7 and 38.0 fps kept, 38.2 and 39.0 given back (p90 low 32-33 on both sides); the PC loses 17.7 and 16.9 GB kept, 14.7 and 14.2 given back.
+- `play-1080p.sh`'s own settings (1920x1080, the driver's FSR, reduced detail), boat save, runs 1238-1240: pool 31.6 fps kept, 33.9 and 34.2 given back; café 65.8 / 66.2, 65.9; interview 95.1 / 96.2, 96.5; boat 55.2 / 56.0, 56.2. The process holds 10.7 GiB of the driver's memory kept, 3.7 and 3.8 given back.
+- Pictures: eight shots of the films at 4K and three captured frames at 1080p look the same on both sides.
+
+**The safety it gives up.** The keeping was added after two lost devices of 2026-11-25, on Windows: a shader read memory given back seconds before, a page fault there. Here, with it off: no lost device, no line of the card in the kernel's log (no GPUVM fault, no timeout) in 4 boat runs and 2 car park runs at 4K, 2 boat runs at 1080p, and one boat run of 8 minutes (the driver's memory 10.2 GB at the pool, then 5.1 GB to the end; 43 fps in its last three minutes). That is about 35 minutes of two saves, not a proof. `VICTORY_KEEP_FREED=0` goes into `scripts/play-1080p.sh` (and so `play-lab.sh`); the code's default and Windows are as before. `VICTORY_KEEP_FREED=1` as a KEY=VALUE keeps them. It also lets empty texture blocks and scratch chunks go sooner (`pool.rs`, `host.rs`), which these runs include.
+
+**Tried and left:**
+- `VICTORY_WINDOW_BUDGET_MB=2048` (idle windows capped, the rest kept), three runs: pool 11.6, 22.9, 23.5 fps, swap in two of them (1.2 and 0.4 GB). The first of the three overlapped another session's disk work.
+- `VICTORY_WINDOW_KB=1024`, and `VICTORY_WINDOW_KB=256 VICTORY_WINDOW_TAILS=1`, one run each: the windows shrink (11.1 and 6.9 GB at the end against 12.9) but the driver's memory does not (12.5 and 12.2 GB), and the pool gains nothing (22.4 / 17.7 and 21.2 / 14.9).
+- **Windows over the same memory.** With the debug line of each window made (`VICTORY_LOG=victory_gpu::shadow=debug,info`): 2,648 windows, 13,208 MB, over 6,164 MB of title memory: 1,180 of one 4 MiB cell (4,720 MB), 654 of two cells (5,232 MB), 814 bridges over a cell's line for root views (3,256 MB). A cell lies under up to five windows; held once each, the 1,670 cells touched are 6,680 MB. Simulated on that list: an ask taking an earlier window that holds its bytes saves 5-15 %, because the longer windows mostly come after the shorter ones. Halving it needs windows that grow or are merged, with the slots and lists that hold the shorter ones brought along. Not done.
+- Not looked for: which commit mapped the page pool a second time, and why our pool scene stays at 24 fps at this output without any swap (xmem 28, larp-amd 37).
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
