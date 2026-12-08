@@ -8457,8 +8457,9 @@ impl HostList {
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
-    /// host copy (colour twins) and for the copies between the two.
-    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+    /// host copy (colour twins) and for the copies between the two, and
+    /// for the upscale's inputs frame generation reads (`crate::framegen`).
+    pub(crate) fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -11709,6 +11710,8 @@ struct Presenter {
     count: count::Count,
     /// Presents shown at an even pace ([`pace`]).
     pace: pace::Pace,
+    /// Frame generation (`VICTORY_FIDELITYFX_FRAMEGEN=1`, [`crate::framegen`]).
+    framegen: Option<crate::framegen::Presentation>,
 }
 
 impl Presenter {
@@ -11727,6 +11730,31 @@ impl Presenter {
         let presented = self.meter.record_present(self.hwnd, status);
         showing.end();
         presented
+    }
+
+    /// Shows the generated frame in back buffer `index`, not counted as a
+    /// frame; the real one, in the next, is held for the pace's thread
+    /// ([`crate::framegen`]). `false` if the real one is not shown.
+    fn show_generated(&mut self, index: u32, frame: u64) -> bool {
+        let showing = crate::timeline::span("the host's Present (generated)");
+        // SAFETY: our own live swap chain, under the presenter's lock.
+        let status = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        let now = crate::clock::Instant::now();
+        self.pace.shown(now);
+        // SAFETY: as above.
+        let next = unsafe { self.swap_chain.GetCurrentBackBufferIndex() };
+        showing.end();
+        let Some(fg) = self.framegen.as_mut() else { return false };
+        if !fg.shown(status, next == (index + 1) % crate::framegen::BUFFERS) {
+            return false;
+        }
+        match fg.real_due(now) {
+            Some(due) if pace::wake_at(due) => {
+                self.pace.hold(frame, due, now);
+                true
+            }
+            _ => self.show(),
+        }
     }
 }
 
@@ -11857,6 +11885,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         let copy_stats_frames = if five { std::mem::take(&mut self.copy_stats_frames) as f64 } else { 0.0 };
         meter_lines(move || {
+            crate::framegen::line(frames, fps);
             // Of a frame, ms preparing submissions and ms waiting for the GPU.
             let [cpu, gpu] = [0, 1].map(|i| {
                 SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
@@ -12252,9 +12281,10 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // SAFETY: no back buffer is held; every submission was waited for.
+            let buffers = if p.framegen.is_some() { crate::framegen::BUFFERS } else { BUFFERS };
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(buffers, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
             };
             match resized {
                 Ok(()) => {
@@ -12318,6 +12348,32 @@ impl Host {
             };
             copy.reset();
             copy.keep(texture);
+            // Frame generation ([`crate::framegen`]): the generated frame
+            // goes into this back buffer, and the real one into the next.
+            let real_back = match (slot, p.framegen.as_mut()) {
+                (Some(i), Some(fg)) => {
+                    let next = (index + 1) % crate::framegen::BUFFERS;
+                    p.swap_chain.GetBuffer::<ID3D12Resource>(next).ok().filter(|_| {
+                        let shown = crate::framegen::Shown {
+                            texture,
+                            state,
+                            over: planes.map(|(over, over_state, _, over_fmt)| (over, over_state, over_fmt)),
+                            back: &back,
+                            size: (width, height),
+                            format,
+                            frame,
+                        };
+                        fg.generate(self, copy, i, shown)
+                    })
+                }
+                (None, Some(fg)) => {
+                    fg.skip();
+                    None
+                }
+                _ => None,
+            };
+            let generated = real_back.as_ref().map(|_| back.clone());
+            let back = real_back.unwrap_or(back);
             let list = &copy.list;
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 copy.keep(over);
@@ -12433,6 +12489,15 @@ impl Host {
             };
             p.panel.draw(self, copy, &back, (width, height), format);
             p.count.draw(self, copy, &back, (width, height), format);
+
+            if let Some(generated) = &generated {
+                p.panel.draw(self, copy, generated, (width, height), format);
+                list.ResourceBarrier(&[transition(
+                    generated,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -12480,12 +12545,14 @@ impl Host {
             // Ready early: held back for an even pace ([`pace`]); the
             // frame's copy is sent already, only the call that shows it waits.
             let now = crate::clock::Instant::now();
-            let due = p.pace.ready(now).filter(|_| pace::on());
+            let due = p.pace.ready(now).filter(|_| pace::on() && generated.is_none());
             let presented = match due {
                 Some(due) if pace::wake_at(due) => {
                     p.pace.hold(frame, due, now);
                     true
                 }
+                // The generated frame now, the real one held ([`crate::framegen`]).
+                _ if generated.is_some() => p.show_generated(index, frame),
                 _ => p.show(),
             };
             if !presented { return None; }
@@ -12526,6 +12593,7 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let framegen = crate::framegen::Presentation::new();
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -12535,7 +12603,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: if framegen.is_some() { crate::framegen::BUFFERS } else { BUFFERS },
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
@@ -12559,6 +12627,7 @@ impl Host {
                 panel: panel::Panel::new(),
                 count: count::Count::default(),
                 pace: pace::Pace::default(),
+                framegen,
             })
         }
     }
