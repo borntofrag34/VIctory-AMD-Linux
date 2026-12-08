@@ -5326,6 +5326,7 @@ pub(crate) mod indirects;
 mod count;
 mod pace;
 mod panel;
+mod dots;
 pub(crate) mod place;
 pub(crate) use place::fill_placed_source;
 pub(crate) mod rec;

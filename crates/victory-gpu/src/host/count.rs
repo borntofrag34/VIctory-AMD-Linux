@@ -20,10 +20,10 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-use super::panel::{BAR_BG, BAR_FILL_HI, BG, BORDER, Buffers, Canvas, GLYPH, LABEL, MUTED, WHITE};
+use super::dots::{BAR_BG, BAR_FILL_HI, BG, BORDER, Buffers, Canvas, GLYPH, LABEL, MUTED, WHITE};
 use super::{Host, HostList};
 
-/// The box in logical dots ([`super::panel::scale`] pixels each).
+/// The box in logical dots ([`super::dots::scale`] pixels each).
 const BASE: (u32, u32) = (360, 46);
 /// A glyph's dot in the box's dots.
 const PX: u32 = 2;
@@ -143,7 +143,7 @@ impl Count {
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = super::panel::scale(height);
+        let scale = super::dots::scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             // (What the card may still read stays: a picture's size changes once or twice in a run.)
             std::mem::forget(self.buffers.take());
