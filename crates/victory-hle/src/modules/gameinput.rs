@@ -9,12 +9,13 @@
 //! the captured mouse turning the right stick (or the title's camera itself,
 //! `VICTORY_MOUSE_CAMERA`, [`mousehook`]), its buttons the triggers and
 //! shoulders, its wheel the D-pad; at the wheel of a vehicle the keys drive
-//! and in the pilot's seat they fly ([`vehicle`]). Ported from
+//! and in the pilot's seat they fly ([`vehicle`]); on the world map the
+//! mouse is let go and drives the map's cursor (`mapmouse`). Ported from
 //! ReTerryDavis/ReVIctory `gameinput.rs` and `vehicle.rs` (d8d805e, f015b67:
 //! the mouse look, its capture and button edges, the seat read) and
 //! gamingwithhomie/larp `gameinput/mouse.rs` and `vehicle.rs` (37fa8a2b: the
 //! bindings, the click that captures, the wheel, keyboard driving), both
-//! GPL-3.0-or-later.
+//! GPL-3.0-or-later; the map's mouse from larp `mapmouse.rs` (Darner's).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -46,6 +47,22 @@ mod rawmouse;
 /// camera's auto-centre (`VICTORY_KEYBOARD_DRIVING`,
 /// `VICTORY_VEHICLE_AUTO_CENTER`).
 pub mod vehicle;
+/// The mouse on the title's world map (`VICTORY_MAP_MOUSE`).
+#[cfg(windows)]
+pub mod mapmouse;
+#[cfg(windows)]
+use mapmouse::{open as map_open, pressed as map_pressed};
+
+/// No world map hooks off Windows: never open, nothing pressed.
+#[cfg(not(windows))]
+fn map_open() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn map_pressed(pad: PadState) -> PadState {
+    pad
+}
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -183,7 +200,20 @@ static WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0
 /// as the poll last read it), or the fixed table's ([`fallback`]) without it.
 fn stand_in(keys: &[KeyState], mouse: Mouse) -> PadState {
     if kbm() {
-        controls::current().pad_at(keys, mouse, vehicle::situation())
+        let at = vehicle::situation();
+        // On the open world map the keys move the map, not a vehicle.
+        let at = if map_open() {
+            vehicle::Situation {
+                seat: Some(vehicle::Seat::None),
+                cinematic: false,
+                ..at
+            }
+        } else {
+            at
+        };
+        // The map's clicks: short presses of A, B, X, the shoulders, the
+        // triggers (nothing while it is closed).
+        map_pressed(controls::current().pad_at(keys, mouse, at))
     } else {
         fallback(keys)
     }
@@ -1397,7 +1427,13 @@ pub(crate) fn window_message(
     if !kbm() {
         return None;
     }
+    // The open world map takes the mouse's messages (the title still gets
+    // them): all of them, or only the wheel with `VICTORY_MAP_MOUSE=wheel`.
+    if mapmouse::on_message(hwnd, message, wparam, lparam) {
+        return None;
+    }
     let let_go = || {
+        mapmouse::on_focus_lost();
         if CAPTURED.swap(false, Ordering::AcqRel) {
             LET_GO.store(true, Ordering::Release);
             // SAFETY: a null rectangle lets the pointer go anywhere.
@@ -1541,6 +1577,9 @@ mod host {
         look: MouseLook,
         buttons: MouseButtons,
         wheel: WheelPulse,
+        /// Let go because the world map opened: taken back when it closes
+        /// (larp's `MAP_RELEASED`).
+        map_released: bool,
     }
 
     impl Drop for MouseHost {
@@ -1623,16 +1662,40 @@ mod host {
 
         /// One poll (ReVIctory's `mouse_pad`, without its overlay).
         fn poll(&mut self, active: bool) -> Mouse {
+            // The world map (`VICTORY_MAP_MOUSE`; never open without its
+            // hooks): looked at once a poll.
+            let on_map = mapmouse::refresh();
             let Some(hwnd) = foreground_window() else {
+                self.map_released = false;
                 self.release(None, "focus lost");
                 return Mouse::default();
             };
             if !active {
+                self.map_released = false;
                 self.release(Some(hwnd), "a host pad has the stand-in");
                 return Mouse::default();
             }
             if LET_GO.swap(false, Ordering::AcqRel) {
                 self.release(Some(hwnd), "the window lost the focus");
+            }
+            // The open map takes the whole mouse (its cursor, clicks, drag
+            // and wheel go through `mapmouse`): let go until it closes, then
+            // taken back; no click or F2 captures meanwhile.
+            if on_map && mapmouse::lets_go() {
+                if self.captured {
+                    self.release(Some(hwnd), "the world map opened");
+                    self.map_released = true;
+                }
+                self.f2_was_down = key_down(VK_F2);
+                self.click_was_down = key_down(VK_LBUTTON);
+                // Buttons held now count only once let go and pressed again.
+                let _ = self
+                    .buttons
+                    .update(MOUSE_BUTTONS.map(|(vk, _)| key_down(vk)), false);
+                return Mouse::default();
+            }
+            if std::mem::take(&mut self.map_released) && !self.captured {
+                self.capture(hwnd);
             }
             let controls = controls::current();
             // F2 captures and lets go; Esc and the keys bound to the pad's
@@ -1711,6 +1774,9 @@ mod host {
                 moved
             };
             self.raw_live = raw.is_some();
+            // On the map with `VICTORY_MAP_MOUSE=wheel` the mouse moves
+            // nothing (the keys move the map, the wheel zooms).
+            let (dx, dy) = if on_map { (0, 0) } else { (dx, dy) };
             if (dx, dy) != (0, 0) {
                 // `VICTORY_VEHICLE_AUTO_CENTER=auto` holds the camera for a
                 // while after motion.

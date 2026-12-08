@@ -27,6 +27,10 @@ pub use modules::gameinput::mousehook;
 /// the launcher to place.
 #[cfg(windows)]
 pub use modules::gameinput::vehicle;
+/// The mouse on the title's world map for the keyboard-and-mouse layer
+/// (`VICTORY_KBM_GTA=1`; `VICTORY_MAP_MOUSE=0` off), for the launcher to place.
+#[cfg(windows)]
+pub use modules::gameinput::mapmouse;
 mod registry;
 pub mod runtime;
 

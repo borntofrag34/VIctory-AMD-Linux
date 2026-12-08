@@ -331,6 +331,12 @@ pub fn run(
         // held. The retail build and the call's bytes only.
         // SAFETY: as above.
         unsafe { victory_hle::vehicle::install_if_asked(image.base(), size, retail) };
+        // The mouse on the world map (with VICTORY_KBM_GTA=1; off with
+        // VICTORY_MAP_MOUSE=0): the map handler's update, bind, unbind and
+        // destructor, its camera getter's call and its cursor-centring call.
+        // The retail build and each hooked site's bytes only.
+        // SAFETY: as above.
+        unsafe { victory_hle::mapmouse::install_if_asked(image.base(), size, retail) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

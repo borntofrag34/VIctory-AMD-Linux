@@ -301,8 +301,8 @@ pub(super) fn note_mouse_motion() {
 // Reading the title: fallible reads, so the walk is tested on an arena.
 // ---------------------------------------------------------------------------
 
-/// Memory the seat is read from.
-trait Mem {
+/// Memory the seat is read from (also the world map's check, `mapmouse`).
+pub(super) trait Mem {
     /// `N` bytes at `at`, `None` where nothing can be read.
     fn bytes<const N: usize>(&self, at: u64) -> Option<[u8; N]>;
 
@@ -325,7 +325,7 @@ trait Mem {
 
 /// Our own process, through `ReadProcessMemory`.
 #[cfg(windows)]
-struct Title;
+pub(super) struct Title;
 
 #[cfg(windows)]
 impl Mem for Title {
