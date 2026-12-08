@@ -4004,6 +4004,12 @@ struct Line {
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
+    /// With [`relay`]: the title memory the things being landed write, by
+    /// any way a landing writes it (what shaders wrote, texture and buffer
+    /// read-backs, copies done on the card, bottom-of-pipe writes), in
+    /// order and joined; empty when nothing is being landed
+    /// ([`land_before_remap`]).
+    hand: Vec<(usize, usize)>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -4020,6 +4026,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
+    hand: Vec::new(),
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -4046,7 +4053,9 @@ const WHY_FENCE: usize = 10;
 /// Then: the settles for title memory read, by what read it (a buffer
 /// copy, a fill of upload memory, a texture); page remaps that waited for
 /// flights which may write the pages ([`land_before_remap`]).
-static LATE_STATS: [std::sync::atomic::AtomicU64; 19] = [const { std::sync::atomic::AtomicU64::new(0) }; 19];
+/// Then: page remaps that met a landing which writes none of their pages
+/// ([`remap_waits_writers`]).
+static LATE_STATS: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
 
 /// Since the last frame-rate line: the microseconds settles waited for the
 /// card, by why they settled (the `WHY_` places).
@@ -4728,6 +4737,31 @@ fn lands_before_remap() -> bool {
     on
 }
 
+/// `VICTORY_REMAP_WAITS_WRITERS=1` (with [`relay`]): a page remap waits for
+/// a landing under way only if what is being landed writes the pages
+/// remapped, and no longer for every landing ([`land_before_remap`]). Off
+/// unless set. At the pool of the boat save (issue #131) the title's long
+/// `CopyPageMappings` calls, 16 to 25 ms, were each the wait for one landing
+/// that stood 23 ms fetching pieces on the card's copy queue (timelines of
+/// cmp-i131-w1-win). A/B-able as `VICTORY_AB=<s>,VICTORY_REMAP_WAITS_WRITERS`
+/// in diagnostics builds: only what a remap waits for changes.
+fn remap_waits_writers() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_REMAP_WAITS_WRITERS") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_WAITS_WRITERS").is_some_and(|v| v == "1"))
+}
+
+/// Whether a flight in the air, or something being landed, writes title
+/// memory in `[from, to)`. `written` holds what the flights in the air
+/// declared (and, until their landing ends, those being landed); `hand`
+/// every way the things being landed write.
+fn remap_written(line: &Line, from: usize, to: usize) -> bool {
+    touches(&line.written, from, to) || (line.settling && touches(&line.hand, from, to))
+}
+
 /// Title memory `[address, address + len)` is about to show other physical
 /// pages: a queue's page-mapping copy, which the console runs behind the
 /// work sent before it. Flights in the air ([`late`]) whose shaders may
@@ -4745,15 +4779,23 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
         return;
     }
     let (from, to) = (address as usize, address.saturating_add(len) as usize);
-    let pending = {
+    // With the relay and [`remap_waits_writers`]: a landing under way is
+    // waited for only if it writes the pages.
+    let writers_only = relay() && remap_waits_writers();
+    let (pending, writes) = {
         let line = line();
-        line.settling || touches(&line.written, from, to)
+        (line.settling || touches(&line.written, from, to), remap_written(&line, from, to))
     };
-    if !pending {
+    if pending && !writes && relay() {
+        LATE_STATS[19].fetch_add(1, Ordering::Relaxed);
+    }
+    if !(if writers_only { writes } else { pending }) {
         return;
     }
     LATE_STATS[18].fetch_add(1, Ordering::Relaxed);
-    if relay() {
+    if writers_only {
+        relay_wait(WHY_SYNC, |line| !remap_written(line, from, to));
+    } else if relay() {
         // Only until the flights that may write there have landed (the
         // thread that lands them works `written` out anew from those still
         // in the air).
@@ -5043,8 +5085,18 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
+                let writers = card_steps::writers(&items);
+                let mut hand = Vec::new();
+                join_ranges(
+                    &mut hand,
+                    writers.iter().map(card_steps::Writer::range).chain(items.iter().flat_map(|l| match l {
+                        Late::Run(flight) => flight.texture_back_ranges.as_slice(),
+                        _ => &[],
+                    }.iter().copied())),
+                );
+                line.hand = hand;
                 if card_steps::stage() > 0 {
-                    line.landing = card_steps::writers(&items);
+                    line.landing = writers;
                 }
                 break Ok(items);
             }
@@ -5206,7 +5258,7 @@ fn late_line(frames: f64) {
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
-         settled for: a synchronous submission or present {:.1} (pages remapped under flights' writes {:.1}), the card had run them {:.1}, a wait for a memory value {:.1}, \
+         settled for: a synchronous submission or present {:.1} (pages remapped under flights' writes {:.1}; {:.1} remaps met a landing that writes none of their pages, not waited for with VICTORY_REMAP_WAITS_WRITERS=1), the card had run them {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
          a texture {:.1}), a step of ours {:.1}, {} lists in the air {:.1}, \
          bottom-of-pipe writes (VICTORY_LATE_WAIT_WRITES=0) {:.1}, a blocking fence wait {:.1}; \
@@ -5217,6 +5269,7 @@ fn late_line(frames: f64) {
         s[12] / 1000.0,
         s[WHY_SYNC],
         s[18],
+        s[19],
         s[WHY_CARD_DONE],
         s[WHY_VALUE],
         s[WHY_STALE],
@@ -5401,6 +5454,33 @@ mod late_tests {
         // They touch without overlapping.
         assert!(continues((1000, 1032, 16), (1016, 1048, 16)));
         assert!(!continues((usize::MAX - 8, 0, 8), (0, 8, 8)));
+    }
+
+    /// A remap waits for what writes its pages: flights in the air by what
+    /// they declared, things being landed by every way they write, and what
+    /// was being landed counts no more once the landing is over.
+    #[test]
+    fn a_remap_is_written_by_what_touches_its_pages() {
+        let mut line = Line {
+            line: Vec::new(),
+            written: vec![(0x1000, 0x2000)],
+            lists: 0,
+            target: 0,
+            settling: false,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+            landing: Vec::new(),
+            hand: vec![(0x8000, 0x9000)],
+        };
+        assert!(remap_written(&line, 0x1800, 0x3000));
+        assert!(!remap_written(&line, 0x2000, 0x3000));
+        // Not being landed: `hand` is what an earlier landing left.
+        assert!(!remap_written(&line, 0x8000, 0x8800));
+        line.settling = true;
+        assert!(remap_written(&line, 0x8000, 0x8800));
+        // A landing under way that writes elsewhere is not waited for.
+        assert!(!remap_written(&line, 0x4000, 0x5000));
     }
 
     /// Ranges are found by what they hold, not by where they start, and a
@@ -6947,11 +7027,13 @@ impl Host {
                 landed: kept,
                 in_hand,
                 landing,
+                hand,
                 ..
             } = &mut *line;
             kept.extend(landed);
             in_hand.clear();
             landing.clear();
+            hand.clear();
             // What is still in the air, from the flights that are.
             written.clear();
             *lists = 0;
