@@ -20,6 +20,10 @@ pub use victory_gpu::frames_begun;
 pub mod modules;
 mod registry;
 pub mod runtime;
+/// Story-mode cheats by the game's own functions, asked for with key chords
+/// (`VICTORY_CHEATS=1`; off by default). Ported from ReTerryDavis/ReVIctory.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod title_cheats;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

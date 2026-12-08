@@ -24,6 +24,19 @@ const TLS64_ADDRESS_OF_INDEX: usize = 16;
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
 
+/// The TLS index the OS gave the title's image (0 until it is mapped, or
+/// when it got 0 and nothing was redirected): its thread-local block is
+/// `TLS array[index]` on every thread. The image's own `_tls_index` reads 0
+/// once redirected, so code of ours that looks at a title thread's block
+/// (the keyboard cheats' task-queue check) reads this instead. After
+/// ReTerryDavis/ReVIctory 8f99bd9 (GPL-3.0-or-later).
+static IMAGE_TLS_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// [`IMAGE_TLS_INDEX`].
+pub fn image_tls_index() -> u32 {
+    IMAGE_TLS_INDEX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -41,6 +54,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     if index == 0 {
         return Ok(0);
     }
+    IMAGE_TLS_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
     let thunks = thunks(near(base, info.size_of_image as usize)?, index)?;
     let mut patched = 0;
     for section in info

@@ -3970,3 +3970,31 @@ lobomfz/VIctory-xmem PR 257 (prinzjo). In `legacy_mul` (`crates/victory-shader/s
   - `776d835d` swings 0.52-0.67 ms between runs without the change, so its 0.51 ms says nothing.
 - **Picture.** Boat save, Lucia's interview, captured at 95-112 s: run 838 (base, i108 at 5145a2b0d) against run 839 (with it). The same shots; lips and skin look the same.
 - Runs 833-834 (the first with it, slow) overlapped another session's runs and are void.
+
+### Story-mode cheats on key chords: `VICTORY_CHEATS=1` (from ReVIctory, 2026-12-08)
+
+Ported from ReTerryDavis/ReVIctory `crates/victory-hle/src/title_cheats.rs` and `crates/victory-loader/src/queue_hook.rs` (GPL-3.0-or-later): b596997 (cheats by the game's own functions on its task queue 4), 8ba20c6 (the call-in on the threads with the game's queues), 8f99bd9 (code compared as our TLS pass leaves it), 5397318 (clock), c23f2fc (god mode), ca1a3a6 (infinite ammo), c56d0b9 (the teleport's wait for the ground), and their `main`. Their Cheats tab (338a15d, overlay `ui.rs`, `feed.rs`, `live.rs`) is replaced by key chords and log lines.
+- Off by default. Without `VICTORY_CHEATS=1` nothing of the game is hooked or read, and the keys are the game's alone. With it, and the retail build only (`b99f876b…`), `crates/victory-hle/src/title_cheats/` compares 44 of the game's functions, hooks the task-queue function `+0x2e5b80` (`victory_loader::queue_hook`: five bytes, its first 14 compared), and starts a thread that reads the keys.
+- How a cheat reaches the game: the task-queue function calls ours first, on whichever game thread calls it (about 2,300 callers). On a thread whose TLS block has its queues, a waiting cheat is handed to queue 4 as a closure whose 4-byte capture is a ticket (`+0x13b41f0` copies it), and the game runs it on its update. The toggles are kept on the same way, every 120 ms while one is on. ReVIctory's other call-in (the settings update, 7776588) is not ported: by their 8ba20c6 it does not run every frame in play.
+- The loader now keeps the TLS index the OS gave the image (`victory_loader::image_tls_index`); the image's own `_tls_index` reads 0 once redirected.
+- Keys: hold Ctrl and Alt (either side) and press a digit of the top row. The digits are read by virtual key, which Wine gives by place, so they work on AZERTY too. While Ctrl and Alt are both held, the game sees no keys at all, so a chord never reaches the game's own bindings. Taken only with our window in front. Ctrl+Alt+F-keys are not used: on Linux they switch virtual terminals.
+
+| Key | Cheat | Game functions |
+|---|---|---|
+| Ctrl+Alt+1 | invincibility on/off (proofs, invincible flag, health layers; health topped up) | `+0x151a850`, `+0x4bec890`/`+0x4bed150`, `+0x4bbc750`, `+0x1a596c0`, `+0x2b83c90` |
+| Ctrl+Alt+Shift+1 | vehicle invincibility on/off (this and the next vehicle) | `+0x157b710`, `+0x1a61c00`, `+0x5049640`, `+0x1d1b1c0` |
+| Ctrl+Alt+2 | infinite ammo on/off (the game's own infinite clip and ammo flags; clip refilled) | `+0x50ab0d0`, `+0xb19180`, `+0xb19100`, `+0xdfa360` |
+| Ctrl+Alt+3 | never wanted on/off (most stars 0, cleared) | `+0x582f080`, `+0x2367480`, `+0x4f68b80` |
+| Ctrl+Alt+4 | clear the wanted level now | `+0x2367480` |
+| Ctrl+Alt+5 | teleport to the map waypoint (vehicle with it; held at 60 m until the ground streams in, at most 4 s) | `+0xd8a760`, `+0xfdba70`, `+0x52ae150`, `+0x1a57430` |
+| Ctrl+Alt+6 / Shift+6 | clock +1 hour (the game's clock skip) / -1 hour | `+0x30139e0` / `+0x1ab9b20` |
+| Ctrl+Alt+7 | next weather | `+0x23720a0` |
+| Ctrl+Alt+8 | stop / start the clock | pause byte `+0x7f028ea` (read by `+0x15120b0`) |
+| Ctrl+Alt+9 | heal (behind the heal cheat's guard) | `+0x4e3fa30`, `+0x2b83c90` |
+| Ctrl+Alt+0 | repair the vehicle | `+0x1d1b1c0`, `+0x3d2e580` |
+
+- `VICTORY_CHEATS_ON=invincible,vehicle-invincible,ammo,never-wanted`: those toggles on from the start (made once the game has a player).
+- Each key press logs `title cheats: asked`, then `handed to the game's task queue 4`, then `made by the game` with what was read back (health, stars, clock, weather types), or `not made` with the reason.
+- Sites: the 44 functions and 9 globals were checked in `game_scarlett_master.exe` (imagebase 0x140000000, RVA to file offset by the section table): all 44 byte strings equal ReVIctory's, the globals (`+0xab56e38` player, `+0xab760c8` vehicle, `+0xab5cdd0` clock, `+0x7f028ea` pause, `+0xab46190`/`+0xab46194` weather types, `+0xa0206cc` most stars, `+0xab56e30` ECS manager, `+0xab56e40` phase fallback) are the ones those functions address. No offset of our loader's or runtime's patches falls within 32 bytes of any of them. A cheat whose functions differ at load is not offered (its key logs why).
+- Left out: free camera and FOV (a second hook on the camera update, and mouse and keys the game also reads), vehicle and ped spawning, weapons, clothing and cash (catalog code, streaming requests), weather by name, snow, blackout, time scale, gravity, super jump, the speedometer, tunables.
+- Not checked: neither compiled nor run. Not checked either: the entity frozen byte `+0xe8` the teleport uses (a data offset; no function of it is compared).

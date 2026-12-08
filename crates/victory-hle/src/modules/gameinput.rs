@@ -1255,7 +1255,13 @@ mod host {
             let mut down = scripted();
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
-            if focused() {
+            // While the cheats' chord is held (Ctrl and Alt, `VICTORY_CHEATS=1`)
+            // the title sees no keys, as without focus.
+            #[cfg(target_arch = "x86_64")]
+            let chord = crate::title_cheats::chord_held();
+            #[cfg(not(target_arch = "x86_64"))]
+            let chord = false;
+            if focused() && !chord {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)

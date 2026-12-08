@@ -318,6 +318,15 @@ pub fn run(
         // SAFETY: as above.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
     }
+    // Story-mode cheats asked for with key chords, made by the title's own
+    // functions on its task queue 4 (`VICTORY_CHEATS=1`; off by default,
+    // and then nothing is hooked or read). Ported from ReTerryDavis/ReVIctory.
+    #[cfg(target_arch = "x86_64")]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::title_cheats::install(image.base(), size, retail) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
