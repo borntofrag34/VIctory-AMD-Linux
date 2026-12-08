@@ -324,6 +324,13 @@ pub fn run(
         // stick.
         // SAFETY: as above.
         unsafe { victory_hle::mousehook::install_if_asked(image.base(), size, retail) };
+        // Keyboard driving, the pilot-seat keys and the vehicle camera's
+        // auto-centre (with VICTORY_KBM_GTA=1; VICTORY_KEYBOARD_DRIVING,
+        // VICTORY_VEHICLE_AUTO_CENTER or controls.ini): where the player
+        // sits is read, and the auto-centre call redirected when it is to be
+        // held. The retail build and the call's bytes only.
+        // SAFETY: as above.
+        unsafe { victory_hle::vehicle::install_if_asked(image.base(), size, retail) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

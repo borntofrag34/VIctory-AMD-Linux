@@ -28,6 +28,11 @@
 //! put the real return address in, and returns there with `rax` and xmm0 as
 //! the function left them.
 //!
+//! A call can be redirected too ([`redirect_call`], from gamingwithhomie/larp
+//! `callhook.rs` at 37fa8a2b): the five bytes of one `call target` become a
+//! call to a thunk that runs a routine and jumps on to `target`, so only that
+//! call site is hooked, not every caller of `target`.
+//!
 //! The title's bytes are checked before anything is written; a different
 //! build is refused and left untouched.
 
@@ -189,6 +194,35 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
+/// Whether `found` are the five bytes of `call target` at `site`.
+pub fn is_call_to(found: &[u8], site: usize, target: usize) -> bool {
+    match rel32(site + 5, target) {
+        Ok(rel) => found.len() == 5 && found[0] == 0xE8 && found[1..] == rel,
+        Err(_) => false,
+    }
+}
+
+/// Redirects the `call target` at `site` to a thunk that runs `before`,
+/// then jumps to `target`: `target` sees the registers, flags and stack of
+/// the original call, and [`Regs::ret`] is the call's return (`site + 5`),
+/// which `before` may replace with an [`after_stub`]. Refuses (and changes
+/// nothing) unless the five bytes there are that call.
+///
+/// # Safety
+/// `site` is mapped title code that no thread runs yet.
+pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Result<()> {
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    if !is_call_to(found, site, target) {
+        bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
+    }
+    let thunk = place(site, &before_thunk(before as usize, &[], target))?;
+    let mut call = vec![0xE8];
+    call.extend(rel32(site + 5, thunk)?);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(site, &call) }
+}
+
 /// The address of a stub that calls `after` (see the module); one per
 /// routine, made once. `near_to` is the entry it will serve: the room for
 /// thunks and stubs goes near it when this is the first code placed, so the
@@ -285,6 +319,63 @@ mod tests {
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
         assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    #[test]
+    fn a_call_is_recognised_by_its_bytes() {
+        let site = 0x1_4000_1000usize;
+        let target = 0x1_4000_1040usize;
+        let mut code = vec![0xE8];
+        code.extend(((target - site - 5) as i32).to_le_bytes());
+        assert!(is_call_to(&code, site, target));
+        assert!(!is_call_to(&code, site, target + 1));
+        assert!(!is_call_to(&code[..4], site, target));
+        code[0] = 0xE9;
+        assert!(!is_call_to(&code, site, target));
+    }
+
+    static CALL_SEEN: Mutex<Vec<Regs>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record_call(regs: *mut Regs) {
+        // SAFETY: the thunk's saved registers.
+        let r = unsafe { &*regs };
+        CALL_SEEN.lock().unwrap().push(*r);
+    }
+
+    extern "C" fn four(a: u64, b: u64, c: u64, d: u64) -> u64 {
+        a * 1000 + b * 100 + c * 10 + d
+    }
+
+    #[test]
+    fn a_redirected_call_runs_the_routine_then_the_target() {
+        let target = four as *const () as usize;
+        // sub rsp,0x28 | call target | add rsp,0x28; ret
+        let code = [
+            0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3,
+        ];
+        let page = code_page(target, &code);
+        let site = page + 4;
+        let rel = rel32(site + 5, target).unwrap();
+        // SAFETY: our fresh memory, readable, writable and executable.
+        unsafe { std::ptr::copy_nonoverlapping(rel.as_ptr(), (site + 1) as *mut u8, 4) };
+        // Wrong target: refused, nothing changed.
+        // SAFETY: our page, not running.
+        assert!(unsafe { redirect_call(site, target + 1, record_call) }.is_err());
+        // SAFETY: our page, not running.
+        unsafe { redirect_call(site, target, record_call) }.unwrap();
+        // SAFETY: our executable page with that four-argument Win64 routine.
+        let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(page) };
+        CALL_SEEN.lock().unwrap().clear();
+        assert_eq!(f(1, 2, 3, 4), 1234);
+        assert_eq!(f(5, 6, 7, 8), 5678);
+        let seen = CALL_SEEN.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            (seen[0].rcx, seen[0].rdx, seen[0].r8, seen[0].r9),
+            (1, 2, 3, 4)
+        );
+        assert_eq!(seen[0].ret as usize, site + 5);
+        assert_eq!((seen[1].rcx, seen[1].r9), (5, 8));
     }
 
     #[test]

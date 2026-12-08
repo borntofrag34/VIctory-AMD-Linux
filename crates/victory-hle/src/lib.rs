@@ -22,6 +22,11 @@ pub mod modules;
 /// `VICTORY_KBM_GTA=1`; off by default), for the launcher to place.
 #[cfg(windows)]
 pub use modules::gameinput::mousehook;
+/// Keyboard driving, pilot-seat keys and the vehicle camera's auto-centre for
+/// the keyboard-and-mouse layer (`VICTORY_KBM_GTA=1`; off without it), for
+/// the launcher to place.
+#[cfg(windows)]
+pub use modules::gameinput::vehicle;
 mod registry;
 pub mod runtime;
 

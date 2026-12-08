@@ -331,8 +331,9 @@ fn live_state(now_us: u64, last_us: u64, captured: bool, wheel: Wheel) -> bool {
     captured && last_us != 0 && now_us.saturating_sub(last_us) < LIVE_US && wheel == Wheel::Closed
 }
 
-/// N bytes of our own process at `at`, if the kernel can read them.
-fn read<const N: usize>(at: usize) -> Option<[u8; N]> {
+/// N bytes of our own process at `at`, if the kernel can read them (also
+/// the vehicle controls' reads, `super::vehicle`).
+pub(super) fn read<const N: usize>(at: usize) -> Option<[u8; N]> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut out = [0u8; N];
@@ -474,6 +475,18 @@ pub fn refresh_radial_wheel_cache() -> bool {
     RADIAL_WHEEL_CACHED.store(blocked, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
     blocked
+}
+
+/// The poll's cached answer: the weapon / radio wheel or a menu may be up
+/// (`false` with the hook off, or when the answer is older than
+/// [`RADIAL_HINT_MAX_AGE_US`]). The vehicle controls read it: at the wheel
+/// the left button does not press RB while the wheel is open.
+pub fn wheel_open_hint() -> bool {
+    let at = RADIAL_WHEEL_CACHED_US.load(Ordering::Acquire);
+    BASE.load(Ordering::Relaxed) != 0
+        && at != 0
+        && now_us().saturating_sub(at) <= RADIAL_HINT_MAX_AGE_US
+        && RADIAL_WHEEL_CACHED.load(Ordering::Relaxed)
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the mouse

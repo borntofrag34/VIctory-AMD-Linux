@@ -8,10 +8,13 @@
 //! keyboard-and-mouse layer instead: keys from `controls.ini` ([`controls`]),
 //! the captured mouse turning the right stick (or the title's camera itself,
 //! `VICTORY_MOUSE_CAMERA`, [`mousehook`]), its buttons the triggers and
-//! shoulders, its wheel the D-pad. Ported from ReTerryDavis/ReVIctory
-//! `gameinput.rs` (d8d805e, f015b67: the mouse look, its capture and button
-//! edges) and gamingwithhomie/larp `gameinput/mouse.rs` (37fa8a2b: the
-//! bindings, the click that captures, the wheel), both GPL-3.0-or-later.
+//! shoulders, its wheel the D-pad; at the wheel of a vehicle the keys drive
+//! and in the pilot's seat they fly ([`vehicle`]). Ported from
+//! ReTerryDavis/ReVIctory `gameinput.rs` and `vehicle.rs` (d8d805e, f015b67:
+//! the mouse look, its capture and button edges, the seat read) and
+//! gamingwithhomie/larp `gameinput/mouse.rs` and `vehicle.rs` (37fa8a2b: the
+//! bindings, the click that captures, the wheel, keyboard driving), both
+//! GPL-3.0-or-later.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -39,6 +42,10 @@ pub mod mousehook;
 /// Raw Input mouse counts for the layer (`VICTORY_MOUSE_RAW`).
 #[cfg(windows)]
 mod rawmouse;
+/// Where the player sits for the layer's vehicle keys, and the vehicle
+/// camera's auto-centre (`VICTORY_KEYBOARD_DRIVING`,
+/// `VICTORY_VEHICLE_AUTO_CENTER`).
+pub mod vehicle;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -172,11 +179,11 @@ static LET_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 #[cfg(windows)]
 static WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// The stand-in pad: the keyboard-and-mouse layer's, or the fixed table's
-/// ([`fallback`]) without it.
+/// The stand-in pad: the keyboard-and-mouse layer's (where the player sits,
+/// as the poll last read it), or the fixed table's ([`fallback`]) without it.
 fn stand_in(keys: &[KeyState], mouse: Mouse) -> PadState {
     if kbm() {
-        controls::current().pad(keys, mouse)
+        controls::current().pad_at(keys, mouse, vehicle::situation())
     } else {
         fallback(keys)
     }
@@ -316,7 +323,9 @@ impl WheelPulse {
     }
 }
 
-/// `VICTORY_KEYS_DRIVE=1` ([`fallback`]); off by default.
+/// `VICTORY_KEYS_DRIVE=1` ([`fallback`]); off by default. With the layer on
+/// (`VICTORY_KBM_GTA=1`) the move up / down keys press the triggers where
+/// keyboard driving does not know the seat or is off (`controls`).
 fn drive_keys() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_KEYS_DRIVE").is_some_and(|v| v == "1"))
@@ -673,6 +682,9 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
+        // Where the player sits, for the layer's vehicle keys: read here,
+        // outside our locks (nothing without the layer and its switches).
+        vehicle::refresh();
         let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
@@ -1699,6 +1711,11 @@ mod host {
                 moved
             };
             self.raw_live = raw.is_some();
+            if (dx, dy) != (0, 0) {
+                // `VICTORY_VEHICLE_AUTO_CENTER=auto` holds the camera for a
+                // while after motion.
+                vehicle::note_mouse_motion();
+            }
             let (mut look_x, mut look_y) =
                 self.look
                     .step(dx, dy, dt, controls.sensitivity, controls.invert_y);

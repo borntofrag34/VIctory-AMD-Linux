@@ -8,8 +8,10 @@
 //! or without its byte order mark) or UTF-16 by its byte order mark. The
 //! names are larp's (`docs/controls.example.ini`): `move_up`, `sprint`,
 //! `jump`, `enter_vehicle`, `weapon_wheel`, `cover`, `aim_key`, `shoot_key`,
-//! the D-pad's four, `profile`, `sensitivity`, `invert_y`, `wheel_invert`
-//! and the others in [`SLOTS`], with the aliases larp also reads. A value is
+//! the D-pad's four, the vehicle keys (`handbrake`, `horn`, `radio_wheel`,
+//! `headlights`, `flight_*`), `profile`, `sensitivity`, `invert_y`,
+//! `wheel_invert`, `keyboard_driving`, `vehicle_auto_center` and the others
+//! in [`SLOTS`], with the aliases larp also reads. A value is
 //! one or more keys separated by commas, or `none`. A missing file is larp's
 //! Classic PC profile; a binding the file leaves out keeps the profile's
 //! keys (Classic PC, or larp's built-in Modern PC with `profile = modern`).
@@ -24,11 +26,28 @@
 //!
 //! Ported from gamingwithhomie/larp (GPL-3.0-or-later):
 //! `crates/larp-hle/src/modules/gameinput/mouse.rs` at 37fa8a2b (`parse_vk`,
-//! `build_bindings`, `CLASSIC_PRESET`, `eval_buttons`, `decode_controls`)
-//! and `docs/controls.example.ini`. Left out: profiles written back to the
-//! file, walking, keyboard driving and the vehicle keys, puzzle drag, flight
-//! keys, the right-stick mouse hold, LMB melee and aiming sensitivity.
+//! `build_bindings`, `CLASSIC_PRESET`, `eval_buttons`,
+//! `apply_driving_overrides`, `apply_flight_overrides`, `decode_controls`)
+//! and `docs/controls.example.ini`.
+//!
+//! Where the player sits ([`super::vehicle`]) changes the pad: at the wheel
+//! with keyboard driving (`keyboard_driving`, on in Classic PC) the keys bound
+//! to `move_up` / `move_down` are the right / left triggers (gas, brake),
+//! Shift / Ctrl lean (the left stick up / down), `handbrake` is A, `horn` the
+//! left stick's press, `radio_wheel` D-pad left, `headlights` X, the left
+//! button RB (the right one nothing); each of those keys does only that
+//! there. In the cinematic camera the handbrake key and the mouse's buttons
+//! do what they do on foot (its prompts want them). In the pilot's seat the
+//! `flight_*` keys fly (larp's aircraft scheme). Where the seat is not read
+//! and `VICTORY_KEYS_DRIVE=1`, the move up / down keys also press the right /
+//! left triggers everywhere, as the fixed table does.
+//!
+//! Left out: profiles written back to the file, walking, puzzle drag, the
+//! right-stick mouse hold, flying with the mouse, LMB melee, aiming
+//! sensitivity, larp's F5 (on-foot keys in a vehicle) and F8 (auto-centre
+//! mode) keys.
 
+use super::vehicle::{AutoCenter, Seat, Situation};
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
@@ -82,6 +101,66 @@ enum Target {
     MoveDown,
     MoveLeft,
     MoveRight,
+    /// At the wheel with keyboard driving: A (larp's `handbrake`), the left
+    /// stick's press (`horn`), D-pad left (`radio_wheel`), X (`headlights`).
+    Handbrake,
+    Horn,
+    Radio,
+    Headlights,
+    /// In the pilot's seat (larp's `flight_*`).
+    Flight(Flight),
+}
+
+/// The pilot's-seat keys, on the pad the title's aircraft read (larp): RT /
+/// LT throttle, X / B yaw, the left stick pitch and roll, RB fire, the left
+/// stick's press the landing gear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flight {
+    ThrottleUp,
+    ThrottleDown,
+    YawLeft,
+    YawRight,
+    PitchDown,
+    PitchUp,
+    RollLeft,
+    RollRight,
+    Fire,
+    Gear,
+}
+
+/// What the player's seat makes of the keys on one poll.
+#[derive(Clone, Copy, Debug, Default)]
+struct Seated {
+    /// At the wheel with keyboard driving.
+    driving: bool,
+    /// ... and the cinematic camera renders.
+    cinematic: bool,
+    /// In the pilot's seat with flight keys bound.
+    flying: bool,
+}
+
+impl Target {
+    /// Whether this binding acts only in a seat.
+    fn seat_only(self) -> bool {
+        matches!(
+            self,
+            Target::Handbrake
+                | Target::Horn
+                | Target::Radio
+                | Target::Headlights
+                | Target::Flight(_)
+        )
+    }
+
+    /// Whether this binding acts now.
+    fn acts(self, at: Seated) -> bool {
+        match self {
+            Target::Handbrake => at.driving && !at.cinematic,
+            Target::Horn | Target::Radio | Target::Headlights => at.driving,
+            Target::Flight(_) => at.flying,
+            _ => true,
+        }
+    }
 }
 
 /// One binding: its name in the file, other names larp reads for it, what
@@ -115,7 +194,7 @@ const fn slot(
 /// default. The names follow the pad's buttons, not what the title does
 /// with them: `sprint` is A (jump in the title's default scheme), `crouch`
 /// the left stick's press (sprint), `reload` B (crouch), `jump` X (melee).
-const SLOTS: [Slot; 27] = [
+const SLOTS: [Slot; 41] = [
     slot("move_up", &["moveup"], Target::MoveUp, "W", "W"),
     slot("move_down", &["movedown"], Target::MoveDown, "S", "S"),
     slot("move_left", &["moveleft"], Target::MoveLeft, "A", "A"),
@@ -191,22 +270,91 @@ const SLOTS: [Slot; 27] = [
     ),
     slot("aim_key", &["lt"], Target::LeftTrigger, "Z", "Z"),
     slot("shoot_key", &["rt"], Target::RightTrigger, "X", "X"),
+    // The vehicle keys: larp's built-in defaults (`modern`) and Classic PC.
+    slot("handbrake", &[], Target::Handbrake, "SPACE", "SPACE"),
+    slot("horn", &[], Target::Horn, "none", "G"),
+    slot("radio_wheel", &[], Target::Radio, "none", "Q"),
+    slot("headlights", &[], Target::Headlights, "none", "H"),
+    slot(
+        "flight_throttle_up",
+        &["flightthrottleup"],
+        Target::Flight(Flight::ThrottleUp),
+        "none",
+        "NUMADD",
+    ),
+    slot(
+        "flight_throttle_down",
+        &["flightthrottledown"],
+        Target::Flight(Flight::ThrottleDown),
+        "none",
+        "NUMSUBTRACT",
+    ),
+    slot(
+        "flight_yaw_left",
+        &["flightyawleft"],
+        Target::Flight(Flight::YawLeft),
+        "none",
+        "Q, NUM7",
+    ),
+    slot(
+        "flight_yaw_right",
+        &["flightyawright"],
+        Target::Flight(Flight::YawRight),
+        "none",
+        "E, NUM9",
+    ),
+    slot(
+        "flight_pitch_down",
+        &["flightpitchdown"],
+        Target::Flight(Flight::PitchDown),
+        "none",
+        "W, NUM8",
+    ),
+    slot(
+        "flight_pitch_up",
+        &["flightpitchup"],
+        Target::Flight(Flight::PitchUp),
+        "none",
+        "S, NUM5",
+    ),
+    slot(
+        "flight_roll_left",
+        &["flightrollleft"],
+        Target::Flight(Flight::RollLeft),
+        "none",
+        "A, NUM4",
+    ),
+    slot(
+        "flight_roll_right",
+        &["flightrollright"],
+        Target::Flight(Flight::RollRight),
+        "none",
+        "D, NUM6",
+    ),
+    slot(
+        "flight_fire",
+        &["flightfire"],
+        Target::Flight(Flight::Fire),
+        "none",
+        "SPACE, NUM0",
+    ),
+    slot(
+        "flight_gear",
+        &["flightgear"],
+        Target::Flight(Flight::Gear),
+        "none",
+        "G",
+    ),
 ];
 
 /// Keys larp's `controls.ini` has that this layer does not read: ignored
 /// like any unknown key, but said to be larp's.
-const LARP_ONLY: [&str; 16] = [
+const LARP_ONLY: [&str; 10] = [
     "enabled",
-    "keyboard_driving",
-    "vehicle_auto_center",
-    "handbrake",
     "right_stick_mouse",
     "rightstickmouse",
     "walk",
     "walk_scale",
-    "horn",
-    "radio_wheel",
-    "headlights",
     "lmb_melee",
     "ads_sensitivity",
     "stick_drag_range",
@@ -214,7 +362,8 @@ const LARP_ONLY: [&str; 16] = [
     "right_stick_drag",
 ];
 
-/// larp's keys for the pilot's seat all start with this.
+/// larp's keys for the pilot's seat all start with this (those not read
+/// here, `flight_mouse`, are larp's alone).
 const LARP_FLIGHT: &str = "flight_";
 
 /// The layout bindings start from.
@@ -236,6 +385,16 @@ pub(super) struct Controls {
     pub(super) sensitivity: f32,
     pub(super) invert_y: bool,
     pub(super) wheel_invert: bool,
+    /// Keyboard driving at the wheel (`keyboard_driving`; on in Classic PC,
+    /// off in Modern PC; `VICTORY_KEYBOARD_DRIVING` wins over the file).
+    pub(super) keyboard_driving: bool,
+    /// The vehicle camera's auto-centre (`vehicle_auto_center`;
+    /// `VICTORY_VEHICLE_AUTO_CENTER` wins over the file).
+    pub(super) auto_center: AutoCenter,
+    /// `VICTORY_KEYS_DRIVE=1`: where the seat is not read, or keyboard
+    /// driving is off, the move up / down keys also press the right / left
+    /// triggers, as the fixed table does.
+    pub(super) keys_drive: bool,
 }
 
 impl Default for Controls {
@@ -462,6 +621,9 @@ impl Controls {
             sensitivity: 1.0,
             invert_y: false,
             wheel_invert: false,
+            keyboard_driving: profile == Profile::Classic,
+            auto_center: AutoCenter::On,
+            keys_drive: false,
         }
     }
 
@@ -527,10 +689,17 @@ impl Controls {
                         "line {n}: sensitivity `{value}` is not a number from {MIN_SENS} to {MAX_SENS}; skipped"
                     )),
                 },
-                "invert_y" | "wheel_invert" => match flag(value) {
+                "invert_y" | "wheel_invert" | "keyboard_driving" => match flag(value) {
                     Some(on) if lower == "invert_y" => controls.invert_y = on,
-                    Some(on) => controls.wheel_invert = on,
+                    Some(on) if lower == "wheel_invert" => controls.wheel_invert = on,
+                    Some(on) => controls.keyboard_driving = on,
                     None => skipped.push(format!("line {n}: {key} `{value}` is not 0 or 1; skipped")),
+                },
+                "vehicle_auto_center" => match AutoCenter::parse(value) {
+                    Some(mode) => controls.auto_center = mode,
+                    None => skipped.push(format!(
+                        "line {n}: {key} `{value}` is not 1, 0 or auto; skipped"
+                    )),
                 },
                 _ if LARP_ONLY.contains(&lower.as_str()) || lower.starts_with(LARP_FLIGHT) => {
                     ignored.push(format!("line {n}: {key} is larp's alone; ignored"));
@@ -562,10 +731,35 @@ impl Controls {
             .flat_map(|(_, keys)| keys.iter().copied())
     }
 
-    /// Whether some binding names the mouse button `bit`: it then does
-    /// that, and not its default (larp's `mouse_claimed`).
-    fn claimed(&self, bit: u32) -> bool {
-        self.keys.iter().flatten().any(|&k| k == Key::Mouse(bit))
+    /// Whether some binding that acts now names the mouse button `bit`: it
+    /// then does that, and not its default (larp's `mouse_claimed`).
+    fn claimed(&self, bit: u32, at: Seated) -> bool {
+        SLOTS
+            .iter()
+            .zip(&self.keys)
+            .any(|(s, keys)| s.target.acts(at) && keys.contains(&Key::Mouse(bit)))
+    }
+
+    /// Whether `key` is taken from its other bindings where the player sits:
+    /// at the wheel Shift / Ctrl lean, and a seat's own keys (handbrake,
+    /// horn, radio, headlights, flight) do only that (larp's `eval_buttons`
+    /// and `eval_flight_buttons`).
+    fn seat_takes(&self, key: Key, at: Seated) -> bool {
+        let lean = matches!(key, Key::Vk(0x10 | 0x11 | 0xA0..=0xA3));
+        (at.driving && lean)
+            || SLOTS
+                .iter()
+                .zip(&self.keys)
+                .any(|(s, keys)| s.target.seat_only() && s.target.acts(at) && keys.contains(&key))
+    }
+
+    /// Whether some pilot's-seat key is bound (Classic PC binds them): only
+    /// then is that seat read and flown.
+    pub(super) fn flight_keys(&self) -> bool {
+        SLOTS
+            .iter()
+            .zip(&self.keys)
+            .any(|(s, keys)| matches!(s.target, Target::Flight(_)) && !keys.is_empty())
     }
 
     /// Whether a key bound to the pad's Menu (`menu`, `pause`, `map`) is
@@ -575,11 +769,27 @@ impl Controls {
         self.keys_for(Target::Button(MENU)).any(down)
     }
 
-    /// The stand-in pad from the keys and the mouse (larp's `mnk_pad`,
-    /// without its seat-dependent parts).
+    /// The stand-in pad from the keys and the mouse, on foot.
+    #[cfg(test)]
     pub(super) fn pad(&self, keys: &[KeyState], mouse: Mouse) -> PadState {
+        self.pad_at(keys, mouse, Situation::default())
+    }
+
+    /// The stand-in pad from the keys and the mouse where the player is
+    /// (larp's `mnk_pad`; see the module).
+    pub(super) fn pad_at(&self, keys: &[KeyState], mouse: Mouse, at: Situation) -> PadState {
         let mb = mouse.buttons;
-        let any = |target: Target| self.keys_for(target).any(|k| held(k, keys, mb));
+        let driving = self.keyboard_driving && at.seat == Some(Seat::Driver);
+        let seated = Seated {
+            driving,
+            cinematic: driving && at.cinematic,
+            flying: at.seat == Some(Seat::AircraftPilot) && self.flight_keys(),
+        };
+        // A key held that is not taken by the seat.
+        let down = |k: Key| !self.seat_takes(k, seated) && held(k, keys, mb);
+        let any = |target: Target| self.keys_for(target).any(down);
+        // A seat's own keys.
+        let seat_key = |target: Target| self.keys_for(target).any(|k| held(k, keys, mb));
         let full = |on: bool| f32::from(u8::from(on));
         let mut buttons = SLOTS
             .iter()
@@ -588,25 +798,53 @@ impl Controls {
                 Target::Button(bit) => Some((bit, bound)),
                 _ => None,
             })
-            .filter(|(_, bound)| bound.iter().any(|&k| held(k, keys, mb)))
+            .filter(|(_, bound)| bound.iter().any(|&k| down(k)))
             .fold(0, |all, (bit, _)| all | bit);
         // larp's fixed extras: the digits 1-4 are the D-pad.
         for (digit, bit) in [(b'1', UP), (b'2', DOWN), (b'3', LEFT), (b'4', RIGHT)] {
-            if place_of(digit).is_some_and(|scan| held(Key::Place(scan), keys, mb)) {
+            if place_of(digit).is_some_and(|scan| down(Key::Place(scan))) {
                 buttons |= bit;
             }
         }
         if any(Target::Focus) {
             buttons |= LEFT_STICK | RIGHT_STICK;
         }
+        if seated.driving {
+            for (target, bit) in [
+                (Target::Horn, LEFT_STICK),
+                (Target::Radio, LEFT),
+                (Target::Headlights, X),
+            ] {
+                if seat_key(target) {
+                    buttons |= bit;
+                }
+            }
+            if !seated.cinematic && seat_key(Target::Handbrake) {
+                buttons |= A;
+            }
+        }
+        let fly = |f: Flight| full(seat_key(Target::Flight(f)));
+        if seated.flying {
+            for (f, bit) in [
+                (Flight::YawLeft, X),
+                (Flight::YawRight, B),
+                (Flight::Fire, RIGHT_SHOULDER),
+                (Flight::Gear, LEFT_STICK),
+            ] {
+                if fly(f) > 0.0 {
+                    buttons |= bit;
+                }
+            }
+        }
         // Mouse buttons no binding names: middle the right stick's press,
         // the side buttons the shoulders.
+        let claimed = |bit: u32| self.claimed(bit, seated);
         for (bit, pad) in [
             (MB_MIDDLE, RIGHT_STICK),
             (MB_X1, LEFT_SHOULDER),
             (MB_X2, RIGHT_SHOULDER),
         ] {
-            if mb & bit != 0 && !self.claimed(bit) {
+            if mb & bit != 0 && !claimed(bit) {
                 buttons |= pad;
             }
         }
@@ -623,22 +861,56 @@ impl Controls {
         }
         // Right button aims (LT), left shoots (RT), unless a binding
         // names them.
-        let aim = any(Target::LeftTrigger) || (mb & MB_RIGHT != 0 && !self.claimed(MB_RIGHT));
-        let shoot = any(Target::RightTrigger) || (mb & MB_LEFT != 0 && !self.claimed(MB_LEFT));
+        let mut left_trigger =
+            full(any(Target::LeftTrigger) || (mb & MB_RIGHT != 0 && !claimed(MB_RIGHT)));
+        let mut right_trigger =
+            full(any(Target::RightTrigger) || (mb & MB_LEFT != 0 && !claimed(MB_LEFT)));
+        let mut left_x = full(any(Target::MoveRight)) - full(any(Target::MoveLeft));
+        let gas = full(any(Target::MoveUp));
+        let brake = full(any(Target::MoveDown));
+        let mut left_y = gas - brake;
+        if seated.driving {
+            if seated.cinematic {
+                // Its prompts want the mouse's triggers beside W / S.
+                left_trigger = left_trigger.max(brake);
+                right_trigger = right_trigger.max(gas);
+            } else {
+                // The left button fires from the vehicle (RB) without the
+                // right one strobing LB; it does not press RB while the
+                // weapon wheel is open.
+                left_trigger = full(any(Target::LeftTrigger)).max(brake);
+                right_trigger = full(any(Target::RightTrigger)).max(gas);
+                if mb & MB_LEFT != 0 && !claimed(MB_LEFT) && !at.wheel_open {
+                    buttons |= RIGHT_SHOULDER;
+                }
+            }
+            left_y = full(held(Key::Vk(0x10), keys, mb)) - full(held(Key::Vk(0x11), keys, mb));
+        } else if seated.flying {
+            left_x = (fly(Flight::RollRight) - fly(Flight::RollLeft) + left_x).clamp(-1.0, 1.0);
+            left_y = (fly(Flight::PitchDown) - fly(Flight::PitchUp) + left_y).clamp(-1.0, 1.0);
+            right_trigger = right_trigger.max(fly(Flight::ThrottleUp));
+            left_trigger = left_trigger.max(fly(Flight::ThrottleDown));
+        } else if self.keys_drive && (at.seat.is_none() || !self.keyboard_driving) {
+            // `VICTORY_KEYS_DRIVE=1` where the seat is not known: the keys
+            // that walk also drive, everywhere (on foot they also fire and
+            // aim), as the fixed table does.
+            left_trigger = left_trigger.max(brake);
+            right_trigger = right_trigger.max(gas);
+        }
         // The mouse turns the right stick; while it rests, I / J / K / L
         // (by place) still do, as without the layer.
         let (right_x, right_y) = if mouse.look_x != 0.0 || mouse.look_y != 0.0 {
             (mouse.look_x, mouse.look_y)
         } else {
-            let at = |c: u8| full(place_of(c).is_some_and(|s| held(Key::Place(s), keys, mb)));
-            (at(b'L') - at(b'J'), at(b'I') - at(b'K'))
+            let key_at = |c: u8| full(place_of(c).is_some_and(|s| down(Key::Place(s))));
+            (key_at(b'L') - key_at(b'J'), key_at(b'I') - key_at(b'K'))
         };
         PadState {
             buttons,
-            left_trigger: full(aim),
-            right_trigger: full(shoot),
-            left_x: full(any(Target::MoveRight)) - full(any(Target::MoveLeft)),
-            left_y: full(any(Target::MoveUp)) - full(any(Target::MoveDown)),
+            left_trigger,
+            right_trigger,
+            left_x,
+            left_y,
             right_x,
             right_y,
         }
@@ -654,11 +926,15 @@ impl Controls {
                 .join("+")
         };
         format!(
-            "profile {:?}, sensitivity {}, invert_y {}, wheel_invert {}, sprint [{}], jump [{}], aim [{}], shoot [{}]",
+            "profile {:?}, sensitivity {}, invert_y {}, wheel_invert {}, keyboard_driving {}, vehicle_auto_center {}, flight keys {}, keys_drive {}, sprint [{}], jump [{}], aim [{}], shoot [{}]",
             self.profile,
             self.sensitivity,
             self.invert_y,
             self.wheel_invert,
+            self.keyboard_driving,
+            self.auto_center.name(),
+            self.flight_keys(),
+            self.keys_drive,
             names("sprint"),
             names("jump"),
             names("aim_key"),
@@ -682,8 +958,9 @@ fn path() -> Option<std::path::PathBuf> {
 }
 
 /// The file's controls, logged; Classic PC when there is none. The mouse
-/// look options of `VICTORY_MOUSE_SENS` and `VICTORY_MOUSE_INVERT_Y` win
-/// over the file's.
+/// look options of `VICTORY_MOUSE_SENS` and `VICTORY_MOUSE_INVERT_Y`, and
+/// `VICTORY_KEYBOARD_DRIVING` and `VICTORY_VEHICLE_AUTO_CENTER`, win over the
+/// file's; `VICTORY_KEYS_DRIVE` is read too.
 fn load() -> Controls {
     let mut controls = match path() {
         None => {
@@ -730,6 +1007,22 @@ fn load() -> Controls {
             None => tracing::warn!(value = %v, "VICTORY_MOUSE_INVERT_Y is not 0 or 1; ignored"),
         }
     }
+    if let Ok(v) = std::env::var("VICTORY_KEYBOARD_DRIVING") {
+        match flag(v.trim()) {
+            Some(on) => controls.keyboard_driving = on,
+            None => tracing::warn!(value = %v, "VICTORY_KEYBOARD_DRIVING is not 0 or 1; ignored"),
+        }
+    }
+    if let Ok(v) = std::env::var("VICTORY_VEHICLE_AUTO_CENTER") {
+        match AutoCenter::parse(&v) {
+            Some(mode) => controls.auto_center = mode,
+            None => tracing::warn!(
+                value = %v,
+                "VICTORY_VEHICLE_AUTO_CENTER is not 1, 0 or auto; ignored"
+            ),
+        }
+    }
+    controls.keys_drive = super::drive_keys();
     tracing::info!("keyboard and mouse: {}", controls.summary());
     controls
 }
@@ -924,7 +1217,7 @@ mod tests {
         assert!(parsed.skipped.is_empty(), "{:?}", parsed.skipped);
         assert_eq!(parsed.controls, Controls::default());
         // Every larp-only key is said to be larp's, none is unknown.
-        assert_eq!(parsed.ignored.len(), 10, "{:?}", parsed.ignored);
+        assert_eq!(parsed.ignored.len(), 4, "{:?}", parsed.ignored);
         assert!(
             parsed.ignored.iter().all(|l| l.contains("larp's alone")),
             "{:?}",
@@ -1020,6 +1313,250 @@ mod tests {
         assert!(c.menu_held(|k| k == Key::Vk(0x1B)));
         assert!(c.menu_held(|k| k == Key::Place(0x19)));
         assert!(!c.menu_held(|k| k == Key::Place(0x32)));
+    }
+
+    fn seated(seat: Seat) -> Situation {
+        Situation {
+            seat: Some(seat),
+            ..Situation::default()
+        }
+    }
+
+    const SPACE: (u8, u32) = (0x20, 0x39);
+    const LSHIFT: (u8, u32) = (0xA0, 0x2A);
+    const LCTRL: (u8, u32) = (0xA2, 0x1D);
+
+    fn k((vk, scan): (u8, u32)) -> KeyState {
+        key(vk, scan)
+    }
+
+    #[test]
+    fn at_the_wheel_the_keys_drive() {
+        let c = Controls::default();
+        assert!(c.keyboard_driving);
+        let wheel = |keys: &[KeyState], mouse: u32| {
+            c.pad_at(
+                keys,
+                Mouse {
+                    buttons: mouse,
+                    ..Default::default()
+                },
+                seated(Seat::Driver),
+            )
+        };
+        // W gas, S brake, A / D steer; the stick does not move forward.
+        let gas = wheel(&[key(b'W', 0x11)], 0);
+        assert_eq!(
+            (gas.right_trigger, gas.left_trigger, gas.left_y),
+            (1.0, 0.0, 0.0)
+        );
+        let brake = wheel(&[key(b'S', 0x1F)], 0);
+        assert_eq!((brake.left_trigger, brake.right_trigger), (1.0, 0.0));
+        assert_eq!(wheel(&[key(b'A', 0x1E)], 0).left_x, -1.0);
+        // Shift / Ctrl lean, and no longer sprint / crouch.
+        let up = wheel(&[k(LSHIFT)], 0);
+        assert_eq!((up.left_y, up.buttons), (1.0, 0));
+        let down = wheel(&[k(LCTRL)], 0);
+        assert_eq!((down.left_y, down.buttons), (-1.0, 0));
+        // Space the handbrake (A); G the horn, Q the radio (not cover), H the
+        // headlights.
+        assert_eq!(wheel(&[k(SPACE)], 0).buttons, A);
+        assert_eq!(wheel(&[key(b'G', 0x22)], 0).buttons, LEFT_STICK);
+        assert_eq!(wheel(&[key(b'Q', 0x10)], 0).buttons, LEFT);
+        assert_eq!(wheel(&[key(b'H', 0x23)], 0).buttons, X);
+        // The left button fires (RB), the right one does nothing.
+        let left = wheel(&[], MB_LEFT);
+        assert_eq!((left.buttons, left.right_trigger), (RIGHT_SHOULDER, 0.0));
+        assert_eq!(wheel(&[], MB_RIGHT), PadState::default());
+        // Not while the weapon wheel is open.
+        let open = c.pad_at(
+            &[],
+            Mouse {
+                buttons: MB_LEFT,
+                ..Default::default()
+            },
+            Situation {
+                wheel_open: true,
+                ..seated(Seat::Driver)
+            },
+        );
+        assert_eq!(open.buttons, 0);
+        // On foot the same keys do what they did.
+        let foot = c.pad_at(
+            &[key(b'Q', 0x10), key(b'W', 0x11)],
+            Mouse::default(),
+            seated(Seat::None),
+        );
+        assert_eq!(
+            (foot.buttons, foot.left_y, foot.right_trigger),
+            (RIGHT_SHOULDER, 1.0, 0.0)
+        );
+        assert_eq!(
+            c.pad_at(&[key(b'G', 0x22)], Mouse::default(), seated(Seat::None)),
+            PadState::default()
+        );
+    }
+
+    #[test]
+    fn a_passenger_or_keyboard_driving_off_keeps_the_keys() {
+        let c = Controls::default();
+        let passenger = c.pad_at(
+            &[key(b'W', 0x11), k(LSHIFT)],
+            Mouse::default(),
+            seated(Seat::Passenger),
+        );
+        assert_eq!(
+            (passenger.left_y, passenger.right_trigger, passenger.buttons),
+            (1.0, 0.0, LEFT_STICK)
+        );
+        let off = Controls {
+            keyboard_driving: false,
+            ..Controls::default()
+        };
+        let wheel = off.pad_at(
+            &[key(b'W', 0x11), k(SPACE)],
+            Mouse::default(),
+            seated(Seat::Driver),
+        );
+        assert_eq!(
+            (wheel.left_y, wheel.right_trigger, wheel.buttons),
+            (1.0, 0.0, A)
+        );
+    }
+
+    #[test]
+    fn in_the_cinematic_camera_the_mouse_and_space_are_their_own() {
+        let c = Controls::default();
+        let cinematic = Situation {
+            cinematic: true,
+            ..seated(Seat::Driver)
+        };
+        let both = c.pad_at(
+            &[key(b'W', 0x11)],
+            Mouse {
+                buttons: MB_RIGHT,
+                ..Default::default()
+            },
+            cinematic,
+        );
+        assert_eq!(
+            (both.left_trigger, both.right_trigger, both.buttons),
+            (1.0, 1.0, 0)
+        );
+        // Space is `sprint` (A) here too in Classic PC; in Modern PC it is
+        // `jump` (X), and the handbrake yields to it.
+        assert_eq!(
+            c.pad_at(&[k(SPACE)], Mouse::default(), cinematic).buttons,
+            A
+        );
+        let modern = Controls {
+            keyboard_driving: true,
+            ..Controls::of(Profile::Modern)
+        };
+        assert_eq!(
+            modern
+                .pad_at(&[k(SPACE)], Mouse::default(), cinematic)
+                .buttons,
+            X
+        );
+        assert_eq!(
+            modern
+                .pad_at(&[k(SPACE)], Mouse::default(), seated(Seat::Driver))
+                .buttons,
+            A
+        );
+    }
+
+    #[test]
+    fn in_the_pilots_seat_the_flight_keys_fly() {
+        let c = Controls::default();
+        assert!(c.flight_keys());
+        let fly = |keys: &[KeyState]| c.pad_at(keys, Mouse::default(), seated(Seat::AircraftPilot));
+        let nose_down = fly(&[key(b'W', 0x11)]);
+        assert_eq!((nose_down.left_y, nose_down.right_trigger), (1.0, 0.0));
+        assert_eq!(fly(&[key(b'S', 0x1F)]).left_y, -1.0);
+        assert_eq!(fly(&[key(b'D', 0x20)]).left_x, 1.0);
+        // Q yaws (X) instead of cover, E (B) instead of leaving, Space fires
+        // (RB), G the gear (the left stick's press).
+        assert_eq!(fly(&[key(b'Q', 0x10)]).buttons, X);
+        assert_eq!(fly(&[key(b'E', 0x12)]).buttons, B);
+        assert_eq!(fly(&[k(SPACE)]).buttons, RIGHT_SHOULDER);
+        assert_eq!(fly(&[key(b'G', 0x22)]).buttons, LEFT_STICK);
+        assert_eq!(fly(&[key(0x6B, 0x4E)]).right_trigger, 1.0);
+        assert_eq!(fly(&[key(0x6D, 0x4A)]).left_trigger, 1.0);
+        // F still leaves; the mouse's triggers stay.
+        assert_eq!(fly(&[key(b'F', 0x21)]).buttons, Y);
+        let modern = Controls::of(Profile::Modern);
+        assert!(!modern.flight_keys());
+        let on_foot_keys = modern.pad_at(
+            &[key(b'W', 0x11)],
+            Mouse::default(),
+            seated(Seat::AircraftPilot),
+        );
+        assert_eq!(on_foot_keys.left_y, 1.0);
+    }
+
+    #[test]
+    fn keys_drive_presses_the_triggers_where_the_seat_is_not_known() {
+        let c = Controls {
+            keys_drive: true,
+            ..Controls::default()
+        };
+        let unknown = c.pad_at(&[key(b'W', 0x11)], Mouse::default(), Situation::default());
+        assert_eq!((unknown.left_y, unknown.right_trigger), (1.0, 1.0));
+        assert_eq!(
+            c.pad_at(&[key(b'S', 0x1F)], Mouse::default(), Situation::default())
+                .left_trigger,
+            1.0
+        );
+        // The seat known and keyboard driving on: only at the wheel.
+        let foot = c.pad_at(&[key(b'W', 0x11)], Mouse::default(), seated(Seat::None));
+        assert_eq!(foot.right_trigger, 0.0);
+        // Keyboard driving off: everywhere again.
+        let off = Controls {
+            keyboard_driving: false,
+            ..c
+        };
+        assert_eq!(
+            off.pad_at(&[key(b'W', 0x11)], Mouse::default(), seated(Seat::None))
+                .right_trigger,
+            1.0
+        );
+        // Without it, nothing of the kind.
+        assert_eq!(
+            pad(&Controls::default(), &[key(b'W', 0x11)]).right_trigger,
+            0.0
+        );
+    }
+
+    #[test]
+    fn the_vehicle_options_read() {
+        let parsed =
+            Controls::parse("keyboard_driving = 0\nvehicle_auto_center = auto\nhorn = none\n");
+        assert!(
+            parsed.skipped.is_empty() && parsed.ignored.is_empty(),
+            "{parsed:?}"
+        );
+        let c = parsed.controls;
+        assert_eq!(
+            (c.keyboard_driving, c.auto_center),
+            (false, AutoCenter::Auto)
+        );
+        assert_eq!(
+            c.pad_at(&[key(b'G', 0x22)], Mouse::default(), seated(Seat::Driver)),
+            PadState::default()
+        );
+        let modern = Controls::parse("profile = modern\n").controls;
+        assert_eq!(
+            (modern.keyboard_driving, modern.auto_center),
+            (false, AutoCenter::On)
+        );
+        let bad = Controls::parse(
+            "vehicle_auto_center = 2\nkeyboard_driving = maybe\nflight_mouse = 1\n",
+        );
+        assert_eq!(bad.skipped.len(), 2, "{:?}", bad.skipped);
+        assert_eq!(bad.ignored.len(), 1, "{:?}", bad.ignored);
+        assert_eq!(bad.controls, Controls::default());
     }
 
     #[test]
