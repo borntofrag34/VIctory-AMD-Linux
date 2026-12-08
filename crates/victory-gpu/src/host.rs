@@ -11693,6 +11693,8 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    /// The colour space last set with `SetColorSpace1` ([`crate::hdr`]).
+    color_space: DXGI_COLOR_SPACE_TYPE,
     copy: HostList,
     /// With presents sent ahead ([`late_free_present`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -12208,7 +12210,13 @@ impl Host {
             ))
         });
         let format = if planes.is_some() {
-            DXGI_FORMAT_R8G8B8A8_UNORM
+            // With VICTORY_HDR=1 the scene's own format (10-bit PQ), the
+            // interface composed over it ([`crate::hdr`]); else 8-bit.
+            if crate::hdr::asked() {
+                swap_format(desc.Format).unwrap_or(DXGI_FORMAT_R8G8B8A8_UNORM)
+            } else {
+                DXGI_FORMAT_R8G8B8A8_UNORM
+            }
         } else {
             let Some(format) = swap_format(desc.Format) else {
                 tracing::warn!(format = desc.Format.0, "cannot present this format");
@@ -12256,6 +12264,7 @@ impl Host {
                 Ok(()) => {
                     if p.format != format {
                         p.composer = None;
+                        p.color_space = crate::hdr::new_swap_chain();
                     }
                     (p.width, p.height, p.format) = (width, height, format);
                     tracing::info!(
@@ -12272,6 +12281,12 @@ impl Host {
                     return None;
                 }
             }
+        }
+        // The scene's colour space on the swap chain (VICTORY_HDR=1: HDR10
+        // when the scene is PQ; else nothing is asked of it).
+        if crate::hdr::asked() {
+            let format = p.format;
+            crate::hdr::show_color_space(&p.swap_chain, &mut p.color_space, format, frame);
         }
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
@@ -12546,6 +12561,7 @@ impl Host {
                 width,
                 height,
                 format,
+                color_space: crate::hdr::new_swap_chain(),
                 copy,
                 ahead: Vec::new(),
                 hwnd,

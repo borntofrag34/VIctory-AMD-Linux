@@ -57,13 +57,28 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
-    tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
-    2
+/// 2: disabled, the title renders SDR; unless `VICTORY_HDR=1`
+/// ([`victory_gpu::hdr`]): 1, enabled, with the luminance it tone-maps to in
+/// the title's `XDisplayHdrModeInfo` (three floats: least, most, most over
+/// the whole frame). The title then presents its scene in HDR10 and its
+/// interface in SDR on a plane of its own, which the host composes.
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    let Some(nits) = victory_gpu::hdr::title_luminance() else {
+        tracing::info!(preference, "HDR mode: disabled (SDR presentation; VICTORY_HDR=1: HDR10)");
+        return 2;
+    };
+    if !info.is_null() {
+        // SAFETY: the title's `XDisplayHdrModeInfo`, three floats.
+        unsafe { info.cast::<[f32; 3]>().write_unaligned(nits) };
+    }
+    tracing::info!(
+        preference,
+        min_nits = nits[0],
+        max_nits = nits[1],
+        max_full_nits = nits[2],
+        "HDR mode: enabled (VICTORY_HDR=1, HDR10 presentation)"
+    );
+    1
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app

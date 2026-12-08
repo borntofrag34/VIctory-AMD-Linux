@@ -700,11 +700,17 @@ fn planes_seen(planes: u32, parameters: *const Plane) -> bool {
 
 #[cfg(windows)]
 fn overlay_resource(parameters: *const Plane) -> Option<This> {
-    // Read only the second prefix at the 72-byte retail PresentX stride. A
-    // caller using a different layout can still present its base plane safely.
-    let second = parameters.cast::<RetailPlane>().wrapping_add(1).cast::<u8>();
+    plane_resource(parameters, 1)
+}
+
+/// The first resource of plane `index`, read at the 72-byte retail PresentX
+/// stride. A caller using a different layout can still present its base
+/// plane safely.
+#[cfg(windows)]
+fn plane_resource(parameters: *const Plane, index: usize) -> Option<This> {
+    let at = parameters.cast::<RetailPlane>().wrapping_add(index).cast::<u8>();
     let mut prefix = [0; size_of::<Plane>()];
-    if !crate::host::read_into(second, &mut prefix) {
+    if !crate::host::read_into(at, &mut prefix) {
         return None;
     }
     // SAFETY: the prefix has the C layout above and its bytes were copied.
@@ -718,6 +724,64 @@ fn overlay_resource(parameters: *const Plane) -> Option<This> {
     }
     let resource = usize::from_ne_bytes(pointer) as This;
     crate::resource::is_resource(resource).then_some(resource)
+}
+
+/// The colour space of plane `index` (retail PresentX), if it can be read.
+#[cfg(windows)]
+fn plane_color_space(parameters: *const Plane, index: usize) -> Option<u32> {
+    let at = parameters
+        .cast::<RetailPlane>()
+        .wrapping_add(index)
+        .cast::<u8>()
+        .wrapping_add(std::mem::offset_of!(RetailPlane, color_space));
+    let mut word = [0; 4];
+    crate::host::read_into(at, &mut word).then(|| u32::from_ne_bytes(word))
+}
+
+/// Which planes are the scene and the interface, `[scene, interface]`. With
+/// `VICTORY_HDR=1` the title passes its SDR interface first and its HDR10
+/// scene second ([`crate::hdr::plane_order`]), and the scene's colour space
+/// is noted for the swap chain; else as given, `[0, 1]`.
+#[cfg(windows)]
+fn scene_first(planes: u32, parameters: *const Plane) -> [usize; 2] {
+    if !crate::hdr::asked() || planes == 0 || parameters.is_null() {
+        return [0, 1];
+    }
+    let spaces = [
+        plane_color_space(parameters, 0),
+        if planes > 1 { plane_color_space(parameters, 1) } else { None },
+    ];
+    let order = if planes > 1 { crate::hdr::plane_order(spaces) } else { [0, 1] };
+    crate::hdr::set_plane_color_space(spaces[order[0]]);
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let key = u64::from(spaces[0].unwrap_or(u32::MAX)) | u64::from(spaces[1].unwrap_or(u32::MAX)) << 32;
+    if LAST.swap(key, Ordering::Relaxed) != key {
+        tracing::info!(planes, ?spaces, ?order, "VICTORY_HDR=1: the planes' colour spaces, scene first");
+    }
+    order
+}
+
+/// The first resource of plane `index`: plane 0 read in place as before,
+/// another at the retail stride.
+#[cfg(windows)]
+fn nth_plane_resource(planes: u32, parameters: *const Plane, index: usize) -> Option<This> {
+    if index == 0 {
+        if planes > 0
+            // SAFETY: the title passes `planes` plane descriptions.
+            && let Some(plane) = unsafe { parameters.as_ref() }
+            && plane.count > 0
+            && !plane.resources.is_null()
+        {
+            // SAFETY: the plane lists `count` resources.
+            Some(unsafe { *plane.resources })
+        } else {
+            None
+        }
+    } else {
+        (planes as usize > index && !parameters.is_null())
+            .then(|| plane_resource(parameters, index))
+            .flatten()
+    }
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
@@ -1000,17 +1064,8 @@ extern "system" fn present(
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         const COPY_SOURCE: u32 = 0x800;
-        let base_res = if planes > 0
-            // SAFETY: the title passes `planes` plane descriptions.
-            && let Some(plane) = unsafe { plane_parameters.as_ref() }
-            && plane.count > 0
-            && !plane.resources.is_null()
-        {
-            // SAFETY: the plane lists `count` resources.
-            Some(unsafe { *plane.resources })
-        } else {
-            None
-        };
+        let [scene, interface] = scene_first(planes, plane_parameters);
+        let base_res = nth_plane_resource(planes, plane_parameters, scene);
         let take_copy = |resource: This| {
             crate::resource::host_copy(resource).map(|copy| {
                 let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
@@ -1023,7 +1078,7 @@ extern "system" fn present(
         };
         let texture = base_res.and_then(take_copy);
         let overlay = (planes > 1 && !plane_parameters.is_null() && planes_seen(planes, plane_parameters))
-            .then(|| overlay_resource(plane_parameters))
+            .then(|| nth_plane_resource(planes, plane_parameters, interface))
             .flatten()
             .filter(|&over_res| base_res != Some(over_res))
             .and_then(take_copy);
@@ -1040,13 +1095,9 @@ extern "system" fn present(
         return S_OK;
     }
     #[cfg(windows)]
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
+    let [scene, interface] = scene_first(planes, plane_parameters);
+    #[cfg(windows)]
+    if let Some(resource) = nth_plane_resource(planes, plane_parameters, scene)
         && let Some(texture) = crate::resource::host_resource(resource)
         && let Some(host) = crate::host::host()
     {
@@ -1054,7 +1105,7 @@ extern "system" fn present(
         let state = crate::resource::host_transition(resource, COPY_SOURCE)
             .map_or(COPY_SOURCE, |(_, before)| before);
         let overlay = (planes > 1 && planes_seen(planes, plane_parameters))
-            .then(|| overlay_resource(plane_parameters))
+            .then(|| nth_plane_resource(planes, plane_parameters, interface))
             .flatten()
             .filter(|&over_res| over_res != resource)
             .and_then(|over_res| {

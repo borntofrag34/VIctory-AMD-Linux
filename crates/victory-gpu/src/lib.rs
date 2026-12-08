@@ -56,6 +56,7 @@ pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
+pub mod hdr;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]

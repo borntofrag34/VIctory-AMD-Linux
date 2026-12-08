@@ -257,10 +257,25 @@ impl Canvas {
         let out_h = self.h * s;
         let mut out = vec![0u8; pitch * out_h];
         let mut enc = [0u8; 8];
+        // On an HDR10 output (VICTORY_HDR=1) the panel's SDR colours are
+        // written in PQ at paper white, else they would glare at the peak;
+        // the last colour's word is kept, the canvas has long runs of one.
+        let pq = (format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::active()).then(crate::hdr::paper_white);
+        let mut last: Option<([u8; 3], u32)> = None;
         for y in 0..self.h {
             let top = (y * s) * pitch;
             for x in 0..self.w {
-                encode(format, self.rgb[y * self.w + x], &mut enc[..bytes]);
+                let rgb = self.rgb[y * self.w + x];
+                if let Some(white) = pq {
+                    let word = match last {
+                        Some((was, word)) if was == rgb => word,
+                        _ => crate::hdr::pq_word(rgb, white),
+                    };
+                    last = Some((rgb, word));
+                    enc[..4].copy_from_slice(&word.to_le_bytes());
+                } else {
+                    encode(format, rgb, &mut enc[..bytes]);
+                }
                 for i in 0..s {
                     let at = top + (x * s + i) * bytes;
                     out[at..at + bytes].copy_from_slice(&enc[..bytes]);
