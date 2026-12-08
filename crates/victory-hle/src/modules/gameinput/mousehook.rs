@@ -8,7 +8,8 @@
 //! from tyr0nsur/Darner `darner-hle/src/mousehook.rs` (TrustNo1). Changed
 //! here: the build is the one `run.rs` knows as retail (the same BLAKE3,
 //! `b99f876b...`), the capture flag and the sensitivity are the layer's
-//! (`controls.ini`'s `sensitivity` / `invert_y`), nothing else.
+//! (`controls.ini`'s `sensitivity` / `invert_y`, and `ads_sensitivity`
+//! while a weapon is aimed on foot, larp's too), nothing else.
 //!
 //! What it does: hooks `look_pull` (`image + 0x00e4_e3d0`, prologue
 //! `41 57 41 56 56 57 55 53`), the one consumer that fills the title's
@@ -562,7 +563,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 fn add_to_block(block: usize, dx: i32, dy: i32) {
     let base = BASE.load(Ordering::Relaxed);
     let controls = super::controls::current();
-    let sens = camera_sens() * controls.sensitivity;
+    // `sensitivity`, times `ads_sensitivity` while a weapon is aimed.
+    let sens = camera_sens() * controls.look_sensitivity();
     let invert_y = controls.invert_y;
     // SAFETY: `block` is the live `LookInputBlock` whose callee just filled
     // `+0x00..+0x94`; the base is the known build's mapped image.

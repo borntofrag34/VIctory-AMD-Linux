@@ -204,19 +204,26 @@ static WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0
 fn stand_in(keys: &[KeyState], mouse: Mouse) -> PadState {
     if kbm() {
         let at = vehicle::situation();
-        // On the open world map the keys move the map, not a vehicle.
+        // On the open world map the keys move the map, not a vehicle, and
+        // the left button does not punch.
         let at = if map_open() {
             vehicle::Situation {
                 seat: Some(vehicle::Seat::None),
                 cinematic: false,
+                unarmed: None,
                 ..at
             }
         } else {
             at
         };
+        let controls = controls::current();
+        let pad = controls.pad_at(keys, mouse, at);
+        // `ads_sensitivity`: whether a weapon is aimed on foot, for the
+        // mouse look's next counts.
+        controls.note_aiming(at, &pad);
         // The map's clicks: short presses of A, B, X, the shoulders, the
         // triggers (nothing while it is closed).
-        map_pressed(controls::current().pad_at(keys, mouse, at))
+        map_pressed(pad)
     } else {
         fallback(keys)
     }
@@ -1787,7 +1794,7 @@ mod host {
             }
             let (mut look_x, mut look_y) =
                 self.look
-                    .step(dx, dy, dt, controls.sensitivity, controls.invert_y);
+                    .step(dx, dy, dt, controls.look_sensitivity(), controls.invert_y);
             // `VICTORY_MOUSE_CAMERA`: while the title asks for its look
             // camera and no wheel or menu may be up, the counts turn the
             // camera and the right stick rests; otherwise they stay on the

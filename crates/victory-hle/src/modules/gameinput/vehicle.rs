@@ -20,6 +20,13 @@
 //!   while held, the update's outputs are put back to the heading and pitch it
 //!   was given and its springs set at rest.
 //!
+//! - The weapon the player holds, on foot, when `lmb_melee` or an
+//!   `ads_sensitivity` other than 1 asks for it (`controls`): the local
+//!   player's weapon component (`0x4b` of the peds' component table) holds
+//!   the equipped weapon's hash at `+0x1714`; `WEAPON_UNARMED`
+//!   (`0xa2719263`) is no weapon (larp's `is_unarmed`, ab2b8f9c, "weapon
+//!   read from #776").
+//!
 //! Where the player sits is read on the input poll thread every 30 ms
 //! (`refresh`), through `ReadProcessMemory` (a bad pointer fails the read
 //! instead of faulting), and kept for the pad and for the camera hook, which
@@ -42,6 +49,18 @@
 //! `+0xd8` / `+0xe0` and its output pointer at `+0xe8`, as held here). Every
 //! global read below lies in `.data`'s zero-filled part and is read by the
 //! title's code (RIP-relative). No other patch of ours touches these bytes.
+//!
+//! The weapon read, checked the same day: the title's getter of a ped's
+//! component `0x4b` (`+0x4f3a1d0`: the ped handle's type bits `0x60000`,
+//! `imul` by the stride at `+0xabbeecc`, `add ecx, 0x4b` into the map at
+//! `+0xabbeed8`, the pool at `[+0xabbeee8] + 0x4b0` and its element size at
+//! `+0x4b8`) has 775 direct callers; one of them (`+0xc170c0`) takes the
+//! local player (`+0xab56e38`), that component, the weapon manager in it
+//! (`+0x1410`) and compares what is held with `0xa2719263` (the constant at
+//! `+0xc171b5`, and stored as the default at `+0xc17292` / `+0xc172a1`).
+//! The field `+0x1714` (`+0x304` of that manager) is larp's, found at run
+//! time (#776): no instruction of the title reads it right after that
+//! getter, so it is checked against the element size before it is read.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -85,6 +104,11 @@ const PED_COMP_MAP: u64 = 0x0abb_eed8;
 const PED_COMP_POOLS: u64 = 0x0abb_eee8;
 const PED_COMP_VEH_ALT: u64 = 0x46;
 const PED_COMP_VEHICLE: u64 = 0x47;
+/// The ped's weapon component, the equipped weapon's hash in it, and the
+/// hash of no weapon (`WEAPON_UNARMED`).
+const PED_COMP_WEAPON: u64 = 0x4b;
+const PED_WEAPON_HASH_OFF: u64 = 0x1714;
+const WEAPON_UNARMED_HASH: u32 = 0xa271_9263;
 const PED_IN_VEHICLE_BIT: u32 = 0x20;
 /// The ped pool, and the entity pools' ped entry.
 const PED_POOL: u64 = 0x0abb_6918;
@@ -117,6 +141,10 @@ static SEAT: AtomicU8 = AtomicU8::new(0);
 static SEAT_US: AtomicU64 = AtomicU64::new(0);
 /// At the wheel with the cinematic camera rendering.
 static CINEMATIC: AtomicBool = AtomicBool::new(false);
+/// The weapon is read (`lmb_melee` / `ads_sensitivity`), and the poll's last
+/// answer on foot ([`unarmed_code`]; 0: not known).
+static WEAPON: AtomicBool = AtomicBool::new(false);
+static UNARMED: AtomicU8 = AtomicU8::new(0);
 /// The auto-centre hook is in, its mode, and its after stub.
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static AC_MODE: AtomicU8 = AtomicU8::new(0);
@@ -160,6 +188,24 @@ fn seat_of_code(code: u8) -> Option<Seat> {
         2 => Some(Seat::Driver),
         3 => Some(Seat::AircraftPilot),
         4 => Some(Seat::Passenger),
+        _ => None,
+    }
+}
+
+/// Whether the player holds no weapon as [`UNARMED`] keeps it: 0 when not
+/// known.
+fn unarmed_code(unarmed: Option<bool>) -> u8 {
+    match unarmed {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }
+}
+
+fn unarmed_of_code(code: u8) -> Option<bool> {
+    match code {
+        1 => Some(false),
+        2 => Some(true),
         _ => None,
     }
 }
@@ -238,6 +284,10 @@ pub(super) struct Situation {
     pub(super) cinematic: bool,
     /// The weapon / radio wheel or a menu may be up (`mousehook`'s hint).
     pub(super) wheel_open: bool,
+    /// On foot, whether the player holds no weapon (`Some(true)`) or one
+    /// (`Some(false)`); `None` when not read (in a vehicle, out of play, the
+    /// weapon not asked for).
+    pub(super) unarmed: Option<bool>,
 }
 
 /// The poll's last answer; `Situation::default()` when nothing is installed.
@@ -249,6 +299,7 @@ pub(super) fn situation() -> Situation {
         seat: seat_of_code(SEAT.load(Ordering::Acquire)),
         cinematic: CINEMATIC.load(Ordering::Relaxed),
         wheel_open: wheel_open(),
+        unarmed: unarmed_of_code(UNARMED.load(Ordering::Relaxed)),
     }
 }
 
@@ -282,6 +333,18 @@ pub(super) fn refresh() {
         let code = seat_code(Some(seat));
         if SEAT.swap(code, Ordering::AcqRel) != code {
             tracing::info!(?seat, "vehicle controls: seat");
+        }
+        let unarmed = if WEAPON.load(Ordering::Relaxed) && seat == Seat::None {
+            unarmed_in(&Title, base as u64)
+        } else {
+            None
+        };
+        let code = unarmed_code(unarmed);
+        if UNARMED.swap(code, Ordering::Relaxed) != code {
+            tracing::info!(
+                ?unarmed,
+                "vehicle controls: unarmed on foot (None: not known)"
+            );
         }
         SEAT_US.store(now_us(), Ordering::Release);
     }
@@ -363,6 +426,18 @@ fn ecs_slot(
     pools: u64,
     comp: u64,
 ) -> Option<u64> {
+    ecs_slot_sized(m, ent_idx, stride, map, pools, comp).map(|(at, _)| at)
+}
+
+/// [`ecs_slot`], and the size of the component's elements.
+fn ecs_slot_sized(
+    m: &impl Mem,
+    ent_idx: u64,
+    stride: u64,
+    map: u64,
+    pools: u64,
+    comp: u64,
+) -> Option<(u64, u64)> {
     if ent_idx == u64::from(INVALID_HANDLE_IDX)
         || !(1..=512).contains(&stride)
         || comp >= stride
@@ -381,11 +456,16 @@ fn ecs_slot(
         return None;
     }
     let at = pool_base.checked_add(u64::from(slot).checked_mul(elem_size)?)?;
-    ptr_ok(at).then_some(at)
+    ptr_ok(at).then_some((at, elem_size))
 }
 
 /// A ped's component `comp`.
 fn ped_comp(m: &impl Mem, base: u64, ped_handle: u32, comp: u64) -> Option<u64> {
+    ped_comp_sized(m, base, ped_handle, comp).map(|(at, _)| at)
+}
+
+/// [`ped_comp`], and the size of the component's elements.
+fn ped_comp_sized(m: &impl Mem, base: u64, ped_handle: u32, comp: u64) -> Option<(u64, u64)> {
     // The handle's type bits of a ped entity.
     if ped_handle & 0x003e_0000 != 0x0006_0000 {
         return None;
@@ -393,7 +473,7 @@ fn ped_comp(m: &impl Mem, base: u64, ped_handle: u32, comp: u64) -> Option<u64> 
     let stride = u64::from(m.read_u32(base + PED_COMP_STRIDE)?);
     let map = m.read_u64(base + PED_COMP_MAP)?;
     let pools = m.read_u64(base + PED_COMP_POOLS)?;
-    ecs_slot(
+    ecs_slot_sized(
         m,
         u64::from(ped_handle & INVALID_HANDLE_IDX),
         stride,
@@ -401,6 +481,24 @@ fn ped_comp(m: &impl Mem, base: u64, ped_handle: u32, comp: u64) -> Option<u64> 
         pools,
         comp,
     )
+}
+
+/// Whether the local player holds no weapon (larp's `is_unarmed`): `None`
+/// out of play or where a step does not read.
+fn unarmed_in(m: &impl Mem, base: u64) -> Option<bool> {
+    if in_play(m, base) != Some(true) {
+        return None;
+    }
+    let player = m.read_u64(base + LOCAL_PLAYER)?;
+    if !ptr_ok(player) || m.read_u8(player + 0x30)? != ENTITY_TYPE_PED {
+        return None;
+    }
+    let handle = m.read_u32(player + 0x9c)?;
+    let (comp, elem_size) = ped_comp_sized(m, base, handle, PED_COMP_WEAPON)?;
+    if elem_size < PED_WEAPON_HASH_OFF + 4 {
+        return None;
+    }
+    Some(m.read_u32(comp + PED_WEAPON_HASH_OFF)? == WEAPON_UNARMED_HASH)
 }
 
 /// The ped a seat's reference names, from the ped pool.
@@ -723,7 +821,8 @@ unsafe fn install_auto_center(base: usize, mode: AutoCenter) {
 }
 
 /// Turns on what the layer's controls ask for: the seat read (keyboard
-/// driving, pilot-seat keys) and the auto-centre hold. Nothing without
+/// driving, pilot-seat keys, and the weapon on foot for `lmb_melee` and
+/// `ads_sensitivity`) and the auto-centre hold. Nothing without
 /// `VICTORY_KBM_GTA=1`, nothing asked, or another build than the retail one.
 ///
 /// # Safety
@@ -738,12 +837,13 @@ pub unsafe fn install_if_asked(base: usize, size: usize, retail: bool) {
     let driving = controls.keyboard_driving;
     let flight = controls.flight_keys();
     let mode = controls.auto_center;
-    if !driving && !flight && mode == AutoCenter::On {
+    let weapon = controls.weapon_read();
+    if !driving && !flight && !weapon && mode == AutoCenter::On {
         return;
     }
     if !retail {
         tracing::warn!(
-            "vehicle controls: the title build is not the one these offsets are for: no keyboard driving, flight keys or auto-centre switch"
+            "vehicle controls: the title build is not the one these offsets are for: no keyboard driving, flight keys, weapon read or auto-centre switch"
         );
         return;
     }
@@ -752,10 +852,12 @@ pub unsafe fn install_if_asked(base: usize, size: usize, retail: bool) {
         return;
     }
     KEYBOARD_DRIVING.store(driving, Ordering::Relaxed);
+    WEAPON.store(weapon, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
     tracing::info!(
         keyboard_driving = driving,
         flight_keys = flight,
+        weapon_read = weapon,
         "vehicle controls: where the player sits is read (VICTORY_KBM_GTA)"
     );
     if mode != AutoCenter::On {
@@ -882,6 +984,34 @@ mod tests {
             read_situation(&Arena::default(), BASE_AT, true),
             (Seat::None, false)
         );
+    }
+
+    #[test]
+    fn the_weapon_held_is_read_on_foot() {
+        // On foot: the vehicle component says no vehicle.
+        let mut m = at_the_wheel(false);
+        m.u32(0x2500_0000 + 2 * 0x900 + 0x10, 0);
+        assert_eq!(unarmed_in(&m, BASE_AT), None);
+        // The player (entry 3) has a weapon component.
+        let (pools, weapons, stride) = (0x2400_0000u64, 0x2b00_0000u64, 0x50u64);
+        m.u16(0x2300_0000 + (3 * stride + PED_COMP_WEAPON) * 2, 1);
+        m.u64(pools + PED_COMP_WEAPON * 16, weapons);
+        m.u64(pools + PED_COMP_WEAPON * 16 + 8, 0x2000);
+        let hash_at = weapons + 0x2000 + PED_WEAPON_HASH_OFF;
+        m.u32(hash_at, WEAPON_UNARMED_HASH);
+        assert_eq!(unarmed_in(&m, BASE_AT), Some(true));
+        m.u32(hash_at, 0xd5dc_4865);
+        assert_eq!(unarmed_in(&m, BASE_AT), Some(false));
+        // Elements too small for the field: not known.
+        m.u64(pools + PED_COMP_WEAPON * 16 + 8, PED_WEAPON_HASH_OFF);
+        assert_eq!(unarmed_in(&m, BASE_AT), None);
+        // Paused: not known.
+        m.u64(pools + PED_COMP_WEAPON * 16 + 8, 0x2000);
+        m.u8(BASE_AT + MENU_PAUSE, 1);
+        assert_eq!(unarmed_in(&m, BASE_AT), None);
+        for unarmed in [None, Some(false), Some(true)] {
+            assert_eq!(unarmed_of_code(unarmed_code(unarmed)), unarmed);
+        }
     }
 
     #[test]

@@ -42,10 +42,22 @@
 //! and `VICTORY_KEYS_DRIVE=1`, the move up / down keys also press the right /
 //! left triggers everywhere, as the fixed table does.
 //!
-//! Left out: profiles written back to the file, walking, puzzle drag, the
-//! right-stick mouse hold, flying with the mouse, LMB melee, aiming
-//! sensitivity, larp's F5 (on-foot keys in a vehicle) and F8 (auto-centre
-//! mode) keys.
+//! larp's extras on foot (`ab2b8f9c`, larp #1207): `walk` (G in Classic
+//! PC, none in Modern PC) held shortens the left stick to `walk_scale` (0.4,
+//! 0.1 to 0.95; `VICTORY_WALK_SCALE` wins over the file), its direction
+//! kept, out of the driver's and the pilot's seats; `lmb_melee` (0 by
+//! default; `VICTORY_LMB_MELEE`) makes the left button also press X (melee)
+//! on foot when the player is known to hold no weapon; `ads_sensitivity`
+//! (1.0 by default, 0.1 to 2.0; `VICTORY_ADS_SENS`) multiplies the mouse
+//! look, on the stick and through the 1:1 camera hook, while a weapon is
+//! aimed on foot (the left trigger held). The weapon is read by
+//! [`super::vehicle`] only when one of the last two is asked for.
+//!
+//! Left out: profiles written back to the file, puzzle drag, the
+//! right-stick mouse hold, flying with the mouse, larp's `LARP_WALK_KEY`,
+//! its F5 (on-foot keys in a vehicle) and F8 (auto-centre mode) keys.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::vehicle::{AutoCenter, Seat, Situation};
 use super::{
@@ -63,6 +75,17 @@ pub(super) const MB_X2: u32 = 1 << 4;
 /// The mouse look sensitivity larp accepts.
 const MIN_SENS: f32 = 0.05;
 const MAX_SENS: f32 = 10.0;
+
+/// larp's `walk_scale`: its default and the range it is clamped to.
+const DEFAULT_WALK_SCALE: f32 = 0.4;
+const WALK_SCALES: (f32, f32) = (0.1, 0.95);
+/// larp's `ads_sensitivity` range (1.0: no change).
+const ADS_SENS: (f32, f32) = (0.1, 2.0);
+
+/// A weapon is aimed on foot (the stand-in pad's last poll,
+/// [`Controls::note_aiming`]): the mouse look is then multiplied by
+/// `ads_sensitivity`.
+static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
 
 /// What the mouse gives the stand-in pad on one poll.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -140,6 +163,9 @@ enum Target {
     Headlights,
     /// In the pilot's seat (larp's `flight_*`).
     Flight(Flight),
+    /// Held: the left stick shortened to `walk_scale`, out of the driver's
+    /// and the pilot's seats (larp's `walk`).
+    Walk,
 }
 
 /// The pilot's-seat keys, on the pad the title's aircraft read (larp): RT /
@@ -225,7 +251,7 @@ const fn slot(
 /// default. The names follow the pad's buttons, not what the title does
 /// with them: `sprint` is A (jump in the title's default scheme), `crouch`
 /// the left stick's press (sprint), `reload` B (crouch), `jump` X (melee).
-const SLOTS: [Slot; 41] = [
+const SLOTS: [Slot; 42] = [
     slot("move_up", &["moveup"], Target::MoveUp, "W", "W"),
     slot("move_down", &["movedown"], Target::MoveDown, "S", "S"),
     slot("move_left", &["moveleft"], Target::MoveLeft, "A", "A"),
@@ -267,6 +293,7 @@ const SLOTS: [Slot; 41] = [
         "C",
     ),
     slot("focus", &[], Target::Focus, "CAPSLOCK", "CAPSLOCK"),
+    slot("walk", &[], Target::Walk, "none", "G"),
     slot("menu", &["start"], Target::Button(MENU), "ESC", "ESC"),
     slot("pause", &[], Target::Button(MENU), "P", "P"),
     slot("map", &[], Target::Button(MENU), "M", "none"),
@@ -380,14 +407,10 @@ const SLOTS: [Slot; 41] = [
 
 /// Keys larp's `controls.ini` has that this layer does not read: ignored
 /// like any unknown key, but said to be larp's.
-const LARP_ONLY: [&str; 10] = [
+const LARP_ONLY: [&str; 6] = [
     "enabled",
     "right_stick_mouse",
     "rightstickmouse",
-    "walk",
-    "walk_scale",
-    "lmb_melee",
-    "ads_sensitivity",
     "stick_drag_range",
     "left_stick_drag",
     "right_stick_drag",
@@ -426,6 +449,16 @@ pub(super) struct Controls {
     /// driving is off, the move up / down keys also press the right / left
     /// triggers, as the fixed table does.
     pub(super) keys_drive: bool,
+    /// The left stick's length while `walk` is held (`walk_scale`, 0.1 to
+    /// 0.95; `VICTORY_WALK_SCALE` wins over the file).
+    pub(super) walk_scale: f32,
+    /// On foot and holding no weapon, the left button also presses X
+    /// (`lmb_melee`; `VICTORY_LMB_MELEE` wins over the file).
+    pub(super) lmb_melee: bool,
+    /// The mouse look multiplier while a weapon is aimed on foot
+    /// (`ads_sensitivity`, 0.1 to 2.0; `VICTORY_ADS_SENS` wins over the
+    /// file).
+    pub(super) ads_sensitivity: f32,
 }
 
 impl Default for Controls {
@@ -472,6 +505,41 @@ fn flag(value: &str) -> Option<bool> {
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+/// A finite number.
+fn number(value: &str) -> Option<f32> {
+    value.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+/// `walk_scale` clamped as larp clamps it.
+fn walk_scale(v: f32) -> f32 {
+    v.clamp(WALK_SCALES.0, WALK_SCALES.1)
+}
+
+/// `ads_sensitivity` clamped as larp clamps it.
+fn ads_sensitivity(v: f32) -> f32 {
+    v.clamp(ADS_SENS.0, ADS_SENS.1)
+}
+
+/// The left stick shortened to `scale`, its direction kept (larp's
+/// `walk_stick`); at rest it stays at rest.
+fn walk_stick(x: f32, y: f32, scale: f32) -> (f32, f32) {
+    let len = x.hypot(y);
+    if len <= 0.001 {
+        return (x, y);
+    }
+    (x / len * scale, y / len * scale)
+}
+
+/// Whether the pad aims a weapon on foot: the seat read says on foot, no
+/// wheel or menu may be up, a weapon is known to be held, and the left
+/// trigger is down (larp's `ARMED_AIMING`).
+fn armed_aiming(at: Situation, pad: &PadState) -> bool {
+    at.seat == Some(Seat::None)
+        && !at.wheel_open
+        && at.unarmed == Some(false)
+        && pad.left_trigger > 0.5
 }
 
 /// A list of keys (`F, E`), or `none` / `unbound` for none: the keys and
@@ -672,6 +740,9 @@ impl Controls {
             keyboard_driving: profile == Profile::Classic,
             auto_center: AutoCenter::On,
             keys_drive: false,
+            walk_scale: DEFAULT_WALK_SCALE,
+            lmb_melee: false,
+            ads_sensitivity: 1.0,
         }
     }
 
@@ -737,9 +808,17 @@ impl Controls {
                         "line {n}: sensitivity `{value}` is not a number from {MIN_SENS} to {MAX_SENS}; skipped"
                     )),
                 },
-                "invert_y" | "wheel_invert" | "keyboard_driving" => match flag(value) {
+                "walk_scale" | "ads_sensitivity" => match number(value) {
+                    Some(v) if lower == "walk_scale" => controls.walk_scale = walk_scale(v),
+                    Some(v) => controls.ads_sensitivity = ads_sensitivity(v),
+                    None => skipped.push(format!(
+                        "line {n}: {key} `{value}` is not a number; skipped"
+                    )),
+                },
+                "invert_y" | "wheel_invert" | "keyboard_driving" | "lmb_melee" => match flag(value) {
                     Some(on) if lower == "invert_y" => controls.invert_y = on,
                     Some(on) if lower == "wheel_invert" => controls.wheel_invert = on,
+                    Some(on) if lower == "lmb_melee" => controls.lmb_melee = on,
                     Some(on) => controls.keyboard_driving = on,
                     None => skipped.push(format!("line {n}: {key} `{value}` is not 0 or 1; skipped")),
                 },
@@ -799,6 +878,33 @@ impl Controls {
                 .iter()
                 .zip(&self.keys)
                 .any(|(s, keys)| s.target.seat_only() && s.target.acts(at) && keys.contains(&key))
+    }
+
+    /// Whether the weapon the player holds is wanted (`lmb_melee` or an
+    /// `ads_sensitivity` other than 1): only then is it read.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn weapon_read(&self) -> bool {
+        self.lmb_melee || self.ads_sensitivity != 1.0
+    }
+
+    /// The mouse look multiplier now: `sensitivity`, times
+    /// `ads_sensitivity` while the stand-in pad last aimed a weapon on foot
+    /// (for the stick and the 1:1 camera hook).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn look_sensitivity(&self) -> f32 {
+        if ARMED_AIMING.load(Ordering::Relaxed) {
+            (self.sensitivity * self.ads_sensitivity).max(0.01)
+        } else {
+            self.sensitivity
+        }
+    }
+
+    /// Notes whether `pad`, made where the player is (`at`), aims a weapon
+    /// on foot, for [`Controls::look_sensitivity`]; never with
+    /// `ads_sensitivity` at 1.
+    pub(super) fn note_aiming(&self, at: Situation, pad: &PadState) {
+        let on = self.ads_sensitivity != 1.0 && armed_aiming(at, pad);
+        ARMED_AIMING.store(on, Ordering::Relaxed);
     }
 
     /// Whether some pilot's-seat key is bound (Classic PC binds them): only
@@ -914,6 +1020,17 @@ impl Controls {
             })
             .filter(|(_, bound)| bound.iter().any(|&k| down(k)))
             .fold(0, |all, (bit, _)| all | bit);
+        // `lmb_melee`: on foot, holding no weapon (as last read), the left
+        // button also punches (X); with the weapon unknown, nothing (larp's
+        // `apply_lmb_melee`).
+        if self.lmb_melee
+            && at.seat == Some(Seat::None)
+            && !at.wheel_open
+            && mb & MB_LEFT != 0
+            && at.unarmed == Some(true)
+        {
+            buttons |= X;
+        }
         // larp's fixed extras: the digits 1-4 are the D-pad.
         for (digit, bit) in [(b'1', UP), (b'2', DOWN), (b'3', LEFT), (b'4', RIGHT)] {
             if place_of(digit).is_some_and(|scan| down(Key::Place(scan))) {
@@ -1011,6 +1128,11 @@ impl Controls {
             left_trigger = left_trigger.max(brake);
             right_trigger = right_trigger.max(gas);
         }
+        // `walk` held, out of the driver's and the pilot's seats: the left
+        // stick shortened, its direction kept.
+        if !seated.driving && !seated.flying && any(Target::Walk) {
+            (left_x, left_y) = walk_stick(left_x, left_y, self.walk_scale);
+        }
         // The mouse turns the right stick; while it rests, I / J / K / L
         // (by place) still do, as without the layer.
         let (right_x, right_y) = if mouse.look_x != 0.0 || mouse.look_y != 0.0 {
@@ -1040,7 +1162,7 @@ impl Controls {
                 .join("+")
         };
         format!(
-            "profile {:?}, sensitivity {}, invert_y {}, wheel_invert {}, keyboard_driving {}, vehicle_auto_center {}, flight keys {}, keys_drive {}, sprint [{}], jump [{}], aim [{}], shoot [{}]",
+            "profile {:?}, sensitivity {}, invert_y {}, wheel_invert {}, keyboard_driving {}, vehicle_auto_center {}, flight keys {}, keys_drive {}, walk [{}] at {}, lmb_melee {}, ads_sensitivity {}, sprint [{}], jump [{}], aim [{}], shoot [{}]",
             self.profile,
             self.sensitivity,
             self.invert_y,
@@ -1049,6 +1171,10 @@ impl Controls {
             self.auto_center.name(),
             self.flight_keys(),
             self.keys_drive,
+            names("walk"),
+            self.walk_scale,
+            self.lmb_melee,
+            self.ads_sensitivity,
             names("sprint"),
             names("jump"),
             names("aim_key"),
@@ -1072,9 +1198,10 @@ fn path() -> Option<std::path::PathBuf> {
 }
 
 /// The file's controls, logged; Classic PC when there is none. The mouse
-/// look options of `VICTORY_MOUSE_SENS` and `VICTORY_MOUSE_INVERT_Y`, and
-/// `VICTORY_KEYBOARD_DRIVING` and `VICTORY_VEHICLE_AUTO_CENTER`, win over the
-/// file's; `VICTORY_KEYS_DRIVE` is read too.
+/// look options of `VICTORY_MOUSE_SENS` and `VICTORY_MOUSE_INVERT_Y`,
+/// `VICTORY_KEYBOARD_DRIVING`, `VICTORY_VEHICLE_AUTO_CENTER`,
+/// `VICTORY_WALK_SCALE`, `VICTORY_LMB_MELEE` and `VICTORY_ADS_SENS` win over
+/// the file's; `VICTORY_KEYS_DRIVE` is read too.
 fn load() -> Controls {
     let mut controls = match path() {
         None => {
@@ -1134,6 +1261,24 @@ fn load() -> Controls {
                 value = %v,
                 "VICTORY_VEHICLE_AUTO_CENTER is not 1, 0 or auto; ignored"
             ),
+        }
+    }
+    if let Ok(v) = std::env::var("VICTORY_WALK_SCALE") {
+        match number(&v) {
+            Some(s) => controls.walk_scale = walk_scale(s),
+            None => tracing::warn!(value = %v, "VICTORY_WALK_SCALE is not a number; ignored"),
+        }
+    }
+    if let Ok(v) = std::env::var("VICTORY_LMB_MELEE") {
+        match flag(v.trim()) {
+            Some(on) => controls.lmb_melee = on,
+            None => tracing::warn!(value = %v, "VICTORY_LMB_MELEE is not 0 or 1; ignored"),
+        }
+    }
+    if let Ok(v) = std::env::var("VICTORY_ADS_SENS") {
+        match number(&v) {
+            Some(s) => controls.ads_sensitivity = ads_sensitivity(s),
+            None => tracing::warn!(value = %v, "VICTORY_ADS_SENS is not a number; ignored"),
         }
     }
     controls.keys_drive = super::drive_keys();
@@ -1331,7 +1476,7 @@ mod tests {
         assert!(parsed.skipped.is_empty(), "{:?}", parsed.skipped);
         assert_eq!(parsed.controls, Controls::default());
         // Every larp-only key is said to be larp's, none is unknown.
-        assert_eq!(parsed.ignored.len(), 4, "{:?}", parsed.ignored);
+        assert_eq!(parsed.ignored.len(), 3, "{:?}", parsed.ignored);
         assert!(
             parsed.ignored.iter().all(|l| l.contains("larp's alone")),
             "{:?}",
@@ -1671,6 +1816,89 @@ mod tests {
         assert_eq!(bad.skipped.len(), 2, "{:?}", bad.skipped);
         assert_eq!(bad.ignored.len(), 1, "{:?}", bad.ignored);
         assert_eq!(bad.controls, Controls::default());
+    }
+
+    #[test]
+    fn walk_lmb_melee_and_the_aiming_sensitivity() {
+        let parsed = Controls::parse("walk_scale = 0.5\nlmb_melee = 1\nads_sensitivity = 0.5\n");
+        assert!(
+            parsed.skipped.is_empty() && parsed.ignored.is_empty(),
+            "{parsed:?}"
+        );
+        let c = parsed.controls;
+        assert_eq!(
+            (c.walk_scale, c.lmb_melee, c.ads_sensitivity),
+            (0.5, true, 0.5)
+        );
+        assert!(c.weapon_read());
+        // Classic PC: G held walks, the stick shortened, its direction kept.
+        let walk = pad(&c, &[key(b'W', 0x11), key(b'D', 0x20), key(b'G', 0x22)]);
+        let half = 0.5 / 2f32.sqrt();
+        assert!(
+            (walk.left_x - half).abs() < 1e-6 && (walk.left_y - half).abs() < 1e-6,
+            "{walk:?}"
+        );
+        assert_eq!(pad(&c, &[key(b'G', 0x22)]), PadState::default());
+        // At the wheel G is the horn; the walk key does not shorten driving.
+        let driving = c.pad_at(&[key(b'G', 0x22)], Mouse::default(), seated(Seat::Driver));
+        assert_eq!(driving.buttons, LEFT_STICK);
+        // The left button punches (X) on foot only when no weapon is known
+        // to be held, and still shoots (RT).
+        let lmb = Mouse {
+            buttons: MB_LEFT,
+            ..Default::default()
+        };
+        let on_foot = |unarmed| Situation {
+            unarmed,
+            ..seated(Seat::None)
+        };
+        let punch = c.pad_at(&[], lmb, on_foot(Some(true)));
+        assert_eq!((punch.buttons, punch.right_trigger), (X, 1.0));
+        assert_eq!(c.pad_at(&[], lmb, on_foot(Some(false))).buttons, 0);
+        assert_eq!(c.pad_at(&[], lmb, on_foot(None)).buttons, 0);
+        assert_eq!(c.pad_at(&[], lmb, seated(Seat::Driver)).buttons & X, 0);
+        assert_eq!(
+            Controls::default()
+                .pad_at(&[], lmb, on_foot(Some(true)))
+                .buttons,
+            0
+        );
+        // Aiming: on foot, a weapon held, the left trigger down, no wheel.
+        let rmb = Mouse {
+            buttons: MB_RIGHT,
+            ..Default::default()
+        };
+        let aim = c.pad_at(&[], rmb, on_foot(Some(false)));
+        assert!(armed_aiming(on_foot(Some(false)), &aim));
+        assert!(!armed_aiming(on_foot(Some(true)), &aim));
+        assert!(!armed_aiming(on_foot(None), &aim));
+        assert!(!armed_aiming(
+            Situation {
+                wheel_open: true,
+                ..on_foot(Some(false))
+            },
+            &aim
+        ));
+        assert!(!armed_aiming(on_foot(Some(false)), &PadState::default()));
+        c.note_aiming(on_foot(Some(false)), &aim);
+        assert_eq!(c.look_sensitivity(), 0.5);
+        // `ads_sensitivity` at 1: never noted.
+        Controls::default().note_aiming(on_foot(Some(false)), &aim);
+        assert_eq!(c.look_sensitivity(), 1.0);
+        // Clamped as larp clamps them; `walk = none` unbinds G.
+        let clamped = Controls::parse(
+            "walk_scale = 2\nads_sensitivity = 0\nlmb_melee = maybe\nwalk = none\n",
+        );
+        assert_eq!(clamped.skipped.len(), 1, "{:?}", clamped.skipped);
+        let c = clamped.controls;
+        assert_eq!(
+            (c.walk_scale, c.ads_sensitivity, c.lmb_melee),
+            (0.95, 0.1, false)
+        );
+        assert_eq!(pad(&c, &[key(b'W', 0x11), key(b'G', 0x22)]).left_y, 1.0);
+        // Modern PC binds no walk key; nothing asks for the weapon.
+        assert!(Controls::of(Profile::Modern).slot_keys("walk").is_empty());
+        assert!(!Controls::default().weapon_read());
     }
 
     #[test]
