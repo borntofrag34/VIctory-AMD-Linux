@@ -20,6 +20,17 @@ const LONGEST: Duration = Duration::from_secs(180);
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
+/// How often the running count is said.
+const SAY_EVERY: Duration = Duration::from_secs(2);
+
+/// The running count's line: how many of how many, how long it took so far
+/// and, from the pace so far, how long the rest will.
+fn count_line(count: usize, of: usize, crashed: usize, seconds: f64) -> String {
+    let percent = (count * 100).checked_div(of).unwrap_or(100);
+    let left = if count == 0 { 0.0 } else { seconds * (of.saturating_sub(count)) as f64 / count as f64 };
+    let bad = if crashed == 0 { String::new() } else { format!(", {crashed} ended their process") };
+    format!("pipelines {count} / {of} ({percent} %), {seconds:.0} s, about {left:.0} s left{bad}")
+}
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
@@ -69,6 +80,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         all.len()
     );
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    // The running count: a line every two seconds, and at the last one.
+    let said = Mutex::new(Instant::now());
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
@@ -84,11 +97,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             let mut state = lock(&state);
             state.0.push(ms);
             state.1 += usize::from(!there);
-            let count = state.0.len();
-            if count.is_multiple_of(1000) {
-                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
-            }
+            let (count, crashed) = (state.0.len(), state.2);
             drop(state);
+            let mut said = lock(&said);
+            if said.elapsed() >= SAY_EVERY || count == all.len() {
+                *said = Instant::now();
+                println!("{}", count_line(count, all.len(), crashed, began.elapsed().as_secs_f64()));
+            }
+            drop(said);
             let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
         },
         |n, why| {
@@ -268,6 +284,16 @@ mod tests {
             .stdout(stdout)
             .stderr(Stdio::null())
             .spawn()?)
+    }
+
+    #[test]
+    fn the_count_line_says_how_far_and_how_long() {
+        assert_eq!(count_line(0, 0, 0, 0.0), "pipelines 0 / 0 (100 %), 0 s, about 0 s left");
+        assert_eq!(count_line(21000, 84000, 0, 60.0), "pipelines 21000 / 84000 (25 %), 60 s, about 180 s left");
+        assert_eq!(
+            count_line(84000, 84000, 2, 300.4),
+            "pipelines 84000 / 84000 (100 %), 300 s, about 0 s left, 2 ended their process"
+        );
     }
 
     #[test]

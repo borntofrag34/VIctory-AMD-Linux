@@ -5323,8 +5323,10 @@ pub(crate) mod awake;
 mod card_steps;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
+mod count;
 mod pace;
 mod panel;
+mod dots;
 pub(crate) mod place;
 pub(crate) use place::fill_placed_source;
 pub(crate) mod rec;
@@ -11703,6 +11705,8 @@ struct Presenter {
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
     panel: panel::Panel,
+    /// The pipelines' count at the top of the picture ([`count`]).
+    count: count::Count,
     /// Presents shown at an even pace ([`pace`]).
     pace: pace::Pace,
 }
@@ -12428,6 +12432,7 @@ impl Host {
                 crate::popwatch::take(&self.device, list, texture)
             };
             p.panel.draw(self, copy, &back, (width, height), format);
+            p.count.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -12552,6 +12557,7 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
+                count: count::Count::default(),
                 pace: pace::Pace::default(),
             })
         }

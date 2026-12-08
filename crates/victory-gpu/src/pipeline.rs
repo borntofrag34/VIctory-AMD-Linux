@@ -821,6 +821,8 @@ mod library;
 #[cfg(windows)]
 mod make;
 pub(crate) use make::on_wine;
+#[cfg(windows)]
+pub(crate) use make::progress as pipelines_progress;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.

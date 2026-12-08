@@ -3784,6 +3784,123 @@ ReVictory-RDNA3 f4643bdc with its follow-up 7fa3d9b9 (larp generation, re-done b
 
 Merged as neutral (the mechanism acts, no cost, clean picture, `=0` kept). `VICTORY_SKIP_EMPTY_LISTS=0` sends every list.
 
+### Every pipeline made ahead, and a count on the picture (2026-12-08)
+
+The title creates some 84,000 pipelines while it loads and draws with a few thousand of
+them. A run makes the host pipelines of those earlier runs drew with during loading
+(`early-pipelines.txt`), and any other at the first draw that wants it: a place never seen
+stutters, and the first run after a change of the translator or of the driver compiles a
+world's pipelines at the world's first frames. lobomfz/VIctory-xmem (f31bd1a5db) makes all
+of them once, outside a run (`./run.sh warm`: 94,196 pipelines); iceboerg00/larp-amd
+(122dec1db7) loads them at every start behind a count on the picture, and holds the title's
+input until it is through. Here:
+
+- **The book is kept** (`VICTORY_PIPELINE_BOOK=1`, now in `scripts/play.sh`): every
+  pipeline the title creates is written down beside the pipeline library
+  (`known-pipelines.bin` 50 MB, `known-shaders.bin` 199 MB after one start: 83,561
+  pipelines), on a thread of its own. On the frame: nothing measurable (the boat save with it, run pipe-book1: cafe 36.8 fps, interview 45.6, boat 33.5; without, runs
+  cmp-k1/k3/k4-keep: 36.8 to 37.0, 44.6 to 44.8, 33.0 to 33.2).
+- **`scripts/play.sh --warm`** (and `play-1080p.sh --warm`, `play-lab.sh --warm`): no run;
+  `victory warm` makes the host pipeline of every pipeline in the book, in processes of their
+  own (a compiler that crashes or hangs costs one pipeline, named in `warm-bad.txt`), with the
+  settings a run of the same line would have, which are part of what a pipeline is made from.
+  A line every two seconds says how far it is: `pipelines 21000 / 84000 (25 %), 60 s, about
+  180 s left`. It goes on where it was stopped. `WARM_ARGS="--used"`: only those earlier
+  runs drew with; `"--jobs 8"`; `"--again"`.
+- **Mesa's cache in a folder of the title's own** (`MESA_SHADER_CACHE_DIR`,
+  `~/Games/victory-cache/mesa`, `MESA_SHADER_CACHE_MAX_SIZE=16G`; set by `play.sh` unless
+  the environment names one). What the warm makes is kept by the driver, in Mesa's cache on
+  disk; in `~/.cache/mesa_shader_cache` that is 1 GB shared with every program that draws,
+  and whoever writes past it throws the oldest entries out. After the warm of all 83,561: 1.3 GB in
+  107,920 files (1.1 GB before, the old folder at its limit). The folder begins as a
+  copy of the old one, so that the first run from it is not a cold one.
+- **A count on the picture** (`crates/victory-gpu/src/host/count.rs`): while 32 pipelines or
+  more wait at once, a small box at the top of the picture, in its middle, says `PIPELINES
+  830 / 1024` over a bar, and goes a second and a half after the last one. It does not depend
+  on `VICTORY_PANEL`; `VICTORY_PIPELINE_COUNT=0`: never shown. The title is not held, and
+  neither is its input (larp-amd's hold swallowed the scripted presses of its runs here for 13
+  to 90 s). With nothing waiting a frame costs one load of a counter.
+
+The warm, 16 processes, RX 7900 GRE, Mesa 26.3.1, the settings of the runs below:
+
+| | time | each, ms: median / p90 / p99 / most | sum |
+|---|---|---|---|
+| first time, 83,561 pipelines (8,000 then 75,561) | 12 s + 132 s | 1.6 / 45.2 / 234.2 / 7,916 | 1,586 s |
+| again (`--again`) | 67 s | 1.4 / 8.5 / 104.8 / 285 | 470 s |
+
+None without a host pipeline, none ended its process. The second time Mesa's cache did not grow
+by a file: what the first made is found, not compiled again (the 7.9 s one comes back in
+0.3 s at most).
+
+**All of them at every start (`VICTORY_EARLY_ALL=1`): a switch, not the default.** With
+everything warmed, runs by turns (pipe-base1/all1/base2/all2 on the boat save, 215 s;
+pipe-pbase1/pall1/pbase2/pall2 at the car park, 110 s; 4K from 1440p, FSR 3.1.6 quality, the
+title's own detail, the frame limit lifted):
+
+| | early list (default) | `VICTORY_EARLY_ALL=1` |
+|---|---|---|
+| pipelines loaded during loading | 4,263 to 4,315 | 84,230 |
+| the last of them, after the first present | 16 s | 16 s (24 s the first time, below) |
+| the world's first frame, boat / car park | 32, 32 s / 27, 27 s | 31, 32 s / 27, 27 s |
+| cafe, fps (p90 low) | 37.7 (31.1), 37.6 (30.9) | 37.0 (29.9), 37.8 (31.6) |
+| interview | 45.8 (40.2), 45.8 (41.4) | 45.8 (40.7), 45.8 (41.2) |
+| pool | 21.8 (15.1), 12.3 (6.8) | 24.8 (19.4), 23.3 (17.5) |
+| boat | 33.5 (28.9), 32.5 (27.9) | 33.7 (29.0), 34.1 (29.6) |
+| car park | 38.3 (32.7), 38.0 (32.3) | 38.2 (31.8), 37.4 (31.9) |
+| frames over 50 ms, the world's first 60 s, boat / car park | 5, 5 / 8, 7 | 10, 8 / 11, 4 |
+| draws left out for a pipeline not made | none but the ray-tracing builder's, off | the same |
+| process memory at its peak, boat / car park | 20.5, 19.8 / 17.5, 17.9 GB | 23.3, 22.9 / 19.0, 19.1 GB |
+| card memory at its peak, boat / car park | 14.3, 14.5 / 13.2, 13.3 GB | 14.2, 14.2 / 13.5, 13.5 GB |
+
+Nothing on the frame, the start as long, and 1.2 to 3.1 GB more of the PC's memory for
+80,000 pipelines these scenes never draw with: the early list already holds what a place
+seen before needs, and the warm makes a pipeline met for the first time a matter of
+milliseconds. (The pool's 12.3 is a run of its low kind, as cmp-g1-budget's 11.6: two runs a
+side do not tell the pool's two kinds apart, and no gain is claimed there.) The first of
+these runs made 71,159 host pipelines the library did not hold yet, out of the driver's
+cache, in 24 s of loading with no fault: unwarmed, the same switch once ended the title
+inside the driver's compiler (`pipeline/known.rs`). With the switch the count on the picture
+says `29351 / 60568` at the title's first frames and `15261 / 23356` under the loading
+picture, and is gone before the world.
+
+Not checked: a place never drawn before (an empty early list beside a warmed driver cache),
+where `VICTORY_EARLY_ALL=1` could spare the first draw's wait: runs prepared, not made; the
+warm with `play-1080p.sh`'s own settings (those above are `play-lab.sh`'s; another upscaler
+or detail setting may be other pipelines, to warm once more); a change of the driver, which
+empties Mesa's cache and makes the first warm a first time again; how large Mesa's folder
+grows over weeks of play (16 GB allowed, 1.3 used); the count on a picture other than
+3840x2160; play by hand.
+### Idle copies given back: `VICTORY_KEEP_FREED=0` in the play line (2026-12-08)
+
+Asked after the comparison with other builds at a 4K output (3840x2160 from 2560x1440, FSR 3.1.6 quality, the title's own detail, ray tracing off): our process showed 17.6-19.8 GB resident, xmem's 4.4, larp-amd's 7.9, and our pool scene of the boat save ran at 12-16 fps in two runs.
+
+**What the 20 GB are** (`/proc/<pid>/smaps` summed by kind of mapping, every 5 s through a boat run):
+- 10-14 GB are the title's page pool, Wine's shared memory. The pool is 6,236 MB; it is mapped twice (the title's views, and our own whole view of the section, `Section::kept`), and the kernel counts a page once for each mapping: about 6.5 GB of pages. The memory map line says the same (12,472 MB mapped, where run 1073 of 2026-12-06 had 6,236).
+- 6-7 GB are private: about 3 GB of the title's heaps, 3 GB below 4 GB, 0.9 GB elsewhere. larp-amd's process has as much (6.9 GB).
+- The resident set is a poor measure across builds: memory lent to the card's driver is in no process's count. xmem's 4.4 GB leave out 9.6 GB of it (its unified memory puts the title's graphics memory there). What the PC loses in a boat run (`MemAvailable` before the launch minus its lowest): ours 19-22 GB, xmem about 14, larp-amd about 10.
+
+**What grows.** The host copies of windows of title memory outside buffers (`shared_buffer`: the PC's memory, the card's driver's): 9.5 GB at the interview, 12.9-16.7 GB at the pool, over 6.2-7.5 GB of title memory. 4,096 MB of them are in the card's memory (`VICTORY_WINDOWS_BAR_MB`), the rest in the PC's. With `VICTORY_KEEP_FREED` (on since 2026-11-25) a window nothing uses stays five minutes while 12 GiB are free, so in a run of a few minutes none goes. At the pool the driver's memory passes 13 GB and the kernel swaps the game out (zram): 2.6-3.4 GB of the process in a minute in the runs that collapsed.
+
+**Measured, boat save at the 4K output, by turns, four runs a side** (fps / p90 low by scene, scenes lined up by the films' cuts):
+
+| | Pool | Boat | Swapped out (peak) | Driver's memory at the end |
+|---|---|---|---|---|
+| Kept (default) | 22.3 / 16.3, 12.3 / 6.2, 23.9 / 19.0, 21.8 / 15.4 | 32.9, 31.4, 33.0, 32.9 | 0, 2.6 GB, 0, 1.1 GB | 10.8-14.6 GB |
+| `VICTORY_KEEP_FREED=0` | 24.0 / 18.3, 24.2 / 18.9, 23.6 / 17.7, 23.5 / 19.4 | 33.1, 33.0, 33.2, 33.2 | 0 | 4.8-5.3 GB |
+
+- The café (37 fps) and the interview (45) are the same on both sides. The peak of what the PC loses is the same too (about 20 GB at the pool): the windows in use at once are what they are.
+- Car park, same output, two runs a side: 39.7 and 38.0 fps kept, 38.2 and 39.0 given back (p90 low 32-33 on both sides); the PC loses 17.7 and 16.9 GB kept, 14.7 and 14.2 given back.
+- `play-1080p.sh`'s own settings (1920x1080, the driver's FSR, reduced detail), boat save, runs 1238-1240: pool 31.6 fps kept, 33.9 and 34.2 given back; café 65.8 / 66.2, 65.9; interview 95.1 / 96.2, 96.5; boat 55.2 / 56.0, 56.2. The process holds 10.7 GiB of the driver's memory kept, 3.7 and 3.8 given back.
+- Pictures: eight shots of the films at 4K and three captured frames at 1080p look the same on both sides.
+
+**The safety it gives up.** The keeping was added after two lost devices of 2026-11-25, on Windows: a shader read memory given back seconds before, a page fault there. Here, with it off: no lost device, no line of the card in the kernel's log (no GPUVM fault, no timeout) in 4 boat runs and 2 car park runs at 4K, 2 boat runs at 1080p, and one boat run of 8 minutes (the driver's memory 10.2 GB at the pool, then 5.1 GB to the end; 43 fps in its last three minutes). That is about 35 minutes of two saves, not a proof. `VICTORY_KEEP_FREED=0` goes into `scripts/play-1080p.sh` (and so `play-lab.sh`); the code's default and Windows are as before. `VICTORY_KEEP_FREED=1` as a KEY=VALUE keeps them. It also lets empty texture blocks and scratch chunks go sooner (`pool.rs`, `host.rs`), which these runs include.
+
+**Tried and left:**
+- `VICTORY_WINDOW_BUDGET_MB=2048` (idle windows capped, the rest kept), three runs: pool 11.6, 22.9, 23.5 fps, swap in two of them (1.2 and 0.4 GB). The first of the three overlapped another session's disk work.
+- `VICTORY_WINDOW_KB=1024`, and `VICTORY_WINDOW_KB=256 VICTORY_WINDOW_TAILS=1`, one run each: the windows shrink (11.1 and 6.9 GB at the end against 12.9) but the driver's memory does not (12.5 and 12.2 GB), and the pool gains nothing (22.4 / 17.7 and 21.2 / 14.9).
+- **Windows over the same memory.** With the debug line of each window made (`VICTORY_LOG=victory_gpu::shadow=debug,info`): 2,648 windows, 13,208 MB, over 6,164 MB of title memory: 1,180 of one 4 MiB cell (4,720 MB), 654 of two cells (5,232 MB), 814 bridges over a cell's line for root views (3,256 MB). A cell lies under up to five windows; held once each, the 1,670 cells touched are 6,680 MB. Simulated on that list: an ask taking an earlier window that holds its bytes saves 5-15 %, because the longer windows mostly come after the shorter ones. Halving it needs windows that grow or are merged, with the slots and lists that hold the shorter ones brought along. Not done.
+- Not looked for: which commit mapped the page pool a second time, and why our pool scene stays at 24 fps at this output without any swap (xmem 28, larp-amd 37).
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
