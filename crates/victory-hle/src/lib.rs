@@ -31,6 +31,11 @@ pub use modules::gameinput::vehicle;
 /// (`VICTORY_KBM_GTA=1`; `VICTORY_MAP_MOUSE=0` off), for the launcher to place.
 #[cfg(windows)]
 pub use modules::gameinput::mapmouse;
+/// Keyboard key caps in place of the title's Xbox button pictures for the
+/// keyboard-and-mouse layer (`VICTORY_KBM_GTA=1`; `VICTORY_PROMPTS`), for the
+/// launcher to place.
+#[cfg(windows)]
+pub use modules::gameinput::prompts;
 mod registry;
 pub mod runtime;
 

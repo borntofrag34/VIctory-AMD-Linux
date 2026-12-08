@@ -50,6 +50,9 @@ pub mod vehicle;
 /// The mouse on the title's world map (`VICTORY_MAP_MOUSE`).
 #[cfg(windows)]
 pub mod mapmouse;
+/// Key caps in the title's button prompts (`VICTORY_PROMPTS`).
+#[cfg(windows)]
+pub mod prompts;
 #[cfg(windows)]
 use mapmouse::{open as map_open, pressed as map_pressed};
 

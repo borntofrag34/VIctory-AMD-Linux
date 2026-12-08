@@ -337,6 +337,13 @@ pub fn run(
         // The retail build and each hooked site's bytes only.
         // SAFETY: as above.
         unsafe { victory_hle::mapmouse::install_if_asked(image.base(), size, retail) };
+        // Key caps from controls.ini in place of the title's Xbox button
+        // pictures (with VICTORY_KBM_GTA=1; VICTORY_PROMPTS=auto|keyboard|
+        // xbox): the UI runtime's movie address pointer answers the icon
+        // movie with a redrawn copy. The retail build and the sites' bytes
+        // only.
+        // SAFETY: as above.
+        unsafe { victory_hle::prompts::install_if_asked(image.base(), size, retail) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

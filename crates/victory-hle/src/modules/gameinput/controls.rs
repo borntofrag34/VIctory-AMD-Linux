@@ -89,6 +89,37 @@ pub(super) enum Key {
     Mouse(u32),
 }
 
+/// A control of the pad, as the title's button prompts picture them
+/// ([`Controls::prompt_keys`], `prompts`).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PadControl {
+    A,
+    B,
+    X,
+    Y,
+    LeftShoulder,
+    RightShoulder,
+    LeftTrigger,
+    RightTrigger,
+    LeftStick,
+    RightStick,
+    Menu,
+    View,
+    Up,
+    Down,
+    Left,
+    Right,
+    LeftStickUp,
+    LeftStickDown,
+    LeftStickLeft,
+    LeftStickRight,
+    RightStickUp,
+    RightStickDown,
+    RightStickLeft,
+    RightStickRight,
+}
+
 /// What a binding presses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
@@ -476,6 +507,23 @@ fn place_of(c: u8) -> Option<u32> {
         .find_map(|(row, first)| row.iter().position(|&k| k == c).map(|at| first + at as u32))
 }
 
+/// The letter or digit at a scan code's place on a US QWERTY keyboard
+/// ([`place_of`] backwards).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn letter_at(scan: u32) -> Option<u8> {
+    (b'0'..=b'9')
+        .chain(b'A'..=b'Z')
+        .find(|&c| place_of(c) == Some(scan))
+}
+
+/// Adds `key` to `keys` unless it is there.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn push_new(keys: &mut Vec<Key>, key: Key) {
+    if !keys.contains(&key) {
+        keys.push(key);
+    }
+}
+
 /// A key's name as larp's `parse_vk` reads it (letters and digits by place,
 /// see the module).
 pub(super) fn parse_key(name: &str) -> Option<Key> {
@@ -767,6 +815,72 @@ impl Controls {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn menu_held(&self, down: impl Fn(Key) -> bool) -> bool {
         self.keys_for(Target::Button(MENU)).any(down)
+    }
+
+    /// The keys and mouse buttons that press each pad control on foot, first
+    /// choice first, for the button prompts' key caps (larp's `bound_keys`):
+    /// the bindings in [`SLOTS`]' order (a control's named action before its
+    /// other keys), the digits 1-4 after the D-pad's keys, a mouse button no
+    /// binding names after the keys of the control it presses (middle the
+    /// right stick's press, the side buttons the shoulders), and the right /
+    /// left button before the shoot / aim keys. The wheel, the seats' own
+    /// keys and the right stick's directions (the mouse) name nothing.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn prompt_keys(&self) -> Vec<(PadControl, Vec<Key>)> {
+        use PadControl as C;
+        let free = |bit: u32| !self.claimed(bit, Seated::default());
+        let of = |target: Target| {
+            let mut keys = Vec::new();
+            for key in self.keys_for(target) {
+                push_new(&mut keys, key);
+            }
+            keys
+        };
+        let then_mouse = |mut keys: Vec<Key>, bit: u32| {
+            if free(bit) {
+                push_new(&mut keys, Key::Mouse(bit));
+            }
+            keys
+        };
+        let mouse_first = |bit: u32, target: Target| {
+            let mut keys = Vec::new();
+            if free(bit) {
+                keys.push(Key::Mouse(bit));
+            }
+            for key in of(target) {
+                push_new(&mut keys, key);
+            }
+            keys
+        };
+        let then_digit = |mut keys: Vec<Key>, digit: u8| {
+            if let Some(scan) = place_of(digit) {
+                push_new(&mut keys, Key::Place(scan));
+            }
+            keys
+        };
+        let button = |bit: u32| of(Target::Button(bit));
+        vec![
+            (C::A, button(A)),
+            (C::B, button(B)),
+            (C::X, button(X)),
+            (C::Y, button(Y)),
+            (C::Menu, button(MENU)),
+            (C::View, button(VIEW)),
+            (C::Up, then_digit(button(UP), b'1')),
+            (C::Down, then_digit(button(DOWN), b'2')),
+            (C::Left, then_digit(button(LEFT), b'3')),
+            (C::Right, then_digit(button(RIGHT), b'4')),
+            (C::LeftShoulder, then_mouse(button(LEFT_SHOULDER), MB_X1)),
+            (C::RightShoulder, then_mouse(button(RIGHT_SHOULDER), MB_X2)),
+            (C::LeftStick, button(LEFT_STICK)),
+            (C::RightStick, then_mouse(button(RIGHT_STICK), MB_MIDDLE)),
+            (C::LeftTrigger, mouse_first(MB_RIGHT, Target::LeftTrigger)),
+            (C::RightTrigger, mouse_first(MB_LEFT, Target::RightTrigger)),
+            (C::LeftStickUp, of(Target::MoveUp)),
+            (C::LeftStickDown, of(Target::MoveDown)),
+            (C::LeftStickLeft, of(Target::MoveLeft)),
+            (C::LeftStickRight, of(Target::MoveRight)),
+        ]
     }
 
     /// The stand-in pad from the keys and the mouse, on foot.
