@@ -5435,7 +5435,7 @@ pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
 #[cfg(test)]
 mod late_tests {
-    use super::{continues, join_ranges, touches};
+    use super::{Line, continues, join_ranges, remap_written, touches};
 
     /// Copies join only when both ends continue and the whole does not
     /// overlap itself.
