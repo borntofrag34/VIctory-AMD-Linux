@@ -92,6 +92,21 @@ def preset_text(st):
     head = f"{label} : image " if st["preset"] == "auto" else "Image "
     return head + size + ". " + note
 
+# How far the detailed models and the small objects reach, within the lighter details (preset B's
+# VICTORY_LOD_SCALE=0.35 and VICTORY_SMALL_CULL=2.5; the distance is scale * 950 + 50 m, detail.rs).
+DISTANCES = [
+    ("near", "Proche (préréglage B)", "Modèles détaillés jusqu'à 382 m, petits objets coupés "
+     "2,5 fois plus tôt : le plus rapide, mais les détails apparaissent tard en voiture."),
+    ("middle", "Moyenne", "Modèles détaillés jusqu'à 620 m, petits objets coupés 1,5 fois plus "
+     "tôt. Non mesuré."),
+    ("title", "Du jeu", "Les distances du jeu (1 000 m, petits objets comme à l'origine) : les "
+     "détails apparaissent plus tôt, quelques images par seconde de moins en ville (non mesuré "
+     "en conduite). Les ombres allégées restent."),
+]
+DISTANCE_SETTINGS = {
+    "middle": ["VICTORY_LOD_SCALE=0.6", "VICTORY_SMALL_CULL=1.5"],
+    "title": ["VICTORY_LOD_SCALE=0", "VICTORY_SMALL_CULL=0"],
+}
 FRAME_RATES = [
     ("60", "60", "Par défaut. Les vidéos d'intro restent à 30, la cadence du jeu."),
     ("30", "30", "La cadence d'origine du jeu."),
@@ -114,7 +129,8 @@ FRAMEGEN_TEXT = ("Une image calculée par FidelityFX d'AMD entre deux images du 
                  "Pour un écran à 120 Hz ou plus. La limite d'images compte celles du jeu "
                  "(60 → 120 affichées) ; celle de MangoHud.conf est levée.")
 DEFAULTS = {
-    "resolution": "1080", "upscaler": "fsr3", "preset": "auto", "detail": True, "framegen": False,
+    "resolution": "1080", "upscaler": "fsr3", "preset": "auto", "detail": True, "distance": "near",
+    "framegen": False,
     "fps": "60", "monitor": "HDMI-1", "windowed": False, "hud": True, "kbm": True,
     "prompts": "keyboard", "cheats": True, "skip_intro": True, "save": "",
     "lab_hud": False, "safe": False, "series_s": False, "radv": True, "build": "diag", "terminal": False,
@@ -259,6 +275,8 @@ def plan(st):
     if not st["detail"]:
         settings += ["VICTORY_SHADOW_CASCADES=0", "VICTORY_LOD_SCALE=0",
                      "VICTORY_LOW_SHADOWS=0", "VICTORY_SMALL_CULL=0"]
+    else:
+        settings += DISTANCE_SETTINGS.get(st["distance"], [])
     interval = {"30": "33.333", "120": "8.333", "0": "0"}.get(st["fps"])
     if interval:
         settings.append(f"VICTORY_FRAME_INTERVAL_MS={interval}")
@@ -364,6 +382,7 @@ class Launcher(Adw.ApplicationWindow):
                     "2 cascades d'ombres, ombres en 1280 px, modèles détaillés jusqu'à 382 m, "
                     "petits objets coupés plus tôt : 58 → 64 fps au parking. Désactivé : les "
                     "détails du jeu.")
+        self.choice(g, "distance", "Distance des détails", DISTANCES)
         self.choice(g, "fps", "Images par seconde", FRAME_RATES)
         self.switch(g, "framegen", "Génération d'images (AMD FidelityFX)", FRAMEGEN_TEXT)
 
@@ -503,6 +522,7 @@ class Launcher(Adw.ApplicationWindow):
         self.rows["framegen"].set_sensitive(not st["series_s"] and st["upscaler"] != "title")
         self.rows["framegen"].set_subtitle(framegen_text(st, self.rates))
         self.rows["prompts"].set_sensitive(st["kbm"])
+        self.rows["distance"].set_sensitive(st["detail"])
         self.rows["lab_hud"].set_sensitive(st["hud"])
         # Each list's line under it: the chosen entry's text (some depend on other choices).
         for key, choices in self.choices.items():
