@@ -1,6 +1,10 @@
 //! The rain collision volume's height range, taken with the view it belongs
-//! to (`VICTORY_RAIN_RANGE`, on by default; `=0` leaves the title's code as
-//! it is; `=watch` only counts, see below). Issue #134 point 3.
+//! to (`VICTORY_RAIN_RANGE`, on by default as at the source; `=0` leaves the
+//! title's code as it is; `=watch` only counts, see below). Issue #134 point
+//! 3: in a drive in rain through town (run1300-i134-town-drive, 2026-12-09)
+//! not one of the build's 19,085 reads came after the phase's range had
+//! moved on; kept on for the places and moments not driven (fast climbs,
+//! flight, rain starting), as it costs nothing.
 //!
 //! In rain the title draws a top-down depth map of the scene around the
 //! camera (the rain collision phase), and `pass_weathering_heightmap_build`
@@ -131,7 +135,7 @@ static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new
 /// 1: on, 2: watch.
 static MODE: AtomicU32 = AtomicU32::new(0);
 
-/// `VICTORY_RAIN_RANGE`: 0 off, 1 on (default), 2 watch.
+/// `VICTORY_RAIN_RANGE`: 0 off, 1 on (default), `watch` counts only.
 fn mode() -> u32 {
     match std::env::var("VICTORY_RAIN_RANGE").map(|v| v.trim().to_ascii_lowercase()) {
         Ok(v) if v == "0" => 0,
@@ -221,7 +225,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, retail: bool) {
     tracing::info!(
         mode = if mode == 1 { "on" } else { "watch" },
         "rain height range: the prepare (+0x200e050) copies the phase's range (+0xf50) with its view; the height \
-         map build's calls (+0x359defd, +0x359df10) {} (VICTORY_RAIN_RANGE=0 turns it off)",
+         map build's calls (+0x359defd, +0x359df10) {} (VICTORY_RAIN_RANGE)",
         if mode == 1 { "read the copy" } else { "are counted only" }
     );
 }

@@ -312,8 +312,9 @@ pub fn run(
         unsafe { victory_loader::range_allocator::apply_asked(image.base(), size) };
         // The rain height map's build reads the range copied with the rain
         // collision phase's view, not what the next tick has made of it
-        // (tyr0nsur/Darner 39f14dad, issue #134; VICTORY_RAIN_RANGE=0 leaves
-        // the title as it is, =watch only counts). The retail build only.
+        // (tyr0nsur/Darner 39f14dad, issue #134): on by default as there;
+        // VICTORY_RAIN_RANGE=0 leaves the title as it is, =watch only counts.
+        // The retail build only.
         // SAFETY: as above.
         unsafe { victory_loader::rain_range::apply_asked(image.base(), size, retail) };
         // The title's asynchronous compute off by its own switch
