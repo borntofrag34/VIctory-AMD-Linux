@@ -1,4 +1,5 @@
 #!/bin/bash
+# The script launcher (scripts/launcher.sh is the same in a window that asks for the choices).
 # The title under Wine, straight into the game: Enter pressed past the title screen (--start:
 # from second 12, the world half a minute after the launch),
 # the title rendering at 1920x1080, and the settings measured fastest on an RX 7900 GRE with a
@@ -234,6 +235,12 @@
 # VICTORY_AMBIENT=constant:0.08 as a KEY=VALUE gives the same faint light everywhere instead,
 # by which people away from lamps can be made out at night.
 #   scripts/play-1080p.sh [play.sh options] [KEY=VALUE ...]
+#   scripts/play-1080p.sh --lab [...]   the PortWatch Lab's settings (docs/lab.md): a 3840x2160
+#                                       output drawn at 2560x1440, FSR on quality, MangoHud's
+#                                       counter at the Lab's fields (LAB_LOG=1: its frame-time log
+#                                       from 60 s, LAB_LOG_SECONDS long, into LAB_LOG_DIR);
+#                                       stops if no FSR DLL is found. Was scripts/play-lab.sh
+#   scripts/play-1080p.sh --dry-run [...]  nothing run: the settings and the command (play.sh)
 # A KEY=VALUE given here wins over these (VICTORY_PORT_CONSTANTS=0, VICTORY_WC_NO_BACK=0 ...).
 # VICTORY_PORT_CBV=1 has shaders of its own in the cache: the first launch with it translates
 # them as it goes and stutters, unless they were made ahead
@@ -248,11 +255,13 @@ here="$(cd "$(dirname "$0")" && pwd)"
 exe="${GAME_EXE:-$HOME/Games/GTA6/game_scarlett_master.exe}"
 
 # play.sh takes its options before the executable and the settings after it.
-options=() settings=() series_s=0
+options=() settings=() series_s=0 lab=0 dry=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --wine) options+=("$1" "${2:-}"); shift ;;
         --series-s) options+=("$1"); series_s=1 ;;
+        --lab) lab=1 ;;
+        --dry-run) options+=("$1"); dry=1 ;;
         --*) options+=("$1") ;;
         *) settings+=("$1") ;;
     esac
@@ -267,6 +276,20 @@ done
 # low 18.1 -> 22.9), cafe 40.8 -> 42.0 (35.0 -> 39.6). VICTORY_RADV_KEEP_CHUNKS=0, in the
 # environment or as a KEY=VALUE: the system's driver; a VK_ICD_FILENAMES or VK_DRIVER_FILES
 # named either way is left alone.
+# --lab: the Lab's 4K from 1440p (a KEY=VALUE after it still wins), and MangoHud's counter with the
+# fields the Lab's report reads (fps, frame time, card, memory); MangoHud's own file left alone.
+if [[ $lab == 1 ]]; then
+    settings=(VICTORY_OUTPUT=3840x2160 VICTORY_FSR_4K=quality VICTORY_UI_PLANE_720=0 "${settings[@]}")
+    mango="fps,frametime,frame_timing,gpu_stats,vram,ram,procmem,cpu_stats,fps_limit=0,position=top-left,font_size=24"
+    if [[ "${LAB_LOG:-0}" == 1 ]]; then
+        logdir="${LAB_LOG_DIR:-$HOME/Games/victory-logs/lab}"
+        [[ $dry == 1 ]] || mkdir -p "$logdir"
+        mango+=",output_folder=$logdir,autostart_log=${LAB_LOG_FROM:-60},log_duration=${LAB_LOG_SECONDS:-600},log_interval=0"
+        echo "MangoHud frame-time log into $logdir from ${LAB_LOG_FROM:-60} s, ${LAB_LOG_SECONDS:-600} s long (scripts/lab-frametimes.sh: the Lab's CSV)"
+    fi
+    export MANGOHUD_CONFIG="$mango"
+fi
+
 radv="${VICTORY_RADV_DIR:-$HOME/.local/share/victory/radv-keep-chunks}/install/share/vulkan/icd.d/radeon_icd.x86_64.json"
 keep="${VICTORY_RADV_KEEP_CHUNKS:-1}" named="${VK_ICD_FILENAMES:-}${VK_DRIVER_FILES:-}"
 for kv in "${settings[@]}"; do
@@ -294,6 +317,10 @@ fi
 # signedbin: FSR 3.1.6 offered; frame generation's beside them); the older folder
 # (~/.local/share/victory/fidelityfx, FSR 3.1.5) stays for the measured runs that name it.
 fx="${FIDELITYFX_DIR:-$HOME/.local/share/victory/fidelityfx-sdk240}"
+if [[ $lab == 1 && ( "$fx" == none || ! -f "$fx/amd_fidelityfx_upscaler_dx12.dll" ) ]]; then
+    echo "--lab: no amd_fidelityfx_upscaler_dx12.dll in $fx: the Lab's settings need FSR on quality" >&2
+    exit 1
+fi
 # FSR 4.1.2: AMD's amdxcffx64.dll of a recent driver (26.11.2: 2.4.0.4541), put beside
 # victory.exe, where Proton's amdxc64.dll looks first; without it the prefix's own (Proton
 # Experimental's, 4.1.1 with its INT8 path for RDNA 3) and VICTORY_FSR_VERSION=4.1.1.
@@ -318,13 +345,18 @@ if [[ "$fx" != none && -f "$fx/amd_fidelityfx_upscaler_dx12.dll" ]]; then
     # what FSR 3 costs on the GRE anyway. VICTORY_FSR_VERSION=4.1.2 (driver) or 4.1.1 (Proton's
     # INT8) as a KEY=VALUE for FSR 4.
     if [[ -z "$version" ]]; then version=3.1.6; fsr+=(VICTORY_FSR_VERSION=3.1.6); fi
-    if [[ -f "$lib" ]]; then
+    if [[ $dry == 1 ]]; then
+        :   # nothing copied or removed
+    elif [[ -f "$lib" ]]; then
         for dir in "$here"/../target/x86_64-pc-windows-msvc/*/; do
             [[ -f "$dir/victory.exe" ]] && ! cmp -s "$lib" "$dir/amdxcffx64.dll" && cp "$lib" "$dir/amdxcffx64.dll" || true
         done
-        echo "FSR ${version:-4.1.2} $preset from $fx and $lib (FIDELITYFX_DIR=none: the title's upscaler)"
     else
         for dir in "$here"/../target/x86_64-pc-windows-msvc/*/; do rm -f "$dir/amdxcffx64.dll" || true; done
+    fi
+    if [[ -f "$lib" ]]; then
+        echo "FSR ${version:-4.1.2} $preset from $fx and $lib (FIDELITYFX_DIR=none: the title's upscaler)"
+    else
         echo "FSR ${version:-4.1.1} $preset from $fx, Proton's (no $lib; FIDELITYFX_DIR=none: the title's upscaler)"
     fi
 elif [[ "$fx" != none ]]; then

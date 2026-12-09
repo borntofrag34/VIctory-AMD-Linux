@@ -1,10 +1,11 @@
-# PortWatch Lab settings (`scripts/play-lab.sh`)
+# PortWatch Lab settings (`scripts/play-1080p.sh --lab`)
 
 Moved here from the README on 2026-12-07.
 
 The [PortWatch Lab](https://portwatch-vi.xyz/lab/) compares builds at one setting:
 a 3840x2160 output rendered at 2560x1440 and upscaled (FSR on Quality), no frame
-generation. `scripts/play-lab.sh` is `play-1080p.sh` at that setting, with
+generation. `scripts/play-1080p.sh --lab` (until 2026-12-09 `scripts/play-lab.sh`, which
+still runs it; "4K (Lab)" in `scripts/launcher.sh`) is `play-1080p.sh` at that setting, with
 MangoHud's counter on screen. The title puts out 3840x2160 itself (the log says
 `render=[2560, 1440] output=[3840, 2160]` at FSR's first dispatch); on a smaller
 monitor the window shows it shrunk, as the driver's supersampling would. No
@@ -12,10 +13,10 @@ gamescope is needed (and one try in a nested gamescope under GNOME ended the
 desktop session).
 
 ```sh
-VICTORY_SCREEN=HDMI-1 scripts/play-lab.sh               # GAME_EXE=<executable>
-LAB_LOG=1 scripts/play-lab.sh                           # also a MangoHud frame-time log from 60 s, 10 minutes long
+VICTORY_SCREEN=HDMI-1 scripts/play-1080p.sh --lab      # GAME_EXE=<executable>
+LAB_LOG=1 scripts/play-1080p.sh --lab                          # also a MangoHud frame-time log from 60 s, 10 minutes long
 scripts/lab-frametimes.sh ~/Games/victory-logs/lab/<log>.csv   # that log as the CSV the report form reads
-scripts/play-lab.sh VICTORY_CAPTURE='Z:\home\<you>\caps' VICTORY_CAPTURE_FULL=1 VICTORY_CAPTURE_FPS=1   # 4K PNGs with a counter
+scripts/play-1080p.sh --lab VICTORY_CAPTURE='Z:\home\<you>\caps' VICTORY_CAPTURE_FULL=1 VICTORY_CAPTURE_FPS=1   # 4K PNGs with a counter
 ```
 
 For the report: average, lowest and highest fps from MangoHud's counter or its log

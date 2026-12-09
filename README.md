@@ -25,7 +25,7 @@ A 1920x1080 picture (the script as it is):
 | That whole run, 30 to 195 s | **79 fps** | 56 | 26 | |
 | Free roam, standing in a town car park (2026-12-07) | **65 to 68 fps** | 58 to 60 | | 94 % |
 
-A 3840x2160 picture (`scripts/play-lab.sh`: drawn at 2560x1440, FSR 3.1.6 `quality`):
+A 3840x2160 picture (`scripts/play-1080p.sh --lab`: drawn at 2560x1440, FSR 3.1.6 `quality`):
 
 | Scene | Average | p90 low | Worst second | Card busy |
 |---|---|---|---|---|
@@ -116,16 +116,23 @@ cd VIctory-AMD-Linux
 cp victory.example.toml victory.toml     # then set your paths as Wine sees them (Z:\home\...), outside this folder
 cargo xwin build --locked --profile diag -p victory --features diagnostics --target x86_64-pc-windows-msvc
 scripts/play.sh --cmd shaders            # every shader of the title translated, once
-GAME_EXE=<your copy's executable> scripts/play-1080p.sh
+scripts/launcher.sh                      # the launcher's window: pick the settings, play
+GAME_EXE=<your copy's executable> scripts/play-1080p.sh   # or the script launcher, as it is
 scripts/play-1080p.sh --warm             # after a first run: every pipeline it met made ahead, with a running count
 ```
 
+- `scripts/launcher.sh`: a window with the usual choices (resolution, FSR, frame rate,
+  monitor, keyboard and mouse, save...), a line under each saying what it does. It runs
+  `play-1080p.sh` with them and keeps that line as a script, `~/.config/victory/last-launch.sh`,
+  which plays again without the window. `--install`: an entry in the desktop's menu. Needs
+  GTK 4, libadwaita and PyGObject.
 - `scripts/play-1080p.sh`: 1920x1080, the fastest settings measured. `KEY=VALUE` words after
   it change a setting; they are described at the top of the script, and every `VICTORY_...`
   switch in a comment where the code reads it.
 - `scripts/play-1080p.sh VICTORY_OUTPUT=2560x1440`: the same on a 1440p screen, the interface
   at its own size there too.
-- `scripts/play-lab.sh`: 3840x2160 drawn at 2560x1440 ([docs/lab.md](docs/lab.md)).
+- `scripts/play-1080p.sh --lab`: 3840x2160 drawn at 2560x1440 ([docs/lab.md](docs/lab.md)).
+- `--dry-run` after any of these: nothing run, the settings and the command printed.
 - `scripts/play.sh`: the plain launcher (`--safe` leaves out the newest ways, `--start` goes
   into the first scene without the keyboard).
 - `VICTORY_SCREEN=<output>` puts the window on another monitor than the primary one.
