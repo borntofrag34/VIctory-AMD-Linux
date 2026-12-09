@@ -88,6 +88,10 @@ pub(super) struct Front {
     submitted: bool,
     /// Calls are translated here, at the call ([`bakes`]).
     here: bool,
+    /// The words written of the recording so far, and whether its last ones
+    /// are being written ([`Front::close`]).
+    count: u32,
+    closing: bool,
 }
 
 impl Drop for Front {
@@ -126,6 +130,8 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.here = false;
+        self.count = 0;
+        self.closing = false;
         self.bound(bakes(pipeline));
         self.put(RESET, &[pipeline as u64]);
     }
@@ -167,6 +173,7 @@ impl Front {
     fn run_here(&mut self) {
         let Some(recording) = &self.recording else { return };
         let words = std::mem::take(&mut self.words);
+        self.count += words.len() as u32;
         let draw = words.first().is_some_and(|&w| {
             let op = w & 0xffff;
             op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 || op == Plain::EXECUTE_INDIRECT as u64
@@ -221,9 +228,12 @@ impl Front {
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
+        self.count += words.len() as u32;
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
+            inner.words = self.count;
+            inner.whole = self.closing;
             inner.chunks.push_back(words);
             inner.handed += 1;
             !std::mem::replace(&mut inner.scheduled, true)
@@ -238,6 +248,7 @@ impl Front {
         if self.closed {
             return;
         }
+        self.closing = true;
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
@@ -323,6 +334,9 @@ struct Inner {
     translated: u64,
     /// Threads waiting in [`Recording::caught_up`].
     waiters: u32,
+    /// The words handed over so far, and whether that is all of it.
+    words: u32,
+    whole: bool,
 }
 
 impl Recording {
@@ -369,6 +383,18 @@ impl Recording {
         held(&self.inner).back as This
     }
 
+    /// The words it is expected to have, for the host list it takes
+    /// (`sized`): what it has, if all of it is handed over (a recording under
+    /// [`CHUNK`] words is, in one piece, when it closes: nine in ten); else
+    /// it is one of the large ones, and how large is not known. (What the
+    /// same title list recorded lately says nothing: the title takes its
+    /// lists in turn, and of 23 recordings of 2,048 words and more a frame
+    /// at the pool 21 followed a smaller one on their list, run
+    /// cmp-i131-s8-c1-off.)
+    fn expected(inner: &Inner) -> u32 {
+        if inner.whole { inner.words } else { u32::MAX }
+    }
+
     /// Translates what there is.
     fn run(self: &Arc<Self>) {
         loop {
@@ -387,11 +413,17 @@ impl Recording {
                     }
                     return;
                 };
-                if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
-                }
-                (chunk, inner.back as This)
+                let back = if inner.back == 0 { Err(Self::expected(&inner)) } else { Ok(inner.back as This) };
+                (chunk, back)
             };
+            // (Not under the recording's lock, which the title's thread
+            // hands over through: nobody else gives this recording its list
+            // while it is scheduled.)
+            let back = back.unwrap_or_else(|expected| {
+                let back = back_list(self.kind, expected);
+                held(&self.inner).back = back as usize;
+                back
+            });
             let closed = self.translate_on(back, &chunk);
             self.translated(chunk, closed, true);
         }
@@ -417,7 +449,9 @@ impl Recording {
         let back = {
             let mut inner = held(&self.inner);
             if inner.back == 0 {
-                inner.back = back_list(self.kind) as usize;
+                // (A list of the decoration bake, translated at its calls
+                // from its first one on: a handful a frame, taken as small.)
+                inner.back = back_list(self.kind, 0) as usize;
             }
             inner.back as This
         };
@@ -446,6 +480,11 @@ impl Recording {
         }
         if closed {
             inner.closed = true;
+            // (Before it is said done: the submission takes the host list.)
+            if inner.back != 0 {
+                // SAFETY: the list of ours this recording alone translates into.
+                super::carried(unsafe { &mut *(inner.back as *mut List) });
+            }
             let kept = std::mem::take(&mut inner.kept);
             self.done.store(true, Release);
             self.moved.notify_all();
@@ -482,14 +521,26 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed.
-fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+/// A list of ours, closed, for a recording expected to have `expected`
+/// words: with `VICTORY_LIST_BY_SIZE` (`sized`) its host list is taken here,
+/// by that size, and not left in it at its last submission.
+fn back_list(kind: u32, expected: u32) -> This {
+    let want = super::wanted_class(expected);
+    let back = held(&BACKS).pop();
+    if let Some(back) = back {
         // SAFETY: a list of ours nobody uses.
-        unsafe { (*(back as *mut List)).kind = kind };
+        let list = unsafe { &mut *(back as *mut List) };
+        list.kind = kind;
+        list.recorded = 0;
+        if list.host.is_none() && super::bare() {
+            // (Open as it comes; the recording begins with a reset, which
+            // wants it closed, as the one a submission leaves is.)
+            list.host = super::fresh_list_of(want);
+            super::close(back as This);
+        }
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
+    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false, want)).cast_const().cast();
     super::close(list);
     list
 }
@@ -593,6 +644,8 @@ pub(crate) fn line(frames: f64) {
         let parks = PARKS.swap(0, Relaxed);
         tracing::info!(parks, "thin recordings deferred since the last frame-rate report");
     }
+    let backs = held(&BACKS).len();
+    sized::line(frames, &super::idle_classes(), backs, super::cuts());
 }
 
 #[inline]
@@ -970,6 +1023,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
         calls += 1;
+        // SAFETY: a list of ours, which this thread alone translates into.
+        unsafe { (*list.cast_mut().cast::<List>()).recorded += 1 + len as u32 };
         if calls % 64 == 0 {
             skip = left();
         }

@@ -1807,6 +1807,10 @@ pub(crate) struct HostList {
     /// Bumped only when `deferred.refreshed` is cleared (list reset or title
     /// write), so `defer_refresh` can deduplicate via a lock-free TLS cache.
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// The most words of a written-down stream one recording put into it
+    /// since it was made (`crate::list::sized`): how far the driver's command
+    /// buffer behind it has grown, about.
+    carried: std::sync::atomic::AtomicU32,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -5893,6 +5897,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                carried: std::sync::atomic::AtomicU32::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -9620,6 +9625,18 @@ impl HostList {
         let at = s.used;
         s.used += len;
         Some((buffer, at, (data + at as usize) as *mut u8))
+    }
+
+    /// The most words one recording put into the list so far
+    /// (`crate::list::sized`).
+    pub(crate) fn carried(&self) -> u32 {
+        self.carried.load(Ordering::Relaxed)
+    }
+
+    /// A recording of `words` words was translated into the list: what it
+    /// had carried at the most before.
+    pub(crate) fn carry(&self, words: u32) -> u32 {
+        self.carried.fetch_max(words, Ordering::Relaxed)
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:

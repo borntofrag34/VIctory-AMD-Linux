@@ -19,6 +19,8 @@ use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
+pub(crate) mod sized;
+#[cfg(windows)]
 pub(crate) mod thin;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
@@ -134,6 +136,11 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    /// In a list of ours that written-down calls are translated into: the
+    /// words translated into its host list (since the last cut, [`cut`]),
+    /// for what the host list has carried (`sized`).
+    #[cfg(windows)]
+    recorded: u32,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -241,7 +248,17 @@ unsafe impl Send for Idle {}
 /// four in ten a budget and an argument buffer (run 61: "104 host lists
 /// made 21.2 ms" a frame, and the graphics kernel's time to free them).
 #[cfg(windows)]
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+static IDLE: std::sync::Mutex<Pool> = std::sync::Mutex::new(Pool { lists: Vec::new(), bytes: 0, classes: Vec::new() });
+
+/// The idle host lists in the order they came back, the bytes of upload
+/// memory they keep between them, and the class of size of each
+/// ([`sized::class`] of what it carried).
+#[cfg(windows)]
+struct Pool {
+    lists: Vec<Idle>,
+    bytes: u64,
+    classes: Vec<u8>,
+}
 
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
@@ -251,6 +268,31 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// do not share them, `VICTORY_SCRATCH_POOL=0`).
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+
+/// [`IDLE_MOST`]; with [`bare`] every host list that is not recording or
+/// running is idle here, none waits in a list of ours, so more are kept (a
+/// host list thrown away is its command stream unmapped, what
+/// `VICTORY_LIST_BY_SIZE` is there to spare).
+#[cfg(windows)]
+fn idle_most() -> (usize, u64) {
+    if bare() { (4096, IDLE_MOST.1) } else { IDLE_MOST }
+}
+
+/// Whether the lists of ours that written-down calls are translated into
+/// hold no host list between their submission and their next recording
+/// (`VICTORY_LIST_BY_SIZE`, [`sized::mode`]): [`detach`] leaves them none
+/// and `thin::back_list` takes one when the recording begins.
+#[cfg(windows)]
+fn bare() -> bool {
+    sized::mode() != 0 && thin::on()
+}
+
+/// The class a host list is taken by for a recording expected to have
+/// `words` words; none unless host lists are taken by size.
+#[cfg(windows)]
+fn wanted_class(words: u32) -> Option<u8> {
+    (sized::mode() == 1 && thin::on()).then(|| sized::class(words))
+}
 
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
@@ -288,17 +330,39 @@ fn new_host_list() -> Option<crate::host::HostList> {
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
+    fresh_list_of(None)
+}
+
+/// [`fresh_list`]; with `want` the idle one [`sized::pick`] names for a
+/// recording of that class, without it the last that came back.
+#[cfg(windows)]
+fn fresh_list_of(want: Option<u8>) -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
-            idle.1 -= bytes;
-        }
-        taken
+        let at = match want {
+            Some(want) => sized::pick(&idle.classes, want),
+            None => idle.lists.len().checked_sub(1),
+        };
+        at.map(|at| {
+            let class = idle.classes.swap_remove(at);
+            let taken = idle.lists.swap_remove(at);
+            idle.bytes -= taken.1;
+            (taken, class)
+        })
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
-        None => new_host_list(),
+        Some((Idle(list, _), class)) => {
+            if let Some(want) = want {
+                sized::taken(want, class);
+            }
+            Some(list)
+        }
+        None => {
+            if let Some(want) = want {
+                sized::taken(want, 0);
+            }
+            new_host_list()
+        }
     }
 }
 
@@ -318,7 +382,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let most = idle_most();
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).lists.len() >= most.0 {
             host.give_prelude();
             continue;
         }
@@ -326,10 +391,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
+        let class = sized::class(host.carried());
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
+        if idle.lists.len() < most.0 && idle.bytes + bytes <= most.1 {
+            idle.lists.push(Idle(host, bytes));
+            idle.classes.push(class);
+            idle.bytes += bytes;
         }
     }
 }
@@ -352,6 +419,20 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// console, never earlier, and nothing can wait for itself that way (a
 /// part has no wait after its first work).
 #[cfg(windows)]
+static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The host list of `list` is told the words translated into it
+/// ([`List::recorded`]), when its part of a recording ends: at a cut, and
+/// when the recording closes.
+#[cfg(windows)]
+fn carried(list: &mut List) {
+    let words = std::mem::take(&mut list.recorded);
+    if let Some(host) = list.host.as_ref() {
+        sized::closed(words, host.carry(words));
+    }
+}
+
+#[cfg(windows)]
 fn cut(this: This, wait: ValueWait) {
     if this.is_null() {
         return;
@@ -366,7 +447,13 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    // (Taken by size, the part after the wait is expected as large as
+    // what the list's host list has held, the part before it included.)
+    carried(list);
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    let Some(fresh) = fresh_list_of(wanted_class(current.carried())) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -375,7 +462,6 @@ fn cut(this: This, wait: ValueWait) {
         return;
     };
     current.close();
-    static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
     }
@@ -443,16 +529,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = closed_fresh() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = std::mem::replace(&mut list.host, fresh) else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -500,6 +583,33 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     parts
 }
 
+/// For the log line of `sized`: the classes of the idle host lists, and the
+/// recordings cut at a wait so far ([`cut`]).
+#[cfg(windows)]
+fn idle_classes() -> Vec<u8> {
+    IDLE.lock().unwrap_or_else(|e| e.into_inner()).classes.clone()
+}
+
+#[cfg(windows)]
+fn cuts() -> u64 {
+    CUTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a submitted list is left when its host list is taken from it: a
+/// new host list, closed (it is open, and the title's next call on its
+/// list is a reset, which wants it closed); nothing with [`bare`], where
+/// the lists submitted are ours and take one when their next recording
+/// begins (`thin::back_list`). Not even that if no host list can be made.
+#[cfg(windows)]
+fn closed_fresh() -> Option<Option<crate::host::HostList>> {
+    if bare() {
+        return Some(None);
+    }
+    let fresh = fresh_list()?;
+    fresh.close();
+    Some(Some(fresh))
+}
+
 /// Takes the host sides of submitted lists (each once, however often the
 /// submission names it) and leaves each list a new, closed host list for
 /// its next reset: what was taken, and which of them run in what order.
@@ -515,17 +625,14 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = closed_fresh() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = std::mem::replace(&mut (*list).host, fresh) else {
                 continue;
             };
             let uploads =
@@ -615,17 +722,18 @@ fn new_list(
     tracing::debug!(kind, "command list");
     #[cfg(windows)]
     if thin::on() {
-        let mut list = boxed(kind, pipeline, true);
+        let mut list = boxed(kind, pipeline, true, None);
         list.thin.begin(kind, pipeline);
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     }
-    object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+    object::hand_out(LIST, boxed(kind, pipeline, false, None), iid, &LIST_IIDS, out)
 }
 
-/// A list; with `thin` one whose calls are written down (it has no host list).
-fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+/// A list; with `thin` one whose calls are written down (it has no host
+/// list). `want`: the class its host list is taken by (`sized`), if any.
+fn boxed(kind: u32, pipeline: This, thin: bool, want: Option<u8>) -> Box<List> {
     #[cfg(not(windows))]
-    let _ = thin;
+    let _ = (thin, want);
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
@@ -649,7 +757,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         // Thin replay materialization also creates this box. Taking a list
         // already reset after GPU completion preserves its private budget
         // and allocators instead of bypassing the idle pool every replay.
-        host: if thin { None } else if pool_on_create() { fresh_list() } else { new_host_list() },
+        host: if thin { None } else if pool_on_create() { fresh_list_of(want) } else { new_host_list() },
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -662,6 +770,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         gate: Vec::new(),
         #[cfg(windows)]
         thin: Default::default(),
+        #[cfg(windows)]
+        recorded: 0,
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -2825,10 +2935,11 @@ fn value_written(this: This, address: u64, value: u64) {
         // SAFETY: the title passes one of our lists; a list is recorded by
         // one thread at a time and is not submitted while it records.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        carried(list);
         let Some(current) = list.host.as_ref() else {
             return;
         };
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list_of(wanted_class(current.carried())) else {
             return;
         };
         current.close();
@@ -3249,16 +3360,16 @@ mod tests {
             }],
             &[0],
         );
-        assert_eq!(IDLE.lock().unwrap().0.len(), 1);
-        let thin = boxed(0, std::ptr::null(), true);
+        assert_eq!(IDLE.lock().unwrap().lists.len(), 1);
+        let thin = boxed(0, std::ptr::null(), true, None);
         assert!(thin.host.is_none());
-        assert_eq!(IDLE.lock().unwrap().0.len(), 1);
+        assert_eq!(IDLE.lock().unwrap().lists.len(), 1);
 
-        let ready = boxed(0, std::ptr::null(), false);
+        let ready = boxed(0, std::ptr::null(), false, None);
         let list = ready.host.as_ref().expect("an open host list");
         let reused = std::env::var_os("VICTORY_LIST_CREATE_POOL").is_none_or(|v| v != "0");
         assert_eq!(Interface::as_raw(&*list.list) == identity, reused);
-        assert_eq!(IDLE.lock().unwrap().0.len(), usize::from(!reused));
+        assert_eq!(IDLE.lock().unwrap().lists.len(), usize::from(!reused));
         list.close();
         host.execute(&[list]);
         // SAFETY: as above. The second submission uses the materialized list.

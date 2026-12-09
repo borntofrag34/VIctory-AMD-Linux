@@ -206,6 +206,30 @@
 #                                     883 a run without, 640 to 1046 with); filmed pair
 #                                     cmp-i131b-f2: the same pictures. =0 as a KEY=VALUE: as
 #                                     before
+#   VICTORY_LIST_BY_SIZE=1            host lists taken again by the size of what they recorded
+#                                     (issue #131), for the system's RADV: the driver's command
+#                                     buffer behind a host list starts at 80 KiB and doubles when
+#                                     a recording overflows it, its reset frees all but the last
+#                                     piece, and on amdgpu each piece freed is an unmap every
+#                                     later submission waits behind. A large recording (20 of 205
+#                                     a frame at the pool) fell on any of 2,000 host lists and
+#                                     each grew in its turn. Now a recording that closes in one
+#                                     piece of under 1,024 words (nine in ten, size known) takes
+#                                     a small idle host list, one handed over in pieces takes the
+#                                     largest, and our lists hold no spare host list between two
+#                                     recordings. Boat save at 3840x2160, by turns. Pieces left
+#                                     by resets in a run (counted by the patched driver, runs
+#                                     cmp-i131-s8-c2, k1, k2): 3,072 -> under 1,024. System's
+#                                     RADV, four runs a side (runs cmp-i131-s8-j1 to j4): pool
+#                                     24.7 -> 28.4 fps (p90 low 19.2 -> 22.3; every run with it
+#                                     above every run without), cafe 40.6 -> 41.3 (34.8 -> 37.5),
+#                                     boat 37.2 -> 38.5 (32.6 -> 35.2), interview 49.0 -> 49.2.
+#                                     Patched RADV, three runs a side: the same within the spread
+#                                     (pool 29.4 -> 30.0, cafe 41.7 -> 41.9, boat 38.7 -> 38.4).
+#                                     Filmed pair cmp-i131-s8-f1: the same pictures. =0 as a
+#                                     KEY=VALUE: as before; =2: our lists hold no spare host
+#                                     list, but host lists are taken in the order they came back
+#                                     (3,072 pieces as before: it is the sizes that act)
 #   VICTORY_NORT_PRUNE=1              three of the title's ray-tracing passes that find nothing
 #                                     with RT off left out (screen probes', reflections' bin
 #                                     loops, tiled local lights' gather; ReVIctory #288, issue
@@ -275,7 +299,9 @@ done
 # its reset; destroyed, each is an unmap that amdgpu makes wait for the jobs in flight, with
 # every later submission of the process behind it. Boat save at 3840x2160 from 2560x1440, by
 # turns, the same library on both sides (runs cmp-i131-ib3, ib4): pool 23.7 -> 29.1 fps (p90
-# low 18.1 -> 22.9), cafe 40.8 -> 42.0 (35.0 -> 39.6). VICTORY_RADV_KEEP_CHUNKS=0, in the
+# low 18.1 -> 22.9), cafe 40.8 -> 42.0 (35.0 -> 39.6). Since VICTORY_LIST_BY_SIZE=1 (above) the
+# system's driver has most of that by itself (pool 28.4 against 30.0 with this library, runs
+# cmp-i131-s8-j1 to j4 and k1, k2). VICTORY_RADV_KEEP_CHUNKS=0, in the
 # environment or as a KEY=VALUE: the system's driver; a VK_ICD_FILENAMES or VK_DRIVER_FILES
 # named either way is left alone.
 # --lab: the Lab's 4K from 1440p (a KEY=VALUE after it still wins), and MangoHud's counter with the
@@ -374,6 +400,6 @@ exec "$here/play.sh" --start "${options[@]}" "$exe" \
     VICTORY_JOIN_PARTS_DRAWS=500 VICTORY_WC_NO_BACK=1 VICTORY_CARD_TOUCHED=1 VICTORY_WINDOWS_BAR_MB=4096 VICTORY_AMBIENT_SPECULAR=1 VICTORY_AMBIENT_ONCE=1 \
     VICTORY_ASK_ONE_WAVE=1 VICTORY_SWEEP_ASYNC=1 VICTORY_AMBIENT_SPECULAR_BOUND=1 VICTORY_AMBIENT_SPECULAR_ALPHA=1 VICTORY_SKIP_BINK=intro \
     VICTORY_TEXTURE_HASH_EVERY=64 VICTORY_CLAMP_SCAN=1 VICTORY_UNCLAMPED=1 VICTORY_TEXTURE_ROOM_PERCENT=97 VICTORY_KILL_CONTINUE=1 VICTORY_ALIAS_SHARE=1 VICTORY_AMBIENT_ALPHA=1 VICTORY_DIRECT_PROTECT=1 VICTORY_GUARD_SPIN=200 VICTORY_WRITE_SITES=auto VICTORY_PRESENT_RELEASE=2 VICTORY_DSTORAGE_LIBDEFLATE=1 \
-    VICTORY_SHADOW_CASCADES=2 VICTORY_LOD_SCALE=0.35 VICTORY_LOW_SHADOWS=low VICTORY_SMALL_CULL=2.5 VICTORY_KEEP_FREED=0 VICTORY_NORT_PRUNE=1 VICTORY_PLACED_ORDER=1 VICTORY_FETCH_IN_FLIGHT=1 VICTORY_REMAP_WAITS_WRITERS=1 \
+    VICTORY_SHADOW_CASCADES=2 VICTORY_LOD_SCALE=0.35 VICTORY_LOW_SHADOWS=low VICTORY_SMALL_CULL=2.5 VICTORY_KEEP_FREED=0 VICTORY_NORT_PRUNE=1 VICTORY_PLACED_ORDER=1 VICTORY_FETCH_IN_FLIGHT=1 VICTORY_REMAP_WAITS_WRITERS=1 VICTORY_LIST_BY_SIZE=1 \
     VICTORY_KBM_GTA=1 VICTORY_MOUSE_CAMERA=direct VICTORY_PROMPTS=keyboard VICTORY_CHEATS=1 \
     "${fsr[@]}" "${settings[@]}"

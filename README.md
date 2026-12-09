@@ -64,12 +64,31 @@ What is in these figures:
   to 88 % busy; 74 to 79 % on the system's driver): 5,800 to 9,300 draws a frame, the title's
   render thread and the card waiting for each other in turn
   ([docs/linux-wine.md](docs/linux-wine.md), issue #131).
-- **The patched driver gives the pool 5 fps more (2026-12-09).** Most of what holds the pool is
-  below this project: the kernel makes every submission wait behind an unmap, and RADV unmaps
-  pieces of its command buffers all through a run. The RADV that
-  `scripts/build-radv-keep-chunks.sh` builds (one patch, see "Run it on Linux") keeps them. The
-  3840x2160 run above, the system's driver against it on the same build, by turns, two runs a
-  side (runs cmp-i131-rk1, rk2):
+- **The system's driver now has most of what the patched one gave; the patch is worth 1.5 fps
+  more at the pool (2026-12-09 evening).** Most of what held the pool is below this project:
+  the kernel makes every submission wait behind an unmap, and RADV unmaps a piece of a command
+  buffer each time one has grown. A large recording used to fall on any of 2,000 host command
+  lists, and each grew in its turn. Since `VICTORY_LIST_BY_SIZE=1` (on in the launchers) the
+  large recordings go round among the few lists that have grown and the small ones stay on
+  small lists: under 1,024 pieces freed in a run of the boat save for 3,072. The 3840x2160
+  run above, by turns: the system's driver without and with it, four runs a side (runs
+  cmp-i131-s8-j1 to j4), and the patched driver with it, three runs (runs cmp-i131-s8-c2, k1,
+  k2):
+
+  | Scene | System's RADV, before | System's RADV, now | Patched RADV, now |
+  |---|---|---|---|
+  | Café and police cutscene | 40.6 fps (p90 low 34.8) | **41.3** (37.5) | 41.9 (39.4) |
+  | Lucia's interview | 49.0 (42.7) | 49.2 (42.9) | 49.4 (43.1) |
+  | The pool | 24.7 (19.2) | **28.4** (22.3) | 30.0 (24.0) |
+  | Jason's boat | 37.2 (32.6) | **38.5** (35.2) | 38.4 (35.1) |
+
+  The patched driver itself reads the same with and without the switch. Not measured with it:
+  a 1920x1080 output, free roam, a long session.
+- **What the patched driver gave before that (2026-12-09 morning).** The RADV that
+  `scripts/build-radv-keep-chunks.sh` builds (one patch, see "Run it on Linux") keeps the
+  pieces instead of unmapping them. The 3840x2160 run above, the system's driver against it
+  on the same build, without `VICTORY_LIST_BY_SIZE`, by turns, two runs a side (runs
+  cmp-i131-rk1, rk2):
 
   | Scene | System's RADV | Patched RADV |
   |---|---|---|

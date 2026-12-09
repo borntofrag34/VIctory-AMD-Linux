@@ -4541,7 +4541,8 @@ the runs made. Not found: a way to the same on the system's driver. What was loo
 `amdgpu.vm_update_mode=1` (page tables written by the processor: the unmap would then wait in the
 thread that asks for it and hold no queue; tried later that day and slower on both drivers, see
 below), and host lists taken
-again by the size of what they last recorded, so that fewer grow (not written). Upstream, the change
+again by the size of what they recorded, so that fewer grow (`VICTORY_LIST_BY_SIZE=1`, written that
+evening and on: most of the patch's gain on the system's driver, see the end of this section). Upstream, the change
 belongs in RADV (chunks kept over a reset) or in the kernel (an unmap that holds only what reads the
 range).
 
@@ -4629,6 +4630,80 @@ linux-wine fc96b78345 to 4ea7d3dcfd (the same game code), patched RADV unless sa
   (25.1), the other scenes within 0.3 fps. The low pools were the machine's afternoon (a load average
   of 5 to 14 from other work at their starts, 39 once); the pairs by turns stand, the levels of those
   series do not compare with another day's.
+
+**Host lists taken again by size: `VICTORY_LIST_BY_SIZE=1`, on; the system's driver gets most of the
+patch's gain (issue #131 suite 3, 2026-12-09 evening).** linux-wine 7ad1880c99 and the branch
+`i131-lists-by-size`, boat save, 3840x2160 `quality`, preset B, `amdgpu.vm_update_mode` back at -1.
+
+- **What was read, and checked.** RADV's command stream (Mesa 26.3.1, `radv_amdgpu_cs.c`) starts with
+  one piece of 80 KiB, `radv_amdgpu_cs_grow` asks for twice the current piece when a recording
+  overflows it, and `radv_amdgpu_cs_reset` keeps the last, largest piece and destroys the others: a
+  command buffer only grows, and each step is one piece unmapped at the next reset. vkd3d-proton (read
+  in another build's tree of 2026-11-25, not Proton Experimental's own) gives a list's Vulkan command
+  buffers out again from a stack at the allocator's reset, the last given back first, so the two or
+  three buffers of one allocator take the large role in turn and each grows once. On our side a host
+  list is one allocator and one list. With written-down lists a recording is translated into a list of
+  ours, and the host list it recorded into was the one left in that list at its previous submission
+  (`detach`: the last of `IDLE`): chosen a recording earlier, for nobody in particular. A list of ours
+  kept that spare host list for as long as the title's list kept its recording. About 205 recordings a
+  frame in the scenes, 2,100 host lists alive, none ever thrown away.
+- **The count before** (the patched driver's lines, one per 1,024 pieces left at a reset, which is what
+  the system's driver unmaps): 3,072 in a run, the lines at 136 to 139, 152 to 155 and 177 to 187 s (runs
+  cmp-i131-s8-count0-keep, s8-c1-off, s8-c2-off, s8-k1-off, s8-k2-off; 3,072 in each).
+- **What did not work: guessing from the title's list.** The plan was for a recording to take a host
+  list of the size its title list recorded last. The title takes its lists in turn: of 23 recordings
+  of 2,048 words and more a frame at the pool, 21 followed a smaller one on the same list, and the
+  largest of a list's last four is no better (16 too small, 72 too large; run s8-c1-off). With that
+  guess the count stayed at 3,072 (run s8-c1-size), and with the lists of ours merely left without a
+  spare host list, sizes not looked at (`=2`), too (run s8-c1-bare; 1,839 host lists alive for 2,101).
+- **What acts.** A recording under 1,024 words is handed to the translating threads in one piece, when
+  it closes, so its size is known before its host list is chosen: nine recordings in ten (185 of 205 a
+  frame at the pool). It takes an idle host list of the smallest class that suffices. A recording
+  handed over in pieces is one of the large ones (at the pool about 9 a frame of 2,048 to 4,095 words,
+  6 to 8,191, 5 to 16,383, 4 to 32,767), how large is not known yet, and it takes the largest idle host
+  list. A host list remembers the most words one recording put into it, counted per part where a
+  recording is cut at a wait (7 cuts a frame); idle host lists are told apart in six classes of that
+  (2,048 words, doubling). For the choice to be made when a recording begins, a list of ours holds no
+  host list from its submission to its next recording, and all idle ones are in one pool (up to 4,096
+  kept; `crates/victory-gpu/src/list/sized.rs`, `list.rs` `fresh_list_of`, `thin.rs` `back_list`).
+- **The count with it**: no line of the driver in a run, so under 1,024 pieces for 3,072 (runs
+  s8-c2-size, s8-k1-size, s8-k2-size). By our own count, in words, 295 to 303 host lists went up a
+  class in a run against 4,200 to 4,360, and 0 to 4 of them at the pool against 311 to 364; at the end
+  some 240 to 300 idle host lists are still of the smallest class and 23 to 32 of the three largest,
+  where without it every one had grown. (Our classes are words, not the driver's bytes: the cafe
+  moves 2,800 host lists up a class without one line of the driver, so the driver's first doubling
+  is around 8,000 words.)
+- **The system's RADV** (`VICTORY_RADV_KEEP_CHUNKS=0`), a warm-up run then four runs a side by turns
+  (runs cmp-i131-s8-j1 to j4), without -> with, the four runs, fps (p90 low): pool 24.5, 24.4, 25.2,
+  24.8 -> 27.8, 28.5, 28.4, 28.8 (18.4, 19.2, 19.6, 19.7 -> 22.0, 22.6, 22.4, 22.1); cafe 40.6 four
+  times -> 41.6, 41.2, 41.2, 41.3 (34.4, 35.0, 34.8, 34.9 -> 37.8, 37.1, 37.0, 37.9); boat 37.2, 37.2,
+  37.1, 37.1 -> 38.5 four times (32.7, 32.6, 32.6, 32.6 -> 35.1, 35.2, 35.4, 35.0); interview 49.4,
+  48.9, 48.9, 49.0 -> 49.2, 49.2, 49.0, 49.3. In the mean: pool 24.7 -> 28.4 (19.2 -> 22.3), cafe
+  40.6 -> 41.3 (34.8 -> 37.5), boat 37.2 -> 38.5 (32.6 -> 35.2). At the pool (146 to 154 s, runs j1
+  and j2) new card memory is waited for 1.0 and 0.9 ms a time instead of 2.2 and 2.4 (22.8 and 22.5 s
+  of such waits in a whole run -> 8.6 and 9.0 s), the list threads take 149 and 124 ms a frame for
+  182 and 171 (j1, j3), the card is 87 % busy for 79.
+- **The patched RADV**, three runs a side (runs s8-c2, s8-k1, s8-k2): pool 28.1, 29.7, 30.4 -> 29.8,
+  30.4, 29.8 (p90 low 20.6, 23.2, 24.0 -> 23.9, 24.5, 23.7); cafe 41.7, 41.7, 41.8 -> 41.9, 42.0, 41.9;
+  interview 49.3, 49.2, 49.3 -> 49.6, 49.2, 49.3; boat 38.7, 38.7, 38.8 -> 38.3, 38.5, 38.4 (p90 low
+  35.2, 34.9, 35.3 -> 34.9, 35.1, 35.2). Nothing gained, as expected (that driver keeps the pieces
+  either way), and nothing lost that stands out of the spread; the boat reads 0.3 fps lower in the
+  mean with it in the three pairs, its p90 low the same.
+- **What the patch still gives over it**: pool 28.4 on the system's driver against 30.0 with the
+  patched one, cafe 41.3 against 41.9, boat 38.5 against 38.4 (the runs above, the same evening and
+  build). The pieces that still grow, the first time a scene gets heavier, are what is left.
+- **Picture**: a filmed pair on the system's driver (runs cmp-i131-s8-f1-off, -size: pool 24.8 (18.8)
+  against 27.7 (22.4) filmed). Each second from 140 to 154 s and nine instants of the other scenes on
+  sheets side by side: the same shots and pictures (the two films are one to a few seconds apart in the
+  cutscene, so what is on screen is compared, not pixels). `film-jumps.py` over the whole films: 324
+  frames out of their turn, 69 patches, 31 dark patches without; 157, 28 and 18 with; the frames it
+  names, looked at, are cuts and camera moves on both sides (the frame of the following shot at the cut
+  of 143 s is in both, as in every film of this save).
+- No amdgpu line in the kernel's log over the 21 runs. Unit tests of `victory-gpu` under Wine: 549
+  pass, the 4 that fail are the 4 that fail on linux-wine.
+- **Not checked**: free roam and a long session with it (the order host lists are taken in changes
+  nothing they record, but only the boat save ran); a 1920x1080 output; `VICTORY_THIN=0` (the switch
+  then only changes which idle host list a cut takes).
 
 ### Three picture fixes from Darner and xmem: `VICTORY_FILLED_LEVELS` and `VICTORY_RAIN_RANGE` on, the checkerboard resolve told apart (issue #134, runs cmp-i134-*, run1300-1301, 2026-12-09)
 
