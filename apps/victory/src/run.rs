@@ -317,6 +317,13 @@ pub fn run(
         // The retail build only.
         // SAFETY: as above.
         unsafe { victory_loader::rain_range::apply_asked(image.base(), size, retail) };
+        // The title's record sets of type-0x1a records kept from passing
+        // their 16-bit capacity, which writes below their buffer
+        // (tyr0nsur/Darner e41113d2, issue #135): on by default as there;
+        // VICTORY_RECORD_GUARD=0 leaves the title as it is. The retail build
+        // and every place's bytes only.
+        // SAFETY: as above.
+        unsafe { victory_hle::record_guard::install_asked(image.base(), size, retail) };
         // The title's asynchronous compute off by its own switch
         // (VICTORY_TITLE_ASYNC_COMPUTE=0; an experiment, issue #111).
         // SAFETY: as above.
