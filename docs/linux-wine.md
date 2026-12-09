@@ -4539,7 +4539,8 @@ repository keeps only what a reset leaves, which no job reads (an application ma
 command buffer), and asks the kernel that a chunk is idle before giving it out; it passed over none in
 the runs made. Not found: a way to the same on the system's driver. What was looked at: the kernel's
 `amdgpu.vm_update_mode=1` (page tables written by the processor: the unmap would then wait in the
-thread that asks for it and hold no queue; it needs a reboot and is not tried), and host lists taken
+thread that asks for it and hold no queue; tried later that day and slower on both drivers, see
+below), and host lists taken
 again by the size of what they last recorded, so that fewer grow (not written). Upstream, the change
 belongs in RADV (chunks kept over a reset) or in the kernel (an unmap that holds only what reads the
 range).
@@ -4610,6 +4611,17 @@ linux-wine fc96b78345 to 4ea7d3dcfd (the same game code), patched RADV unless sa
   3840x2160 `quality`): pool 23.3 and 25.7 (17.2, 20.3) against 29.6 and 30.3 (23.4, 25.0); cafe 40.8
   and 40.5 (35.5, 34.7) against 40.8 and 41.7 (37.4, 39.1); interview 49.0 and 49.0 against 47.9 and
   49.4; boat 37.2 and 37.2 (32.6, 32.4) against 38.4 and 38.6 (35.0, 34.9).
+- **`amdgpu.vm_update_mode=1` (kernel parameter, page tables of graphics contexts written by the
+  processor): slower on both drivers, taken out.** The same series after a reboot with it (runs
+  cmp-i131-vm1-1, -2; the system's RADV, then the patched one; before -> with it, means of two runs):
+  pool 24.5 -> 18.6 (p90 low 18.8 -> 11.6) and 30.0 -> 26.3 (24.2 -> 18.3); boat 37.2 -> 29.8 and
+  38.5 -> 31.6; cafe 40.7 -> 35.5 and 41.3 -> 38.5; interview 49.0 -> 45.8 and 48.7 -> 46.1. The boat's
+  loss is stalls where a scene brings its memory: seconds of 5 to 10 frames at 166 to 172 s in the
+  four runs with it (gaps of 0.2 to 0.5 s between frames), none before. The unmap, and with it the
+  thread that asks for it, then waits for the card's work in flight, and the patched driver's side
+  shows that our own unmaps and maps pay it too. No fault of the card in the kernel's log. One series
+  a side, the reboot between them; the warm-up run of the second ended at 64 s on an X error
+  (`RRGetCrtcInfo`), not counted. So there is no way to the patch's gain by a kernel parameter.
 - **The pool's level that afternoon.** The `quality` pools of the series above read 25.1 to 28.8 against
   the morning's 30.5 on the same driver. Not the build: `VICTORY_FILLED_LEVELS`, `VICTORY_RAIN_RANGE`,
   `VICTORY_RECORD_GUARD` and `VICTORY_TERMINATE_WAITS` (merged at midday) all `=0` against the defaults,
