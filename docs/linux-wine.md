@@ -4598,7 +4598,7 @@ register changes; Darner calls a Rust function there). Every byte is compared wi
   rain and ground fog right to his eye, no crash. Not counted with it on: in that mode the copy is what is
   read, and the line counts the moved ranges it saved.
 
-### Robustness from the watch: task queue termination and card waits that end (issue #135 points 2 and 4; the record guard measured and left aside, point 3; runs cmp-i135-*, run1302-1303, 2026-12-09)
+### Robustness from the watch: task queue termination, card waits that end and the record guard (issue #135 points 2-4; runs cmp-i135-*, run1302-1303, 2026-12-09)
 
 RX 7900 GRE. Boat runs at a 3840x2160 output (`cmp-run.sh`, 215 s), town by hand at 1920x1080
 (`play-1080p.sh`'s settings, Gapfels' save). Scripts in `~/.local/share/victory-watch/i135/`.
@@ -4630,7 +4630,7 @@ second, no termination that waited, no new warning (the "black frame" lines of t
 are in older 4K runs too). Both merged as neutral changes (`merge-rule-neutral-prs`): they act only on a hang
 or a racing termination, cost nothing measurable, `=0` kept.
 
-**Point 3: `VICTORY_RECORD_GUARD`, left aside (branch `i135-record-guard`).** Ported by hand from
+**Point 3: `VICTORY_RECORD_GUARD` (on, as at the source; `=0` leaves the title's code as it is).** Ported by hand from
 tyr0nsur/Darner e41113d2 (from Gimzzy-Larp 3.0.0): an entry hook at the title's type-0x1a record pusher
 (+0x4e4e010) that kills a set's oldest records with the title's own kill and compacts it before a push takes
 it past its 16-bit capacity (every one of the nine places' bytes is the same in our image). A line says when a
@@ -4638,5 +4638,6 @@ set of those records passes 0x8000, 0xC000 and 0xF000 bytes. In run1302 (27 min 
 (29 min of Carlos's play in town, the guard turned every 10 s): the fullest set reached 0x8010 bytes (683
 records, capacity 0x80e0) and never 0xC000; the guard never acted on either side. Cost fitted on draws
 (`ab-fit.py <log> 150`, 158 phases): +0.00 ms (se 0.30) on the median; 56.7 fps off, 56.6 on. As the mechanism
-was not seen acting, it stays out under the merge rule; the branch is there if a long session or a crash ever
-points at a record set.
+was not seen acting, it would stay out under the merge rule; merged on at Carlos's word (as the rain range of
+#134): it costs nothing, and a scene or activity not played here may fill a set (larp's figure is from a 2,000 s
+run, the scene not said).
