@@ -213,7 +213,7 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
 - **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**: keyboard-and-mouse
   play (the mouse hook, key caps in the prompts, vehicle keys), the story-mode cheats and the
   free camera, the title's hidden settings tabs, the ray-tracing passes left out with ray
-  tracing off.
+  tracing off, card waits that end on a hang (PR #306, SovietBearz0r, from larp #3372).
 - **[VGLALALA/ReVictory-RDNA3](https://github.com/VGLALALA/ReVictory-RDNA3)**: host lists
   with nothing for the card left out of their submission, idle windows the card wrote kept
   while their memory is committed.
@@ -240,7 +240,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
 - **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** and
   **[iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)**: the walk key, melee on
   the left button, the aiming sensitivity, the mouse on the map, the driving keys, the count
-  on the picture while pipelines load, the audio mix's exit, the tint lookup.
+  on the picture while pipelines load, the audio mix's exit, the tint lookup. Through
+  **[oDEVU/larp-amd-linux](https://github.com/oDEVU/larp-amd-linux)** (Mert Bak, Antoan
+  Peychev): task queue termination that waits for running callbacks, a call's result taken once.
 - **[dankxylese/leotux](https://github.com/dankxylese/leotux)** (Yoshi-233, AscilCH, davuts,
   Fibrak): gfx10 decoder fixes, the compare of `s_min`/`s_max`, title memory compared by words
   with AVX2, the wait for new card memory's mapping taken once.

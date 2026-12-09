@@ -4597,3 +4597,46 @@ register changes; Darner calls a Rust function there). Every byte is compared wi
   setting in). Checked on: a drive in rain with the build reading the copy (run1301, FSR 3.1.6 quality):
   rain and ground fog right to his eye, no crash. Not counted with it on: in that mode the copy is what is
   read, and the line counts the moved ranges it saved.
+
+### Robustness from the watch: task queue termination and card waits that end (issue #135 points 2 and 4; the record guard measured and left aside, point 3; runs cmp-i135-*, run1302-1303, 2026-12-09)
+
+RX 7900 GRE. Boat runs at a 3840x2160 output (`cmp-run.sh`, 215 s), town by hand at 1920x1080
+(`play-1080p.sh`'s settings, Gapfels' save). Scripts in `~/.local/share/victory-watch/i135/`.
+
+**Point 4: `VICTORY_TERMINATE_WAITS` (on; `=0` as before).** Re-implemented after oDEVU/larp-amd-linux
+6f64d65e and d42779be (`crates/victory-hle/src/modules/xasync.rs`). `XTaskQueueTerminate` ignored `wait` and
+called its callback at once, even while a pool callback of the queue still ran; now each queued task holds its
+queue's count of outstanding callbacks (`Outstanding`, `Hold`), and the termination callback runs when it
+reaches zero: before `XTaskQueueTerminate` returns with `wait`, else on the thread that ends the last callback.
+A callback that terminates its own queue does not wait for itself; a task delivered after termination (a delay
+run out) runs canceled. `XAsyncGetResult` now checks and removes the call under `CALLS`' lock, so two
+concurrent callers cannot both ask the provider for the result, one after its cleanup. The rest of larp's two
+commits was already here (`pending_with` in an `Arc`, delayed callbacks cancelled, `GetStatus` waiting for the
+published result). Unit tests (own prefix): 18 of 18; the two new ones (`terminate_waits_for_a_running_callback`,
+`two_get_results_take_the_result_once`) fail with the switch forced off.
+
+**Point 2: card waits that end (`VICTORY_CARD_WAIT_LIMIT`, 60 s; `=0`: no limit, as before).** After
+ReTerryDavis/ReVIctory PR #306 (from larp #3372). `host/cardwait.rs` `wait_card` replaces every
+`WaitForSingleObject(event, INFINITE)` of a thread waiting for work it sent to the card (`host.rs`: the aside
+copy, the card clock, the late helper, the relay worker, the landing fetches, the written-range fetch, late and
+host submissions; the card-awake thread's last wait, the up-copy check, the test rigs). It wakes every second,
+asks `GetDeviceRemovedReason`, and ends the run with the reason (`fail`) if the device is gone, or after the
+limit: a hang without a reset was an endless freeze with no trace (the heartbeat sites quieten the title's
+watchdog). None of these sites waits for a fence the CPU signals (the title's queue `Wait`s are held on our
+side, never sent), so a legitimate wait is a frame's work; a wait over a second is logged with its length.
+Unit tests: a fence never reached ends at the limit, a removed device at the first tick. Runs:
+`cmp-i135-p42-boat` (4K boat, points 4 and 2), `cmp-i135-p3-boat`, run1303 (29 min in town): no wait over a
+second, no termination that waited, no new warning (the "black frame" lines of the first second of a 4K run
+are in older 4K runs too). Both merged as neutral changes (`merge-rule-neutral-prs`): they act only on a hang
+or a racing termination, cost nothing measurable, `=0` kept.
+
+**Point 3: `VICTORY_RECORD_GUARD`, left aside (branch `i135-record-guard`).** Ported by hand from
+tyr0nsur/Darner e41113d2 (from Gimzzy-Larp 3.0.0): an entry hook at the title's type-0x1a record pusher
+(+0x4e4e010) that kills a set's oldest records with the title's own kill and compacts it before a push takes
+it past its 16-bit capacity (every one of the nine places' bytes is the same in our image). A line says when a
+set of those records passes 0x8000, 0xC000 and 0xF000 bytes. In run1302 (27 min idle in town) and run1303
+(29 min of Carlos's play in town, the guard turned every 10 s): the fullest set reached 0x8010 bytes (683
+records, capacity 0x80e0) and never 0xC000; the guard never acted on either side. Cost fitted on draws
+(`ab-fit.py <log> 150`, 158 phases): +0.00 ms (se 0.30) on the median; 56.7 fps off, 56.6 on. As the mechanism
+was not seen acting, it stays out under the merge rule; the branch is there if a long session or a crash ever
+points at a record set.
