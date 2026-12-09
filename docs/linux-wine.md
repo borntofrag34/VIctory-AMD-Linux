@@ -4455,3 +4455,20 @@ from 1,442 (6.4 GB) to 2,252 (10.2 GB). Over all threads a copy's refresh is 45 
 frame, 1.5 ms of it on the chain that paces the frame; the title's `CopyPageMappings` beside it takes
 10.7 ms a frame in 3.2 calls (one of 36.7 ms). Not measured: how much of what is made is a window over
 memory another window already holds.
+
+**A page remap waits only for the landing that writes its pages: `VICTORY_REMAP_WAITS_WRITERS=1`, the
+launcher's default since 2026-12-09.** The title's `CopyPageMappings` waited for any landing under way;
+at the pool its long calls, 16 to 25 ms, were each the wait for one landing fetching pieces on the
+card's copy queue. With the switch a remap waits only if what is being landed writes the pages it
+remaps. Boat save at 3840x2160 from 2560x1440, preset B, by turns, four runs a side, not filmed (runs
+cmp-i131b-t1 to t4, fps and p90 low): pool 24.4, 23.6, 24.5, 24.0 (18.3, 18.2, 18.2, 17.1) without
+against 25.2, 25.4, 26.1, 26.2 (18.6, 20.0, 20.5, 19.7) with, so 24.1 -> 25.7 (18.0 -> 19.7); cafe 40.7
+-> 40.8, interview 49.2 -> 49.2, boat 37.3 -> 37.2. What the guard protects is a texture read from pages
+on their way: the frame line now counts the textures "found changed after their upload and uploaded
+again" exactly (the warning itself is written for the first 200 and every 1000th), and at a run's end
+they are 783, 772, 883, 640 without and 1046, 640, 726, 786 with; over the pool's seconds 13 to 26
+against 17 to 32. A filmed pair (cmp-i131b-f2-off, -remap: pool 23.7 (17.7) against 24.5 (19.3)),
+looked at from 140 to 154 s: the same pictures; each film shows once, near a cut (the car
+and the truck's underside at 143 s), one frame of the following shot ahead of its turn: on both sides, so
+not the switch's. Not checked: free
+roam, and a 1920x1080 output.

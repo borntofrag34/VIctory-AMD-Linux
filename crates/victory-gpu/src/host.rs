@@ -4740,7 +4740,8 @@ fn lands_before_remap() -> bool {
 /// `VICTORY_REMAP_WAITS_WRITERS=1` (with [`relay`]): a page remap waits for
 /// a landing under way only if what is being landed writes the pages
 /// remapped, and no longer for every landing ([`land_before_remap`]). Off
-/// unless set. At the pool of the boat save (issue #131) the title's long
+/// unless set; the launcher sets it (`scripts/play-1080p.sh`, where the
+/// runs are). At the pool of the boat save (issue #131) the title's long
 /// `CopyPageMappings` calls, 16 to 25 ms, were each the wait for one landing
 /// that stood 23 ms fetching pieces on the card's copy queue (timelines of
 /// cmp-i131-w1-win). A/B-able as `VICTORY_AB=<s>,VICTORY_REMAP_WAITS_WRITERS`
