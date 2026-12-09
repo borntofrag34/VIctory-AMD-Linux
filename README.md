@@ -207,7 +207,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   bounce of the light stand-in, narrow barriers, presents shown at an even pace, BCPack's BC7
   index order, the swizzle modes of textures, sRGB planes in the two-plane present, sampler,
   read-back and render-target fixes, the retail build's write sites, the R9G9B9E5 aliases
-  shared, and a long series of shader translator fixes.
+  shared, and a long series of shader translator fixes. As Darner: views of a partly mapped
+  texture started at its first complete level (09a8468e, from CNF-Larp and DropItLikeItsHot),
+  the rain height map's range taken with its view (39f14dad, from CNF-Larp / larp).
 - **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**: keyboard-and-mouse
   play (the mouse hook, key caps in the prompts, vehicle keys), the story-mode cheats and the
   free camera, the title's hidden settings tabs, the ray-tracing passes left out with ray
@@ -220,7 +222,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   statistics panel, AMD frame generation on the upscaled frames, the idea of making every
   pipeline ahead of a run, the title's range allocator under its lock, textures placed at
   tight alignment, pipeline loads that no longer wait for each other, a pixel program's kill
-  as a discard, FSR's exposure switches, the light volume of particles bounded.
+  as a discard, FSR's exposure switches, the light volume of particles bounded, the
+  checkerboard resolve of the indirect light told apart (PR #864, Tommie Hansen, after
+  ReTerryDavis/ReVIctory b1d65e8).
 - **[TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay)**: descriptor heap fixes, the
   clean test of a range by words, pipeline stream bounds, XAsync's state, host lists landed
   by a helper thread.

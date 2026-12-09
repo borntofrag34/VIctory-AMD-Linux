@@ -3474,8 +3474,21 @@ impl State {
             return false;
         }
         let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
+        // The checkerboard variant of the resolve never ran in issue #134's
+        // runs (boat save and car park, 2026-12-09); should it run, a line
+        // says what its tables hold where xmem #864 puts its light (1, 184).
+        if role == Role::ResolveCheckerboard {
+            let shader = p.stages.first().map(|s| s.shader.hash.as_str()).unwrap_or("");
+            once!(
+                shader,
+                light = %self.uav_note(t, LIGHT),
+                light_cb = %self.uav_note(t, crate::ambient::LIGHT_CB),
+                "the indirect light's resolve: checkerboard variant (_CB) runs, treated as the plain one; views at \
+                 (1, 176) and (1, 184) (issue #134)"
+            );
+        }
         let at = match role {
-            Role::Resolve => LIGHT,
+            Role::Resolve | Role::ResolveCheckerboard => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Alpha => ALPHA,
@@ -3483,7 +3496,7 @@ impl State {
         };
         let image = entry(ResourceType::Uav, at);
         let depth = match role {
-            Role::Resolve => {
+            Role::Resolve | Role::ResolveCheckerboard => {
                 use crate::ambient::{DEPTH_FORMATS, STENCIL};
                 let format = |at| self.table_view_format(t, at);
                 once!(
@@ -3533,7 +3546,7 @@ impl State {
             return bound;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve | Role::ResolveCheckerboard) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         // The miss program's image is of half the picture's size, its depth
         // (32-bit) of the whole.
@@ -3607,6 +3620,47 @@ impl State {
             .filter(|s| s.shader.skin)
             .find_map(|s| Some((read(s, SKIN_ATLAS)?, read(s, SKIN_LAYERS)?)));
         crate::ambient::skin_draw(list, both)
+    }
+
+    /// What the bound compute pipeline's table holds at (root parameter,
+    /// dwords into the table) for an unordered-access view, for a log line:
+    /// whether the shader uses it, the resource's format, dimension, size,
+    /// levels and layers, and the view's format, dimension and level.
+    fn uav_note(&self, t: &crate::pipeline::Translated, (slot, offset): (u8, u32)) -> String {
+        let used = t.used.iter().find(|u| u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset));
+        let Some(used) = used else {
+            return "not used".into();
+        };
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return format!("{:?}, no table", used.kind);
+        };
+        let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else {
+            return format!("{:?}, no view", used.kind);
+        };
+        let (resource, words, uav) = match &view {
+            View::Unordered(r, _, w) => (*r, *w, true),
+            View::Shader(r, w) => (*r, *w, false),
+            other => return format!("{:?}, {}", used.kind, format!("{other:?}").chars().take(40).collect::<String>()),
+        };
+        let Some(host) = crate::resource::host_resource(resource as This) else {
+            return format!("{:?}, no host resource", used.kind);
+        };
+        // SAFETY: a live resource.
+        let d = unsafe { host.GetDesc() };
+        let of_view = match (words, uav) {
+            (None, _) => "own".to_owned(),
+            (Some(w), true) => {
+                let v = crate::descriptor::host::uav_desc(&w);
+                // SAFETY: the union's first fields, as written by the title.
+                let mip = unsafe { v.Anonymous.Texture2D.MipSlice };
+                format!("{} dim {} mip {mip}", v.Format.0, v.ViewDimension.0)
+            }
+            (Some(w), false) => format!("{} (title)", w[0]),
+        };
+        format!(
+            "{:?} resource {} dim {} {}x{}x{} mips {} view {}",
+            used.kind, d.Format.0, d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, of_view
+        )
     }
 
     /// The view a shader of the bound pipeline reads through a table, at

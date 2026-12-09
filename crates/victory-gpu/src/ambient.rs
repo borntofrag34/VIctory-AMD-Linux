@@ -75,6 +75,13 @@ use crate::host::{HostList, host};
 pub(crate) enum Role {
     /// Resolves the diffuse light.
     Resolve,
+    /// The checkerboard variant of the resolve
+    /// (`CS_ScreenProbes_TemporalResolve_CB_*`). Treated as [`Role::Resolve`]:
+    /// it did not run in issue #134's runs (boat save, car park); a line says
+    /// so if it does (lobomfz/VIctory-xmem #864 puts its diffuse light at
+    /// (1, 184), and a stand-in written at (1, 176) would then land in
+    /// another image).
+    ResolveCheckerboard,
     /// Keeps the light visible surfaces send out.
     Radiance,
     /// Adds the lamps' light to what the air scatters (the last program
@@ -92,7 +99,9 @@ pub(crate) enum Role {
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
     let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
-    if has(b"CS_ScreenProbes_TemporalResolve") {
+    if has(b"CS_ScreenProbes_TemporalResolve_CB") {
+        Some(Role::ResolveCheckerboard)
+    } else if has(b"CS_ScreenProbes_TemporalResolve") {
         Some(Role::Resolve)
     } else if has(b"CS_CacheScreenSpaceRadiance") {
         Some(Role::Radiance)
@@ -119,6 +128,9 @@ fn is_miss(container: &[u8]) -> bool {
 /// and reads the scene's depth, and where the other writes the light of
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
+/// Where the checkerboard variant of the resolve writes it, by
+/// lobomfz/VIctory-xmem #864 (after ReTerryDavis/ReVIctory b1d65e8).
+pub(crate) const LIGHT_CB: (u8, u32) = (1, 184);
 /// The scene's depth: (0, 688), a view of format 21
 /// (`R32_FLOAT_X8X24_TYPELESS`, the depth plane). (0, 464) of the same
 /// table, read as the depth until 2026-12-07, is the stencil plane of the
@@ -1330,7 +1342,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air | Role::Alpha => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
-            Role::Resolve => {
+            Role::Resolve | Role::ResolveCheckerboard => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 12, 1);
@@ -1622,6 +1634,15 @@ mod tests {
     #[test]
     fn roles_by_name() {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
+        assert_eq!(
+            role(b"..CS_ScreenProbes_TemporalResolve_ReflectiveCaustics_a911b49c_Wrapped.."),
+            Some(Role::Resolve)
+        );
+        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_CB_a1c765aa_Wrapped.."), Some(Role::ResolveCheckerboard));
+        assert_eq!(
+            role(b"..CS_ScreenProbes_TemporalResolve_CB_ReflectiveCaustics_a1c765aa_Wrapped.."),
+            Some(Role::ResolveCheckerboard)
+        );
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         assert_eq!(role(b"..indirect_light_probes:CS_SpatialFilterAlpha_08e7839f_Wrapped.."), Some(Role::Alpha));
