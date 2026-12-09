@@ -6990,7 +6990,7 @@ mod tests {
     fn a_slot_flipped_ahead_changes_under_a_list_in_the_air() {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
-        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::Win32::System::Threading::CreateEventW;
         use windows::core::{Interface, s};
         struct Finish(u64);
         impl Drop for Finish {
@@ -7088,7 +7088,7 @@ void main() {
             gate.Signal(1).unwrap();
             let event = CreateEventW(None, false, false, None).unwrap();
             done.SetEventOnCompletion(1, event).unwrap();
-            WaitForSingleObject(event, INFINITE);
+            crate::host::cardwait::wait_card(event);
             let read = [data.cast::<u32>().read_volatile(), data.cast::<u32>().add(1).read_volatile()];
             assert!(device.GetDeviceRemovedReason().is_ok());
             assert_eq!(

@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::CreateEventW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
@@ -435,7 +435,7 @@ fn mapped_with(device: &ID3D12Device, batch: bool) -> windows::core::Result<()> 
         } else {
             if a.fence.GetCompletedValue() < a.value {
                 a.fence.SetEventOnCompletion(a.value, a.event)?;
-                WaitForSingleObject(a.event, INFINITE);
+                cardwait::wait_card(a.event);
             }
             DONE.store(target, Ordering::Release);
             // (What batched calls sent before is behind this value too.)
@@ -1226,7 +1226,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         // SAFETY: the clock's fence and this thread's event.
         unsafe {
             if clock.fence.SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+                cardwait::wait_card(event);
             }
         }
         seen = target;
@@ -4927,7 +4927,7 @@ fn late_helper() {
             if host.fence.SetEventOnCompletion(target, event).is_ok() {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
-                WaitForSingleObject(event, INFINITE);
+                cardwait::wait_card(event);
             }
         }
         {
@@ -5111,7 +5111,7 @@ fn relay_worker() {
                 // SAFETY: the host's fence and this thread's event.
                 let waited = unsafe {
                     host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
+                        cardwait::wait_card(event);
                     })
                 };
                 if waited.is_err() {
@@ -5404,6 +5404,7 @@ fn late_line(frames: f64) {
 }
 
 pub(crate) mod aside;
+pub(crate) mod cardwait;
 pub(crate) mod awake;
 mod card_steps;
 mod inflight;
@@ -6784,7 +6785,7 @@ impl Host {
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    cardwait::wait_card(event);
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -6799,7 +6800,7 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                cardwait::wait_card(event);
                 Ok(after)
             })()
             }
@@ -7126,7 +7127,7 @@ impl Host {
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    cardwait::wait_card(self.event);
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -7409,7 +7410,7 @@ impl Host {
                             working(false);
                             #[cfg(feature = "diagnostics")]
                             let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
+                            cardwait::wait_card(self.event);
                             stood(waiting);
                             working(true);
                         }
@@ -8006,7 +8007,7 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
+                        cardwait::wait_card(self.event);
                         stood(started);
                         working(true);
                     }

@@ -922,7 +922,7 @@ pub(crate) mod tests {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::*;
-    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows::core::Interface;
 
     const WORKER_CS: &str = r#"
@@ -1168,7 +1168,7 @@ void main() {
                 self.fence
                     .SetEventOnCompletion(self.submitted, self.event)
                     .unwrap();
-                WaitForSingleObject(self.event, INFINITE);
+                crate::host::cardwait::wait_card(self.event);
                 self.allocator.Reset().unwrap();
                 self.list.Reset(&self.allocator, None).unwrap();
             }
@@ -3994,7 +3994,7 @@ mod bare_cost {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Graphics::Dxgi::*;
-    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows::Win32::System::Threading::CreateEventW;
     use windows::core::Interface;
 
     use crate::dxc::compile;
@@ -4412,7 +4412,7 @@ void work() {
                 self.queue.ExecuteCommandLists(&[Some(run)]);
                 self.queue.Signal(&self.fence, self.submitted).unwrap();
                 self.fence.SetEventOnCompletion(self.submitted, self.event).unwrap();
-                WaitForSingleObject(self.event, INFINITE);
+                crate::host::cardwait::wait_card(self.event);
                 self.allocator.Reset().unwrap();
                 self.list.Reset(&self.allocator, None).unwrap();
             }
