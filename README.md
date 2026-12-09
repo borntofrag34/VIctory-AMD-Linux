@@ -216,7 +216,8 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   read-back and render-target fixes, the retail build's write sites, the R9G9B9E5 aliases
   shared, and a long series of shader translator fixes. As Darner: views of a partly mapped
   texture started at its first complete level (09a8468e, from CNF-Larp and DropItLikeItsHot),
-  the rain height map's range taken with its view (39f14dad, from CNF-Larp / larp).
+  the rain height map's range taken with its view (39f14dad, from CNF-Larp / larp), the title's
+  record sets kept from passing their 16-bit capacity (e41113d2, Lucid, from Gimzzy-Larp).
 - **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**: keyboard-and-mouse
   play (the mouse hook, key caps in the prompts, vehicle keys), the story-mode cheats and the
   free camera, the title's hidden settings tabs, the ray-tracing passes left out with ray
