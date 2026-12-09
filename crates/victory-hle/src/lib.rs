@@ -38,6 +38,11 @@ pub use modules::gameinput::mapmouse;
 /// launcher to place.
 #[cfg(windows)]
 pub use modules::gameinput::prompts;
+/// The title's record sets kept from passing their 16-bit capacity
+/// (`VICTORY_RECORD_GUARD`, on; from Darner e41113d2), for the launcher to
+/// place.
+#[cfg(windows)]
+pub mod record_guard;
 mod registry;
 pub mod runtime;
 /// Story-mode cheats by the game's own functions, asked for with key chords
