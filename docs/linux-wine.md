@@ -4532,3 +4532,68 @@ thread that asks for it and hold no queue; it needs a reboot and is not tried), 
 again by the size of what they last recorded, so that fewer grow (not written). Upstream, the change
 belongs in RADV (chunks kept over a reset) or in the kernel (an unmap that holds only what reads the
 range).
+
+### Three picture fixes from Darner and xmem: `VICTORY_FILLED_LEVELS` and `VICTORY_RAIN_RANGE` on, the checkerboard resolve told apart (issue #134, runs cmp-i134-*, run1300-1301, 2026-12-09)
+
+RX 7900 GRE, `play-1080p.sh`'s settings (1920x1080 out, FSR 3.1.6 balanced, render 1129x635, preset B detail),
+RT off. Scripted runs with `VICTORY_KBM_GTA=0 VICTORY_MOUSE_CAMERA=0 VICTORY_PROMPTS=xbox VICTORY_CHEATS=0`.
+Scripts in `~/.local/share/victory-watch/i134/` (`p2.sh`, `p13.sh`, `p1-series.sh`, `drive.sh`, `closeup.py`).
+
+**Point 2: the checkerboard variant of the indirect light's resolve (lobomfz/VIctory-xmem PR #864).** xmem
+writes the stand-in of `CS_ScreenProbes_TemporalResolve_CB_*` at (1, 184), not (1, 176). A one-time line
+said which variant runs and what both slots hold: in the boat save (interview included, `cmp-i134-p2-boat`)
+and the car park (`cmp-i134-p2-park`) only the plain resolve runs (shader `34fb51b8a0312e82`), and its
+(1, 176) and (1, 184) are both R32_UINT 2D textures of the render size (1129x635, one level). So the
+checkerboard variant never ran, and the stand-in's format and size check would not have told the two
+slots apart if it had. Nothing of xmem's fix is ported: `ambient::role` tells `_CB` apart
+(`Role::ResolveCheckerboard`, handled as `Resolve`) and a warning says so, with what the two slots hold,
+should it ever run.
+
+**Point 1: `VICTORY_FILLED_LEVELS` (on; `=0` as before; a `VICTORY_AB` switch).** Ported by hand from
+tyr0nsur/Darner 09a8468e (from CNF-Larp's `LARP_FILLED_LEVELS`, from DropItLikeItsHot 827990626). A texture
+the title has mapped only some levels of was uploaded with zeros for the rest, and its views showed them
+(black or flickering textures) until it was read again, at most every 30 frames. Now the read notes, by
+64 KiB block, the first level from which every level is there (`texture.rs` `complete_from`,
+`level_runs`); the host copy takes that note when the upload is submitted (`note_filled`,
+`HostTexture::filled_from`), its 2D and 2D-array views start there (`make_twinned`, before `from_base`),
+and its slots are made again once that upload has run when the level changes. A texture lacking levels is
+looked at every 8 frames and read as soon as the next finer level is there. Darner's
+`DARNER_SLOT_REMAKE_SAME` (off there since 2ad3e3dc) is not taken. The count line ("reads that found
+levels without bytes uploaded, views made again ..., reads made early"), last values of each run:
+
+| Run | uploads with levels missing | views made again | reads early |
+|---|---|---|---|
+| Boat save, 240 s, six runs (`cmp-i134-s{1..6}-on`) | 82 to 128 | 128 to 144 | 0 |
+| Car park, still, 110 s (`cmp-i134-p13-park`) | 64 | 94 | 0 |
+| Town drive in rain, by hand (`run1300-i134-town-drive`, ~6 min) | 256 | 274 | 0 |
+
+- Cost: the drive alternated it every 10 s (`VICTORY_AB=10,VICTORY_FILLED_LEVELS`, 14 phases a side): 61.6
+  fps off, 62.9 on (p90 18.5 ms against 17.5), with fewer draws in the "on" phases; fitted on draws
+  (`ab-fit.py <log> 150`) +0.11 ms (se 0.25) on the median: neutral.
+- Picture: six boat runs a side by turns, every frame kept at 224-232 s, the #77 close-up found in each by
+  likeness to run 397's (`closeup.py`): the twelve are clean, the man's beard, shirt and cap whole on both
+  sides. #77's fault (about one run in four) came in none, so the series does not show the fix helping;
+  `film-dark.py` gives ~2,000 "patches" a film on both sides in these moving shots (motion, not a fault).
+  Carlos's eye on the town drive: nothing wrong.
+- Merged as a neutral change (`merge-rule-neutral-prs`): it acts (above), no measurable cost, clean
+  picture, `=0` kept.
+
+**Point 3: `VICTORY_RAIN_RANGE` (on, as at the source; `=0` leaves the title alone; `=watch` counts only).** Ported by hand
+from Darner 39f14dad (from CNF-Larp / larp `rainrange.rs`). The rain height map's build
+(`pass_weathering_heightmap_build`) reads the phase's top and bottom (phase+0xf50) when the render thread
+records it; the next tick may have written the next frame's by then, and a frame's depth would be read
+with the wrong range (ground fog jumping for a frame). `crates/victory-loader/src/rain_range.rs`: an entry
+hook on `pass_rain_collision_render_prepare_q` (+0x200e050) whose after stub copies the pair, and the
+build's two getter calls (+0x359defd, +0x359df10) changed by the new `callhook::call_returning` into a stub
+that loads the copy's address into `rax` and returns (the getter is `mov rax, [rip+x]; ret`: no other
+register changes; Darner calls a Rust function there). Every byte is compared with our
+`game_scarlett_master.exe` first (Darner's table is for the same build), retail build only.
+- The height map is built only in rain: no count line in dry runs (`cmp-i134-p13-*`).
+- In rain (`Ctrl+Alt+7`, the next weather locked), driving through town with `=watch` (the title reads the
+  phase as it always did; run1300): **0 of 19,085 reads** came after the phase's range had moved on, and
+  Carlos saw the fog steady: the case Darner fixes did not happen in that drive.
+- On anyway, at Carlos's word ("si ça peut corriger un défaut que je peux voir plus tard"): it costs two
+  small stubs a frame, and the range may move faster than in a town drive (flight, a fast climb, rain
+  setting in). Checked on: a drive in rain with the build reading the copy (run1301, FSR 3.1.6 quality):
+  rain and ground fog right to his eye, no crash. Not counted with it on: in that mode the copy is what is
+  read, and the line counts the moved ranges it saved.
