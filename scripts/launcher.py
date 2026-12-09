@@ -94,14 +94,14 @@ def preset_text(st):
 
 # How far the detailed models and the small objects reach, within the lighter details (preset B's
 # VICTORY_LOD_SCALE=0.35 and VICTORY_SMALL_CULL=2.5; the distance is scale * 950 + 50 m, detail.rs).
-# The title's own distances are the window's default since 2026-12-09 evening, at Carlos's word (with
-# preset B's, details came in too late when driving); scripts/play-1080p.sh by itself keeps preset B's.
+# The middle is the window's default since 2026-12-09 evening, at Carlos's word after driving with each
+# (with preset B's, details came in too late); scripts/play-1080p.sh by itself keeps preset B's.
 DISTANCES = [
-    ("title", "Du jeu", "Par défaut. Les distances du jeu (1 000 m, petits objets comme à "
-     "l'origine) : les détails apparaissent tôt, quelques images par seconde de moins en ville "
-     "(non mesuré en conduite). Les ombres allégées restent."),
-    ("middle", "Moyenne", "Modèles détaillés jusqu'à 620 m, petits objets coupés 1,5 fois plus "
-     "tôt. Non mesuré."),
+    ("middle", "Moyenne", "Par défaut. Modèles détaillés jusqu'à 620 m, petits objets coupés "
+     "1,5 fois plus tôt. Non mesuré."),
+    ("title", "Du jeu", "Les distances du jeu (1 000 m, petits objets comme à l'origine) : les "
+     "détails apparaissent le plus tôt, quelques images par seconde de moins en ville (non "
+     "mesuré en conduite). Les ombres allégées restent."),
     ("near", "Proche (préréglage B)", "Modèles détaillés jusqu'à 382 m, petits objets coupés "
      "2,5 fois plus tôt : le plus rapide (58 → 64 fps au parking avec les ombres allégées), "
      "mais les détails apparaissent tard en voiture."),
@@ -132,7 +132,7 @@ FRAMEGEN_TEXT = ("Une image calculée par FidelityFX d'AMD entre deux images du 
                  "Pour un écran à 120 Hz ou plus. La limite d'images compte celles du jeu "
                  "(60 → 120 affichées) ; celle de MangoHud.conf est levée.")
 DEFAULTS = {
-    "resolution": "1080", "upscaler": "fsr3", "preset": "auto", "detail": True, "distance": "title",
+    "resolution": "1080", "upscaler": "fsr3", "preset": "auto", "detail": True, "distance": "middle",
     "framegen": False,
     "fps": "60", "monitor": "HDMI-1", "windowed": False, "hud": True, "kbm": True,
     "prompts": "keyboard", "cheats": True, "skip_intro": True, "save": "",
