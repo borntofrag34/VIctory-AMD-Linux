@@ -223,6 +223,42 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     unsafe { write_code(site, &call) }
 }
 
+/// Makes the `call target` at `site` give `value` in `rax` without calling
+/// `target`: the call goes to a stub of ours that loads `value` and
+/// returns, leaving every other register and the flags as they were (so it
+/// stands for a getter such as `mov rax, [rip+x]; ret` whatever its
+/// callers assume of it). With `before`, the stub first runs that routine
+/// as [`redirect_call`]'s thunk does (every volatile register saved). For
+/// this call site only. Refuses (and changes nothing) unless the five
+/// bytes there are that call. (After tyr0nsur/Darner 39f14dad's
+/// `call_site`, which calls a Rust function in the getter's place.)
+///
+/// # Safety
+/// `site` is mapped title code that no thread runs yet.
+pub unsafe fn call_returning(site: usize, target: usize, value: u64, before: Option<Before>) -> Result<()> {
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    if !is_call_to(found, site, target) {
+        bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
+    }
+    let mut load = vec![0x48, 0xB8];
+    load.extend(value.to_le_bytes()); // mov rax, value
+    let stub = match before {
+        None => {
+            load.push(0xC3); // ret
+            place(site, &load)?
+        }
+        Some(before) => {
+            let ret = place(site, &[0xC3])?;
+            place(site, &before_thunk(before as usize, &load, ret))?
+        }
+    };
+    let mut call = vec![0xE8];
+    call.extend(rel32(site + 5, stub)?);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(site, &call) }
+}
+
 /// The address of a stub that calls `after` (see the module); one per
 /// routine, made once. `near_to` is the entry it will serve: the room for
 /// thunks and stubs goes near it when this is the first code placed, so the
@@ -376,6 +412,45 @@ mod tests {
         );
         assert_eq!(seen[0].ret as usize, site + 5);
         assert_eq!((seen[1].rcx, seen[1].r9), (5, 8));
+    }
+
+    static RETURNING_SEEN: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn count_call(_regs: *mut Regs) {
+        RETURNING_SEEN.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `call target` then `add rax, rbx`, with rbx = 7: the site's call
+    /// gives the value asked for and the other registers stay.
+    #[test]
+    fn a_call_made_to_return_a_value_keeps_the_other_registers() {
+        let target = four as *const () as usize;
+        // push rbx | mov ebx, 7 | sub rsp,0x20 | call target | add rsp,0x20 | add rax, rbx | pop rbx | ret
+        let code = [
+            0x53, 0xBB, 7, 0, 0, 0, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x20, 0x48,
+            0x01, 0xD8, 0x5B, 0xC3,
+        ];
+        for counted in [false, true] {
+            let page = code_page(target, &code);
+            let site = page + 10;
+            let rel = rel32(site + 5, target).unwrap();
+            // SAFETY: our fresh memory, readable, writable and executable.
+            unsafe { std::ptr::copy_nonoverlapping(rel.as_ptr(), (site + 1) as *mut u8, 4) };
+            // SAFETY: our executable page with that four-argument Win64 routine.
+            let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(page) };
+            assert_eq!(f(1, 2, 3, 4), 1241);
+            let before = counted.then_some(count_call as Before);
+            // Wrong target: refused, nothing changed.
+            // SAFETY: our page, not running.
+            assert!(unsafe { call_returning(site, target + 1, 100, before) }.is_err());
+            assert_eq!(f(1, 2, 3, 4), 1241);
+            // SAFETY: our page, not running.
+            unsafe { call_returning(site, target, 100, before) }.unwrap();
+            let seen = RETURNING_SEEN.load(Ordering::Relaxed);
+            assert_eq!(f(1, 2, 3, 4), 107);
+            assert_eq!(f(5, 6, 7, 8), 107);
+            assert_eq!(RETURNING_SEEN.load(Ordering::Relaxed) - seen, if counted { 2 } else { 0 });
+        }
     }
 
     #[test]

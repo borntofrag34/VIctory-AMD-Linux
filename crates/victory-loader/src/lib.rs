@@ -40,6 +40,8 @@ pub mod prepare;
 pub(crate) mod publish;
 #[cfg(windows)]
 pub mod queue_hook;
+#[cfg(windows)]
+pub mod rain_range;
 pub mod range_allocator;
 pub mod resolution;
 pub mod resolve;
