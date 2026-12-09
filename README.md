@@ -61,7 +61,8 @@ What is in these figures:
   objects culled (58 -> 64 fps in the car park), and three of the title's ray-tracing passes
   that find nothing with ray tracing off are left out.
 - **The pool is the slow scene at both sizes**, and the card is not all that holds it there (82
-  to 88 % busy; 74 to 79 % on the system's driver): 5,800 to 9,300 draws a frame, the title's
+  to 88 % busy; on the system's driver 87 % at 3840x2160, 79 % before
+  `VICTORY_LIST_BY_SIZE`): 5,800 to 9,300 draws a frame, the title's
   render thread and the card waiting for each other in turn
   ([docs/linux-wine.md](docs/linux-wine.md), issue #131).
 - **The system's driver now has most of what the patched one gave; the patch is worth 1.5 fps
@@ -82,8 +83,11 @@ What is in these figures:
   | The pool | 24.7 (19.2) | **28.4** (22.3) | 30.0 (24.0) |
   | Jason's boat | 37.2 (32.6) | **38.5** (35.2) | 38.4 (35.1) |
 
-  The patched driver itself reads the same with and without the switch. Not measured with it:
-  a 1920x1080 output, free roam, a long session.
+  The patched driver itself reads the same with and without the switch. At 1920x1080 on the
+  system's driver, one run a side only (runs cmp-i131-s8-h1-off, -size): pool 36.8 -> 41.3
+  (p90 low 26.5 -> 28.7), boat 59.0 -> 61.3 (51.9 -> 56.8), café 69.6 -> 69.7 (55.3 -> 57.3),
+  interview 93.9 -> 92.1 (72.9 -> 61.4, the machine was busy when that run began). Not
+  measured with it: free roam, a long session.
 - **What the patched driver gave before that (2026-12-09 morning).** The RADV that
   `scripts/build-radv-keep-chunks.sh` builds (one patch, see "Run it on Linux") keeps the
   pieces instead of unmapping them. The 3840x2160 run above, the system's driver against it
@@ -173,7 +177,7 @@ scripts/play-1080p.sh --warm             # after a first run: every pipeline it 
   above use it from then on and say so in their first lines; `VICTORY_RADV_KEEP_CHUNKS=0`
   before a launcher, or deleting that folder, goes back to the system's driver. Its first run
   makes every pipeline again (a minute or two of stutter, or `scripts/play-1080p.sh --warm`).
-  It is a modified driver, run so far on one RX 7900 GRE for half a dozen four-minute runs; an
+  It is a modified driver, run so far on one RX 7900 GRE for some sixty four-minute runs; an
   earlier form of the patch hung the card once. What it changes and why is in
   [docs/linux-wine.md](docs/linux-wine.md) (issue #131).
 - FSR: put AMD's `amd_fidelityfx_upscaler_dx12.dll` in `~/.local/share/victory/fidelityfx/`

@@ -4702,8 +4702,14 @@ patch's gain (issue #131 suite 3, 2026-12-09 evening).** linux-wine 7ad1880c99 a
 - No amdgpu line in the kernel's log over the 21 runs. Unit tests of `victory-gpu` under Wine: 549
   pass, the 4 that fail are the 4 that fail on linux-wine.
 - **Not checked**: free roam and a long session with it (the order host lists are taken in changes
-  nothing they record, but only the boat save ran); a 1920x1080 output; `VICTORY_THIN=0` (the switch
+  nothing they record, but only the boat save ran); `VICTORY_THIN=0` (the switch
   then only changes which idle host list a cut takes).
+- **A 1920x1080 output** (`balanced`), the system's driver, one run a side after a warm-up, so an
+  indication and no more (runs cmp-i131-s8-h1-off, -size; the series was cut short at the owner's
+  word): pool 36.8 -> 41.3 fps (p90 low 26.5 -> 28.7), boat 59.0 -> 61.3 (51.9 -> 56.8), cafe 69.6 ->
+  69.7 (55.3 -> 57.3), interview 93.9 -> 92.1 (72.9 -> 61.4; load average 15 when that run began).
+  The driver's count is no help there (no line on either side); by our count 306 host lists went
+  up a class for 4,667 (pool 7 for 360).
 
 ### Three picture fixes from Darner and xmem: `VICTORY_FILLED_LEVELS` and `VICTORY_RAIN_RANGE` on, the checkerboard resolve told apart (issue #134, runs cmp-i134-*, run1300-1301, 2026-12-09)
 
