@@ -409,7 +409,8 @@ class Launcher(Adw.ApplicationWindow):
                     "annoncée au jeu. Ignore résolution et FSR.")
         if RADV.is_file():
             self.switch(more, "radv", "Pilote RADV patché",
-                        "Garde les morceaux de flux de commandes : piscine 23.7 → 29.1 fps. "
+                        "Activé par défaut. Garde les morceaux de flux de commandes : piscine "
+                        "28.4 → 30.0 fps en 4K (23.7 → 29.1 avant VICTORY_LIST_BY_SIZE). "
                         "Désactivé : le pilote du système.")
         self.choice(more, "build", "Build", self.builds)
         self.switch(more, "terminal", "Sortie dans un terminal",
