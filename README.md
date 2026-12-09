@@ -132,8 +132,8 @@ GAME_EXE=<your copy's executable> scripts/play-1080p.sh   # or the script launch
 scripts/play-1080p.sh --warm             # after a first run: every pipeline it met made ahead, with a running count
 ```
 
-- `scripts/launcher.sh`: a window with the usual choices (resolution, FSR, frame rate,
-  monitor, keyboard and mouse, save...), a line under each saying what it does. It runs
+- `scripts/launcher.sh`: a window with the usual choices (resolution, FSR, frame rate, AMD's
+  frame generation, monitor, keyboard and mouse, save...), a line under each saying what it does. It runs
   `play-1080p.sh` with them and keeps that line as a script, `~/.config/victory/last-launch.sh`,
   which plays again without the window. `--install`: an entry in the desktop's menu. Needs
   GTK 4, libadwaita and PyGObject.

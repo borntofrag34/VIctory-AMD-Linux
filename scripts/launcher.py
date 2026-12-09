@@ -31,6 +31,7 @@ GAMES = HOME / "Games"
 SHARE = HOME / ".local" / "share" / "victory"
 FX_DIR = Path(os.environ.get("FIDELITYFX_DIR", SHARE / "fidelityfx-sdk240"))
 DRIVER_FSR = Path(os.environ.get("FSR4_LIBRARY", SHARE / "amdxcffx64.dll"))
+FRAMEGEN = FX_DIR / "amd_fidelityfx_framegeneration_dx12.dll"
 RADV = Path(os.environ.get("VICTORY_RADV_DIR", SHARE / "radv-keep-chunks")) / \
     "install/share/vulkan/icd.d/radeon_icd.x86_64.json"
 TARGET = REPO / "target" / "x86_64-pc-windows-msvc"
@@ -105,8 +106,15 @@ PROMPTS = [
     ("xbox", "Boutons Xbox", "Les images de boutons du jeu."),
     ("auto", "Auto", "Boutons si une manette est branchée au démarrage, touches sinon."),
 ]
+# Frame generation (VICTORY_FIDELITYFX_FRAMEGEN=1), as measured on 2026-12-09 at 1920x1080 with FSR 3.1.6
+# (issue #131, runs cmp-i131-fg1 and fgp1; docs/linux-wine.md, "AMD frame generation").
+FRAMEGEN_TEXT = ("Une image calculée par FidelityFX d'AMD entre deux images du jeu : deux fois plus "
+                 "d'images affichées (parking 71 → 120, piscine 40 → 75), mais 3 à 13 images du jeu "
+                 "en moins par seconde, et le jeu répond toujours au rythme de ses propres images. "
+                 "Pour un écran à 120 Hz ou plus. La limite d'images compte celles du jeu "
+                 "(60 → 120 affichées) ; celle de MangoHud.conf est levée.")
 DEFAULTS = {
-    "resolution": "1080", "upscaler": "fsr3", "preset": "auto", "detail": True,
+    "resolution": "1080", "upscaler": "fsr3", "preset": "auto", "detail": True, "framegen": False,
     "fps": "60", "monitor": "HDMI-1", "windowed": False, "hud": True, "kbm": True,
     "prompts": "keyboard", "cheats": True, "skip_intro": True, "save": "",
     "lab_hud": False, "safe": False, "series_s": False, "radv": True, "build": "diag", "terminal": False,
@@ -136,6 +144,40 @@ def monitors():
             label += ", principal"
         found.append((f[-1], label))
     return found
+
+
+def refresh_rates():
+    """The current refresh rate in Hz of each connected output xrandr lists, by name; the primary
+    one also under ""."""
+    try:
+        out = subprocess.run(["xrandr"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    rates, names = {}, []
+    for line in out.splitlines():
+        head = re.match(r"(\S+) connected( primary)?", line)
+        if head:
+            names = [head[1]] + ([""] if head[2] else [])
+            continue
+        if not line.startswith(" "):
+            names = []
+        now = re.search(r"([\d.]+)\*", line)
+        if now and names:
+            for name in names:
+                rates.setdefault(name, float(now[1]))
+    return rates
+
+
+def framegen_text(st, rates):
+    """What frame generation does, and what stands in its way with these choices."""
+    if st["series_s"] or st["upscaler"] == "title":
+        return "Sans effet sans FSR : elle prend ses données à l'agrandissement du FSR."
+    hz = rates.get(st["monitor"])
+    if hz and hz < 100:
+        screen = st["monitor"] or "L'écran principal"
+        return FRAMEGEN_TEXT + (f" <b>⚠ {screen} est à {hz:.0f} Hz :</b> il ne montre pas plus de "
+                                f"{hz:.0f} images, rien à y gagner.")
+    return FRAMEGEN_TEXT
 
 
 def saves():
@@ -170,6 +212,7 @@ def game_running():
 def plan(st):
     """The environment, the words after play-1080p.sh and what cannot be done, for choices st."""
     env, words, settings, problems = {}, [], [], []
+    framegen = False
     series_s = st["series_s"]
     lab_hud = st["lab_hud"] and st["hud"]
     if series_s:
@@ -206,13 +249,21 @@ def plan(st):
             settings.append("VICTORY_FSR_VERSION=4.1.2")
         if up != "title" and (st["preset"] != "auto" or st["resolution"] == "2160"):
             settings.append(f"VICTORY_FSR_4K={preset_of(st)}")
+        if st["framegen"] and up != "title":
+            if FRAMEGEN.is_file():
+                settings.append("VICTORY_FIDELITYFX_FRAMEGEN=1")
+                framegen = True
+            else:
+                problems.append(f"Pas de {FRAMEGEN.name} dans {FX_DIR} : pas de génération "
+                                "d'images (docs/linux-wine.md, « AMD frame generation »).")
     if not st["detail"]:
         settings += ["VICTORY_SHADOW_CASCADES=0", "VICTORY_LOD_SCALE=0",
                      "VICTORY_LOW_SHADOWS=0", "VICTORY_SMALL_CULL=0"]
     interval = {"30": "33.333", "120": "8.333", "0": "0"}.get(st["fps"])
     if interval:
         settings.append(f"VICTORY_FRAME_INTERVAL_MS={interval}")
-    if st["fps"] in ("120", "0") and st["hud"] and not lab_hud:
+    # MangoHud's limit counts every present, the generated ones too.
+    if (st["fps"] in ("120", "0") or framegen) and st["hud"] and not lab_hud:
         env["MANGOHUD_CONFIG"] = "read_cfg,fps_limit=0"
     if not st["kbm"]:
         settings += ["VICTORY_KBM_GTA=0", "VICTORY_MOUSE_CAMERA=0"]
@@ -289,6 +340,7 @@ class Launcher(Adw.ApplicationWindow):
         self.choices = {}
 
         self.monitors = [("", "Écran principal")] + monitors()
+        self.rates = refresh_rates()
         if self.st["monitor"] not in [m for m, _ in self.monitors]:
             self.st["monitor"] = ""
         self.saves = [("", "Ma partie (victory.toml)")] + saves()
@@ -313,6 +365,7 @@ class Launcher(Adw.ApplicationWindow):
                     "petits objets coupés plus tôt : 58 → 64 fps au parking. Désactivé : les "
                     "détails du jeu.")
         self.choice(g, "fps", "Images par seconde", FRAME_RATES)
+        self.switch(g, "framegen", "Génération d'images (AMD FidelityFX)", FRAMEGEN_TEXT)
 
         g = self.group(page, "Écran", None)
         self.choice(g, "monitor", "Moniteur",
@@ -446,6 +499,8 @@ class Launcher(Adw.ApplicationWindow):
         for key in ("resolution", "upscaler"):
             self.rows[key].set_sensitive(not st["series_s"])
         self.rows["preset"].set_sensitive(not st["series_s"] and st["upscaler"] != "title")
+        self.rows["framegen"].set_sensitive(not st["series_s"] and st["upscaler"] != "title")
+        self.rows["framegen"].set_subtitle(framegen_text(st, self.rates))
         self.rows["prompts"].set_sensitive(st["kbm"])
         self.rows["lab_hud"].set_sensitive(st["hud"])
         # Each list's line under it: the chosen entry's text (some depend on other choices).
