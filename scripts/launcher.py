@@ -42,9 +42,8 @@ RESOLUTIONS = [
     ("1080", "1080p", "1920 × 1080 : le réglage mesuré le plus rapide sur la 7900 GRE. L'interface garde "
      "sa taille."),
     ("1440", "1440p", "2560 × 1440, pour un écran 1440p : même réglage, l'interface à la bonne taille."),
-    ("2160", "4K (Lab)", "3840 × 2160, réglages du PortWatch Lab : sortie 4K, image calculée en "
-     "2560 × 1440, FSR en Qualité, compteur MangoHud détaillé. Bien plus lourd (piscine "
-     "~25-29 fps)."),
+    ("2160", "4K", "3840 × 2160, image calculée en 2560 × 1440 avec le FSR en Qualité (Auto) : "
+     "bien plus lourd (piscine ~25-29 fps)."),
 ]
 UPSCALERS = [
     ("fsr3", "FSR 3.1.6", "Par défaut : nette, et le même coût que le FSR pilote."),
@@ -55,7 +54,7 @@ UPSCALERS = [
     ("title", "Upscaler du jeu", "La FidelityFX du titre, depuis 1280 × 720 : plus floue."),
 ]
 PRESETS = [
-    ("auto", "Auto", "Équilibré ; Qualité en 4K (Lab)."),
+    ("auto", "Auto", "Équilibré ; Qualité en 4K."),
     ("native", "Natif", "Image calculée à la taille de sortie, FSR en anti-aliasing seul : la plus "
      "nette, la plus lourde."),
     ("quality", "Qualité", "Calculée aux 2/3 de la sortie. Au bateau, un triangle noir y "
@@ -84,7 +83,7 @@ DEFAULTS = {
     "resolution": "1080", "upscaler": "fsr3", "preset": "auto", "detail": True,
     "fps": "60", "monitor": "HDMI-1", "windowed": False, "hud": True, "kbm": True,
     "prompts": "keyboard", "cheats": True, "skip_intro": True, "save": "",
-    "safe": False, "series_s": False, "radv": True, "build": "diag", "terminal": False,
+    "lab_hud": False, "safe": False, "series_s": False, "radv": True, "build": "diag", "terminal": False,
     "extra": "",
 }
 
@@ -146,11 +145,11 @@ def plan(st):
     """The environment, the words after play-1080p.sh and what cannot be done, for choices st."""
     env, words, settings, problems = {}, [], [], []
     series_s = st["series_s"]
-    lab = st["resolution"] == "2160" and not series_s
+    lab_hud = st["lab_hud"] and st["hud"]
     if series_s:
         words.append("--series-s")
-    elif lab:
-        words.append("--lab")
+    if lab_hud:
+        words.append("--lab-hud")
     if st["safe"]:
         words.append("--safe")
     if st["windowed"]:
@@ -164,12 +163,11 @@ def plan(st):
     if not series_s:
         if st["resolution"] == "1440":
             settings.append("VICTORY_OUTPUT=2560x1440")
+        elif st["resolution"] == "2160":
+            settings += ["VICTORY_OUTPUT=3840x2160", "VICTORY_UI_PLANE_720=0"]
         up = st["upscaler"]
         if up == "title":
             env["FIDELITYFX_DIR"] = "none"
-            if lab:
-                problems.append("Le réglage Lab demande FSR : choisis un FSR, pas l'upscaler "
-                                "du jeu.")
         elif not (FX_DIR / "amd_fidelityfx_upscaler_dx12.dll").is_file():
             problems.append(f"Pas de amd_fidelityfx_upscaler_dx12.dll dans {FX_DIR} : "
                             "seul l'upscaler du jeu est possible.")
@@ -180,15 +178,18 @@ def plan(st):
             if not DRIVER_FSR.is_file():
                 problems.append(f"Pas de {DRIVER_FSR} : le FSR pilote n'est pas là.")
             settings.append("VICTORY_FSR_VERSION=4.1.2")
-        if up != "title" and st["preset"] != "auto":
-            settings.append(f"VICTORY_FSR_4K={st['preset']}")
+        preset = st["preset"]
+        if preset == "auto" and st["resolution"] == "2160":
+            preset = "quality"
+        if up != "title" and preset != "auto":
+            settings.append(f"VICTORY_FSR_4K={preset}")
     if not st["detail"]:
         settings += ["VICTORY_SHADOW_CASCADES=0", "VICTORY_LOD_SCALE=0",
                      "VICTORY_LOW_SHADOWS=0", "VICTORY_SMALL_CULL=0"]
     interval = {"30": "33.333", "120": "8.333", "0": "0"}.get(st["fps"])
     if interval:
         settings.append(f"VICTORY_FRAME_INTERVAL_MS={interval}")
-    if st["fps"] in ("120", "0") and st["hud"] and not lab:
+    if st["fps"] in ("120", "0") and st["hud"] and not lab_hud:
         env["MANGOHUD_CONFIG"] = "read_cfg,fps_limit=0"
     if not st["kbm"]:
         settings += ["VICTORY_KBM_GTA=0", "VICTORY_MOUSE_CAMERA=0"]
@@ -319,6 +320,9 @@ class Launcher(Adw.ApplicationWindow):
         more = Adw.ExpanderRow(title="Plus d'options",
                                subtitle="Dépannage, pilote, build, réglages à la main.")
         g.add(more)
+        self.switch(more, "lab_hud", "Compteur détaillé du Lab",
+                    "MangoHud avec les champs du rapport PortWatch Lab (fps, temps d'image, "
+                    "carte, VRAM, RAM, CPU) à la place de MangoHud.conf, sans limite d'images.")
         self.switch(more, "safe", "Mode sûr",
                     "Sans les techniques récentes et plus rapides : le premier essai quand "
                     "quelque chose cloche.")
@@ -420,6 +424,7 @@ class Launcher(Adw.ApplicationWindow):
             self.rows[key].set_sensitive(not st["series_s"])
         self.rows["preset"].set_sensitive(not st["series_s"] and st["upscaler"] != "title")
         self.rows["prompts"].set_sensitive(st["kbm"])
+        self.rows["lab_hud"].set_sensitive(st["hud"])
         self.preview.get_buffer().set_text(script(st).rstrip("\n"))
         self.watch()
 

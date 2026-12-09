@@ -5,7 +5,7 @@ Moved here from the README on 2026-12-07.
 The [PortWatch Lab](https://portwatch-vi.xyz/lab/) compares builds at one setting:
 a 3840x2160 output rendered at 2560x1440 and upscaled (FSR on Quality), no frame
 generation. `scripts/play-1080p.sh --lab` (until 2026-12-09 `scripts/play-lab.sh`, which
-still runs it; "4K (Lab)" in `scripts/launcher.sh`) is `play-1080p.sh` at that setting, with
+still runs it; in `scripts/launcher.sh`: "4K" and "Compteur détaillé du Lab") is `play-1080p.sh` at that setting, with
 MangoHud's counter on screen. The title puts out 3840x2160 itself (the log says
 `render=[2560, 1440] output=[3840, 2160]` at FSR's first dispatch); on a smaller
 monitor the window shows it shrunk, as the driver's supersampling would. No

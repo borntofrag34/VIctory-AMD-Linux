@@ -236,10 +236,11 @@
 # by which people away from lamps can be made out at night.
 #   scripts/play-1080p.sh [play.sh options] [KEY=VALUE ...]
 #   scripts/play-1080p.sh --lab [...]   the PortWatch Lab's settings (docs/lab.md): a 3840x2160
-#                                       output drawn at 2560x1440, FSR on quality, MangoHud's
-#                                       counter at the Lab's fields (LAB_LOG=1: its frame-time log
-#                                       from 60 s, LAB_LOG_SECONDS long, into LAB_LOG_DIR);
+#                                       output drawn at 2560x1440, FSR on quality, and --lab-hud;
 #                                       stops if no FSR DLL is found. Was scripts/play-lab.sh
+#   scripts/play-1080p.sh --lab-hud [...]  MangoHud's counter at the Lab's fields, whatever the
+#                                       size (LAB_LOG=1: its frame-time log from 60 s,
+#                                       LAB_LOG_SECONDS long, into LAB_LOG_DIR)
 #   scripts/play-1080p.sh --dry-run [...]  nothing run: the settings and the command (play.sh)
 # A KEY=VALUE given here wins over these (VICTORY_PORT_CONSTANTS=0, VICTORY_WC_NO_BACK=0 ...).
 # VICTORY_PORT_CBV=1 has shaders of its own in the cache: the first launch with it translates
@@ -255,12 +256,13 @@ here="$(cd "$(dirname "$0")" && pwd)"
 exe="${GAME_EXE:-$HOME/Games/GTA6/game_scarlett_master.exe}"
 
 # play.sh takes its options before the executable and the settings after it.
-options=() settings=() series_s=0 lab=0 dry=0
+options=() settings=() series_s=0 lab=0 lab_hud=0 dry=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --wine) options+=("$1" "${2:-}"); shift ;;
         --series-s) options+=("$1"); series_s=1 ;;
-        --lab) lab=1 ;;
+        --lab) lab=1 lab_hud=1 ;;
+        --lab-hud) lab_hud=1 ;;
         --dry-run) options+=("$1"); dry=1 ;;
         --*) options+=("$1") ;;
         *) settings+=("$1") ;;
@@ -280,6 +282,8 @@ done
 # fields the Lab's report reads (fps, frame time, card, memory); MangoHud's own file left alone.
 if [[ $lab == 1 ]]; then
     settings=(VICTORY_OUTPUT=3840x2160 VICTORY_FSR_4K=quality VICTORY_UI_PLANE_720=0 "${settings[@]}")
+fi
+if [[ $lab_hud == 1 ]]; then
     mango="fps,frametime,frame_timing,gpu_stats,vram,ram,procmem,cpu_stats,fps_limit=0,position=top-left,font_size=24"
     if [[ "${LAB_LOG:-0}" == 1 ]]; then
         logdir="${LAB_LOG_DIR:-$HOME/Games/victory-logs/lab}"
