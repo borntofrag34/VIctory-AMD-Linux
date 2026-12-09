@@ -42,8 +42,8 @@ RESOLUTIONS = [
     ("1080", "1080p", "1920 × 1080 : le réglage mesuré le plus rapide sur la 7900 GRE. L'interface garde "
      "sa taille."),
     ("1440", "1440p", "2560 × 1440, pour un écran 1440p : même réglage, l'interface à la bonne taille."),
-    ("2160", "4K", "3840 × 2160, image calculée en 2560 × 1440 avec le FSR en Qualité (Auto) : "
-     "bien plus lourd (piscine ~25-29 fps)."),
+    ("2160", "4K", "3840 × 2160, image calculée en 2259 × 1271 avec le FSR en Équilibré (Auto) : "
+     "bien plus lourd (piscine ~32 fps, café ~47)."),
 ]
 UPSCALERS = [
     ("fsr3", "FSR 3.1.6", "Par défaut. FSR 3.1.6 du SDK FidelityFX 2.4.0 d'AMD : bonne image, "
@@ -63,17 +63,18 @@ PRESETS = [
     ("native", "Natif", 1.0, "FSR en anti-aliasing seul : la plus nette, la plus lourde."),
     ("quality", "Qualité", 1.5, "Au bateau, un triangle noir y clignote parfois (#111)."),
     ("balanced", "Équilibré", 1.7, "Pas de triangle noir au bateau, ~2 fps de plus que "
-     "Qualité."),
+     "Qualité (3 à 7 en 4K)."),
     ("performance", "Performance", 2.0, "Plus rapide, plus douce."),
     ("ultra_performance", "Ultra performance", 3.0, "La plus rapide, nettement floue."),
 ]
 
 
 def preset_of(st):
-    """The preset that runs: Auto is Équilibré, Qualité in 4K."""
+    """The preset that runs: Auto is Équilibré at every size (in 4K too since 2026-12-09: 3 to 7 fps
+    more than Qualité in the boat save's scenes, runs cmp-i131-fs1 and fs2 of issue #131)."""
     if st["preset"] != "auto":
         return st["preset"]
-    return "quality" if st["resolution"] == "2160" else "balanced"
+    return "balanced"
 
 
 def preset_text(st):
