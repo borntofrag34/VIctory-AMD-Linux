@@ -1689,6 +1689,107 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// `VICTORY_RELEASED_SLOTS` (on; `=0`: as before): host slots that still
+/// show textures the title released are made null ([`released`]).
+#[cfg(windows)]
+pub(crate) fn released_slots_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_RELEASED_SLOTS").is_none_or(|v| v != "0");
+        tracing::info!(
+            on,
+            "descriptors: host slots that still show textures the title released made null every 2 s \
+             (VICTORY_RELEASED_SLOTS)"
+        );
+        on
+    })
+}
+
+/// The host copies of textures the title released, until the host slots
+/// that still show them are made null ([`released`]): held here, so no new
+/// resource takes their address before that.
+#[cfg(windows)]
+static RELEASED: std::sync::Mutex<Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The title released a texture whose host copy is `texture`. A host slot
+/// holds the resource it shows until the title writes the slot again
+/// (`host::HostHeap::keep`); at a frame reset (an upscaler or resolution
+/// change in the menu, a respawn) the title makes its render targets anew
+/// in other slots and never writes the old ones again, so a whole frame's
+/// targets of the old size stayed on the card for the rest of the run, and
+/// near the card's budget the driver moved hot resources to the PC's memory
+/// (boat save at 3840x2160 after two FSR changes, run1305: 48.9 -> 18.8 fps,
+/// 13.5 -> 15.0 GB in use, 17 ms a frame copying back). Every 2 s a thread
+/// of its own makes such slots null, as before their view was made
+/// (`host::HostHeap::unmake_released`): a slot the title uses again is made
+/// again. Issue #135 point 1, after dankxylese/leotux f8996895 and
+/// be85cfb8.
+#[cfg(windows)]
+pub(crate) fn released(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    RELEASED.lock().unwrap_or_else(|e| e.into_inner()).push(texture.clone());
+    THREAD.call_once(|| {
+        let spawned = std::thread::Builder::new().name("victory-released-slots".into()).spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let gone = std::mem::take(&mut *RELEASED.lock().unwrap_or_else(|e| e.into_inner()));
+                if gone.is_empty() {
+                    continue;
+                }
+                let _ = let_go_released(&gone);
+                // The slots' own references were retired by the unmaking;
+                // these go once no submission that could read them runs.
+                crate::host::retire_resource_vec(gone);
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "descriptors: no thread for released textures' slots");
+        }
+    });
+}
+
+/// Makes null the host slots of every shader heap that show one of `gone`;
+/// how many.
+#[cfg(windows)]
+fn let_go_released(gone: &[windows::Win32::Graphics::Direct3D12::ID3D12Resource]) -> u32 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use windows::core::Interface;
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    static TOTAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    let started = std::time::Instant::now();
+    let ptrs: std::collections::HashSet<usize> = gone.iter().map(|t| t.as_raw() as usize).collect();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut n = [0, 0];
+    for &(_, _, heap) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped, under the
+        // write lock this read holds off).
+        if let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get() {
+            let [made, nulled] = host.unmake_released(&ptrs);
+            n[0] += made;
+            n[1] += nulled;
+        }
+    }
+    drop(heaps);
+    let slots = TOTAL[0].fetch_add(u64::from(n[0]), Relaxed) + u64::from(n[0]);
+    let textures = TOTAL[1].fetch_add(gone.len() as u64, Relaxed) + gone.len() as u64;
+    let walks = TOTAL[2].fetch_add(1, Relaxed) + 1;
+    // (A frame reset lets go of a hundred or so: said for the first few.)
+    if n[0] >= 16 && SAID.fetch_add(1, Relaxed) < 16 {
+        tracing::info!(
+            slots = n[0],
+            null_views = n[1],
+            textures = gone.len(),
+            ms = format_args!("{:.2}", started.elapsed().as_secs_f64() * 1e3),
+            slots_so_far = slots,
+            textures_so_far = textures,
+            walks,
+            "descriptors: host slots that showed textures the title released made null"
+        );
+    }
+    n[0]
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]

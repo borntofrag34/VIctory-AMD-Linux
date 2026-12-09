@@ -3309,6 +3309,47 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// Makes null every title slot that still shows one of the host
+    /// resources at `gone` (copies of textures the title released,
+    /// [`super::released`]), under each slot's make lock: slots made from a
+    /// view by [`HostHeap::unmake`], others with a null view. Returns the
+    /// slots made null, and of those, the ones with no view to unmake.
+    pub(crate) fn unmake_released(&self, gone: &std::collections::HashSet<usize>) -> [u32; 2] {
+        if self.sampler || gone.is_empty() {
+            return [0, 0];
+        }
+        let slots = (self.count as usize).min(self.kept.len());
+        released_slots(
+            slots,
+            |index| self.shows_released(index, gone),
+            |index| {
+                let _made = self.made.lock(index as u32);
+                if !self.shows_released(index, gone) {
+                    return Unmade::Gone;
+                }
+                self.unmake(index as u32);
+                if !self.shows_released(index, gone) {
+                    return Unmade::Made;
+                }
+                // Held without a view noted made: a null texture view, as
+                // the slot showed a texture.
+                null_view(self.at(index as u32));
+                self.put(index as u32);
+                self.keep(index as u32, None);
+                Unmade::Nulled
+            },
+        )
+    }
+
+    /// Whether title slot `index` holds one of the resources at `gone`.
+    fn shows_released(&self, index: usize, gone: &std::collections::HashSet<usize>) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        self.kept_raw.get(index).is_some_and(|raw| {
+            let raw = raw.load(Acquire);
+            raw != 0 && gone.contains(&raw)
+        })
+    }
+
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
     /// what they were made from then, become null. None of their locks is
     /// held here; one made from another record meanwhile is left as it is.
@@ -6901,6 +6942,39 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
 }
 
+/// What making a slot null after a release came to ([`released_slots`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unmade {
+    /// Unmade from the view it was made from.
+    Made,
+    /// No view noted made: a null view written in its place.
+    Nulled,
+    /// Rewritten by the title meanwhile: left as it is.
+    Gone,
+}
+
+/// Walks `slots` title slots: each that `shows` a released resource is
+/// handed to `unmake`. Returns the slots made null and, of those, the ones
+/// given a null view (after dankxylese/leotux be85cfb8: a
+/// free function so a test can hold it on plain addresses).
+fn released_slots(slots: usize, mut shows: impl FnMut(usize) -> bool, mut unmake: impl FnMut(usize) -> Unmade) -> [u32; 2] {
+    let mut n = [0, 0];
+    for index in 0..slots {
+        if !shows(index) {
+            continue;
+        }
+        match unmake(index) {
+            Unmade::Gone => {}
+            Unmade::Made => n[0] += 1,
+            Unmade::Nulled => {
+                n[0] += 1;
+                n[1] += 1;
+            }
+        }
+    }
+    n
+}
+
 /// A view that reads zeros, for slots whose view the host cannot make.
 /// shortcut: slots with no view at all (kind unknown) get this null 2D
 /// view; null buffer views there did not stop the world's low-address
@@ -6928,6 +7002,38 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The walk after a release: of the slots that show a released texture,
+    /// one made from a view goes by `unmake`, one with none gets a null view;
+    /// another texture's slot and those past the walk stay (after
+    /// dankxylese/leotux be85cfb8).
+    #[test]
+    fn released_textures_slots_are_made_null_and_no_other() {
+        let kept: Vec<Mutex<Option<usize>>> =
+            [Some(7), Some(9), Some(7), None, Some(7), Some(7)].into_iter().map(Mutex::new).collect();
+        let made = [1u64, 1, 0, 1, 1, 0];
+        let gone = std::collections::HashSet::from([7usize]);
+        let shows = |i: usize| kept[i].lock().unwrap().is_some_and(|r| gone.contains(&r));
+        let mut nulled = Vec::new();
+        let counts = released_slots(4, shows, |i| {
+            if made[i] != 0 {
+                *kept[i].lock().unwrap() = None;
+                return Unmade::Made;
+            }
+            nulled.push(i);
+            *kept[i].lock().unwrap() = None;
+            Unmade::Nulled
+        });
+        assert_eq!(counts, [2, 1]);
+        assert_eq!(nulled, [2]);
+        let held: Vec<Option<usize>> = kept.iter().map(|k| *k.lock().unwrap()).collect();
+        assert_eq!(held, [None, Some(9), None, None, Some(7), Some(7)]);
+        // A second walk over the same textures finds nothing.
+        let again = released_slots(4, |i| kept[i].lock().unwrap().is_some_and(|r| gone.contains(&r)), |_| Unmade::Made);
+        assert_eq!(again, [0, 0]);
+        // A slot the title wrote meanwhile is left alone and not counted.
+        assert_eq!(released_slots(1, |_| true, |_| Unmade::Gone), [0, 0]);
+    }
 
     /// A heap that goes takes its queued flips and held-back slots with it, and no other
     /// heap's: a heap made again at its address does not inherit them.
