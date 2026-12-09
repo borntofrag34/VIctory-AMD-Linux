@@ -259,6 +259,27 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
+# A RADV of our own when scripts/build-radv-keep-chunks.sh built one (issue #131): the system's
+# driver with one patch, RADV_KEEP_IB_CHUNKS=1, which keeps the chunks a command stream leaves at
+# its reset; destroyed, each is an unmap that amdgpu makes wait for the jobs in flight, with
+# every later submission of the process behind it. Boat save at 3840x2160 from 2560x1440, by
+# turns, the same library on both sides (runs cmp-i131-ib3, ib4): pool 23.7 -> 29.1 fps (p90
+# low 18.1 -> 22.9), cafe 40.8 -> 42.0 (35.0 -> 39.6). VICTORY_RADV_KEEP_CHUNKS=0, in the
+# environment or as a KEY=VALUE: the system's driver; a VK_ICD_FILENAMES or VK_DRIVER_FILES
+# named either way is left alone.
+radv="${VICTORY_RADV_DIR:-$HOME/.local/share/victory/radv-keep-chunks}/install/share/vulkan/icd.d/radeon_icd.x86_64.json"
+keep="${VICTORY_RADV_KEEP_CHUNKS:-1}" named="${VK_ICD_FILENAMES:-}${VK_DRIVER_FILES:-}"
+for kv in "${settings[@]}"; do
+    case "$kv" in
+        VICTORY_RADV_KEEP_CHUNKS=*) keep="${kv#*=}" ;;
+        VK_ICD_FILENAMES=*|VK_DRIVER_FILES=*) named="${kv#*=}" ;;
+    esac
+done
+if [[ "$keep" != 0 && -f "$radv" && -z "$named" ]]; then
+    export VK_ICD_FILENAMES="$radv" RADV_KEEP_IB_CHUNKS="${RADV_KEEP_IB_CHUNKS:-1}"
+    echo "RADV of scripts/build-radv-keep-chunks.sh: command-stream chunks kept (VICTORY_RADV_KEEP_CHUNKS=0: the system's driver)"
+fi
+
 fsr=() size=(VICTORY_OUTPUT=1920x1080 VICTORY_UI_PLANE_720=1)
 # --series-s: the Series S profile, which puts out 1080p itself (drawn at 1280x720, the
 # title's FidelityFX, two planes): no FSR 4 (it needs Series X), no VICTORY_OUTPUT and no

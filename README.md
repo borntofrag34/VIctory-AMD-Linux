@@ -53,6 +53,22 @@ What is in these figures:
 - **The pool is the slow scene at both sizes**, and the card is not what holds it there (74 to
   77 % busy): 5,800 to 9,300 draws a frame, paced by our processor side
   ([docs/linux-wine.md](docs/linux-wine.md), issue #131).
+- **A patched driver gives the pool 5 fps more (2026-12-09).** Most of what holds the pool is
+  below this project: the kernel makes every submission wait behind an unmap, and RADV unmaps
+  pieces of its command buffers all through a run. With the RADV that
+  `scripts/build-radv-keep-chunks.sh` builds (one patch, see "Run it on Linux"), the 3840x2160
+  run above gives, against the system's driver on the same build, by turns, two runs a side
+  (runs cmp-i131-rk1, rk2):
+
+  | Scene | System's RADV | Patched RADV |
+  |---|---|---|
+  | Café and police cutscene | 40.7 fps (p90 low 35.2) | **42.0** (39.6) |
+  | Lucia's interview | 49.3 (42.8) | 49.3 (42.9) |
+  | The pool | 25.8 (20.1) | **30.5** (24.8) |
+  | Jason's boat | 37.4 (32.8) | **38.7** (35.4) |
+
+  The tables above are with the system's driver. Not measured with the patched one: a
+  1920x1080 picture, free roam, a long session, another card.
 - **Memory**: 11 to 13 GB of the card's 16 GB, about 16 GB of RAM for the process.
 - **Not measured with these settings**: driving through town (about 30 fps driven on
   2026-12-04, before the detail was reduced), a long session, another card.
@@ -101,6 +117,16 @@ scripts/play-1080p.sh --warm             # after a first run: every pipeline it 
 - `scripts/play.sh`: the plain launcher (`--safe` leaves out the newest ways, `--start` goes
   into the first scene without the keyboard).
 - `VICTORY_SCREEN=<output>` puts the window on another monitor than the primary one.
+- Optional, for crowded scenes: `scripts/build-radv-keep-chunks.sh` builds Mesa 26.3.1's RADV
+  with [one patch of ours](patches/radv-keep-command-stream-chunks.patch) under
+  `~/.local/share/victory/radv-keep-chunks` (a few minutes; no root, the system's driver is not
+  touched; it needs what a Mesa build needs, listed at the top of the script). The launchers
+  above use it from then on and say so in their first lines; `VICTORY_RADV_KEEP_CHUNKS=0`
+  before a launcher, or deleting that folder, goes back to the system's driver. Its first run
+  makes every pipeline again (a minute or two of stutter, or `scripts/play-1080p.sh --warm`).
+  It is a modified driver, run so far on one RX 7900 GRE for half a dozen four-minute runs; an
+  earlier form of the patch hung the card once. What it changes and why is in
+  [docs/linux-wine.md](docs/linux-wine.md) (issue #131).
 - FSR: put AMD's `amd_fidelityfx_upscaler_dx12.dll` in `~/.local/share/victory/fidelityfx/`
   (`FIDELITYFX_DIR=<folder>`), and optionally the `amdxcffx64.dll` of AMD's Windows driver in
   `~/.local/share/victory/`. Without the first, the title's own upscaler is used.
@@ -153,6 +179,92 @@ commits taken from elsewhere name the commit and its author.
 - **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
 - **[kroeeee-eeee/RDNA-proton-line](https://github.com/kroeeee-eeee/RDNA-proton-line)**:
   DirectStorage's zlib streams through libdeflate.
+- **[UwUCammie](https://github.com/UwUCammie)**: over thirty pull requests to this fork: the
+  AVX2/BMI2 BCPack decoder, descriptor views and dynamic slots read without locks, the guards
+  taken by batches, SSE2 and AVX2 copies, mimalloc behind a build feature, the pool's staging.
+
+Fixes and ideas taken from the other forks and ports of the project. Each commit that carries
+one names the source commit and, where the source said it, its author; what was read and not
+taken is in [docs/linux-wine.md](docs/linux-wine.md).
+
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**, since
+  renamed Darner ([tyr0nsur/Darner](https://github.com/tyr0nsur/Darner) mirrors it), and its
+  contributors: the largest source after the trees above. The reflections and the single
+  bounce of the light stand-in, narrow barriers, presents shown at an even pace, BCPack's BC7
+  index order, the swizzle modes of textures, sRGB planes in the two-plane present, sampler,
+  read-back and render-target fixes, the retail build's write sites, the R9G9B9E5 aliases
+  shared, and a long series of shader translator fixes.
+- **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**: keyboard-and-mouse
+  play (the mouse hook, key caps in the prompts, vehicle keys), the story-mode cheats and the
+  free camera, the title's hidden settings tabs, the ray-tracing passes left out with ray
+  tracing off, host lists with nothing for the card left out, the depth plane the light
+  stand-in reads.
+- **[lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)** and its contributors
+  (vMohammad24, prinzjo, loyodea, Oliwier Kulczycki, TreXito, Spel0, kyle41313): the
+  statistics panel, AMD frame generation on the upscaled frames, the idea of making every
+  pipeline ahead of a run, the title's range allocator under its lock, textures placed at
+  tight alignment, pipeline loads that no longer wait for each other, a pixel program's kill
+  as a discard, FSR's exposure switches, the light volume of particles bounded.
+- **[TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay)**: descriptor heap fixes, the
+  clean test of a range by words, pipeline stream bounds, XAsync's state, host lists landed
+  by a helper thread.
+- **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)**: a guarded
+  texture's turns spaced while they find nothing, the page asked before its region, a copy's
+  spans sent to the card as one list, unordered-access textures made with their views,
+  retired objects dropped aside, and fixes of XAsync, rewritten console instructions and
+  sections.
+- **[zocram4cc/victory-linux-perf](https://github.com/zocram4cc/victory-linux-perf)**: windows
+  in the card's memory written through the bus, fence references, the title's watchdogs, XMem
+  page numbers, and the reading of the kernel's page-table queue (d4dd007) that the trace of
+  issue #131 confirmed.
+- **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** and
+  **[iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)**: the walk key, melee on
+  the left button, the aiming sensitivity, the mouse on the map, the driving keys, the count
+  on the picture while pipelines load, the audio mix's exit, the tint lookup.
+- **[dankxylese/leotux](https://github.com/dankxylese/leotux)** (Yoshi-233, AscilCH, davuts,
+  Fibrak): gfx10 decoder fixes, the compare of `s_min`/`s_max`, title memory compared by words
+  with AVX2, the wait for new card memory's mapping taken once.
+- **[ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy)**: a list's table
+  constants written once, and fixes of descriptor heaps, task queues and XMem.
+- **[anoyarou/VIctory-RDNA4-linux](https://github.com/anoyarou/VIctory-RDNA4-linux)**
+  (Serph91P) and **[maren-halv/VIctory-Fast](https://github.com/maren-halv/VIctory-Fast)**: a
+  pixel program's killed lanes going on with their quad, `memcpy` and `memmove` of our own
+  under Wine, DirectStorage's source files kept alive, clean write-watch shards skipped.
+- **[Androtim/MiniVI](https://github.com/Androtim/MiniVI)**: the ambient light's mean summed
+  by groups, the present released ahead, a host heap's queued flips.
+- **[DoubleGhosty/cool_fox](https://github.com/DoubleGhosty/cool_fox)**,
+  **[Hasusmogus/cool_fox](https://github.com/Hasusmogus/cool_fox)** and Dathinel: textures
+  at a page's other views made due, NaN cells of the air's light, Wine's memory-region class
+  asked once, a pool piece used again only after the submissions before it.
+- **[Raptorbk45/victory-linux](https://github.com/Raptorbk45/victory-linux)** and
+  **[Slaktarn700/SlaktarnVI](https://github.com/Slaktarn700/SlaktarnVI)**: the places the
+  title writes after sending learnt, title memory read around its holes, a mesh record's
+  single count, more lists waited for late.
+- **[MJ26gaming](https://github.com/MJ26gaming)**'s RDNA 4 forks and
+  **[fcompanies/victory-linux-rdna4](https://github.com/fcompanies/victory-linux-rdna4)**:
+  fills behind a copy at its place, copies cut to their destination, kept slots swept, the
+  decoration bakes.
+- **[BrayanOfficiel/VIctory-linux](https://github.com/BrayanOfficiel/VIctory-linux)**
+  (Dathinel, dkdknight): skin's probe atlas, textures freed two frames late.
+- **[PRBC/RDNA2-proton-cherrypick](https://github.com/PRBC/RDNA2-proton-cherrypick)**
+  (zeex64): DirectStorage's oldest batch first, larger thread stacks.
+- **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)**,
+  **[fsrajner/VIctory-7900XTX](https://github.com/fsrajner/VIctory-7900XTX)**,
+  **[pablogonz12/Scarlight](https://github.com/pablogonz12/Scarlight)**,
+  **[AntoninMichelq/VIctory-forkAMD](https://github.com/AntoninMichelq/VIctory-forkAMD)**,
+  **[maakiopus/Legendary](https://github.com/maakiopus/Legendary)**,
+  **[LloydNicholson/VIctory-Linux](https://github.com/LloydNicholson/VIctory-Linux)**,
+  **[n-romanovich/NVIctory](https://github.com/n-romanovich/NVIctory)**,
+  **[eikkapine/victory-amd](https://github.com/eikkapine/victory-amd)**,
+  **[Xeltax/VIcky](https://github.com/Xeltax/VIcky)**,
+  **[bordersky/victory-linux](https://github.com/bordersky/victory-linux)** and Some1sm
+  (clankerVI): one or two fixes each, named in their commits.
+- **avatarmanz/VIctory-7900XTX** (removed from GitHub on 2026-11-27): the repository this
+  Linux line was first sent to; its main is merged here, with dfm's XMem fix.
+- **[Mesa](https://www.mesa3d.org)**'s RADV (MIT): `patches/radv-keep-command-stream-chunks.patch`
+  changes one of its files (Copyright Red Hat, Bas Nieuwenhuizen and Mesa's contributors);
+  `scripts/build-radv-keep-chunks.sh` takes Mesa's release from archive.mesa3d.org, nothing of
+  it is in this repository but that patch's context lines.
 - Third-party code built in from source: [libdeflate](https://github.com/ebiggers/libdeflate)
   (MIT, Copyright 2016 Eric Biggers, 2024 Google LLC) through the crates `libdeflate-sys` and
   `libdeflater` (Apache-2.0), pinned to 1.26.1 in `Cargo.lock`, for

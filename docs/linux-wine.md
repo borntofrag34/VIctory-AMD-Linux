@@ -4472,3 +4472,54 @@ looked at from 140 to 154 s: the same pictures; each film shows once, near a cut
 and the truck's underside at 143 s), one frame of the following shot ahead of its turn: on both sides, so
 not the switch's. Not checked: free
 roam, and a 1920x1080 output.
+
+**What still holds the pool is below our layer: an unmap waits for the jobs in flight, and RADV unmaps
+command-stream chunks (2026-12-09).** A kernel trace of the pool (tracefs, 25 s from 140 s of run
+cmp-i131-k1-ktrace: `gpu_scheduler:drm_sched_job_queue`, `_run`, `_done`, `_add_dep`,
+`amdgpu:amdgpu_cs_ioctl`, `amdgpu_vm_bo_map`, `_unmap`, `dma_fence:dma_fence_wait_start`, `_end`) shows
+it. Every change of the process's page tables is a job of one kernel queue, run in order. A map depends
+on nothing; an unmap is made to wait for the jobs of the process in flight on the card
+(`AMDGPU_SYNC_EQ_OWNER` in `amdgpu_vm_bo_update`), every later page-table job waits behind it, and
+every submission of the process, on any ring, waits for the last page-table job. Between 146 and 154 s
+593 jobs of our side queues (the small copies whose end a thread waits for: a new buffer's first use,
+the landing's fetch) were last held, 12.9 ms each, by a page-table job, and started 7 microseconds
+after it ended: 18 of the 18 such waits of 2 ms and more in a timeline of that run end that way. 88 % of
+that hold starts at an unmap of 80 or 160 KiB made by the thread that resets the lists that have run:
+RADV's command-stream chunks. A command buffer starts with 80 KiB of command stream and doubles it when
+it runs out (`radv_amdgpu_cs_grow`); at the buffer's reset every chunk but the last is destroyed
+(`radv_amdgpu_cs_reset`), and that is the unmap. About 100 a second all through the run (60 of 80 KiB,
+40 of 160), since the host lists, some 2,100 alive, are taken again in no order and each grows in its
+turn. The windows we give back are 3 % of the hold.
+
+A RADV that keeps those chunks for the next command stream that asks for one of that size
+(`patches/radv-keep-command-stream-chunks.patch` on Mesa 26.3.1, `RADV_KEEP_IB_CHUNKS=1`; built beside
+the system's driver by `scripts/build-radv-keep-chunks.sh`, and used by the launchers when it is there)
+unmaps none. Boat save at 3840x2160 from 2560x1440, preset B, by turns, the same library on both sides,
+two runs a side (runs cmp-i131-ib3, ib4; fps and p90 low): pool 24.1 and 23.3 (19.0, 17.1) with the
+chunks destroyed against 29.1 and 29.1 (22.5, 23.3) with them kept; cafe 40.8 and 40.7 (34.6, 35.4)
+against 42.0 and 41.9 (39.6, 39.5); interview 49.0 against 49.2 and 49.3; boat 37.5 against 38.3 and
+38.4 (33.0 against 35.2). A run keeps about 3,100 chunks, takes 2,100 of them again and has about 1,000
+idle at its end (some 120 MB, never given back before the process ends). xmem's pool was 28.0.
+
+The library as the script builds it, against the system's driver (Mesa 26.3.1 too), on the build that
+has `VICTORY_REMAP_WAITS_WRITERS=1` (6116e8d121), by turns, two runs a side after a warm-up run (runs
+cmp-i131-rk1, rk2): pool 25.8 and 25.7 (19.5, 20.7) against 30.6 and 30.4 (25.3, 24.3); cafe 40.7 and
+40.7 (34.9, 35.5) against 42.1 and 41.9 (39.8, 39.4); interview 49.2 and 49.4 on both sides; boat 37.5
+and 37.3 (32.8) against 38.7 and 38.7 (35.4, 35.3). A filmed pair (cmp-i131-rkf-sys, -keep: pool 24.7
+(18.5) against 29.3 (23.1)), looked at each second from 140 to 153 s and at seven instants of the other
+scenes, side by side: the same pictures; `film-jumps.py` over 138 to 156 s counts 60 against 75 frames
+out of their turn (58 and 61 in the two films of the remap pair above) and the frames it names are cuts
+and camera moves. No fault of the card in the kernel's log over the six runs with the chunks kept.
+Not run with it: free roam, a 1920x1080 output, a session longer than four minutes.
+
+The first form of that patch hung the card (run cmp-i131-ib2-keep, 30 s in: "Illegal opcode in command
+stream", the ring reset, the session kept): it also kept the chunks of command streams RADV destroys,
+and RADV destroys streams of its own while submissions that read them are in flight. The form in the
+repository keeps only what a reset leaves, which no job reads (an application may not reset a pending
+command buffer), and asks the kernel that a chunk is idle before giving it out; it passed over none in
+the runs made. Not found: a way to the same on the system's driver. What was looked at: the kernel's
+`amdgpu.vm_update_mode=1` (page tables written by the processor: the unmap would then wait in the
+thread that asks for it and hold no queue; it needs a reboot and is not tried), and host lists taken
+again by the size of what they last recorded, so that fewer grow (not written). Upstream, the change
+belongs in RADV (chunks kept over a reset) or in the kernel (an unmap that holds only what reads the
+range).

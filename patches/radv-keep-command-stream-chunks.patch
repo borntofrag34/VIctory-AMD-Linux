@@ -1,0 +1,151 @@
+RADV (Mesa 26.3.1): keep the chunks a command stream leaves at its reset, RADV_KEEP_IB_CHUNKS=1.
+
+For VIctory (github.com/borntofrag34/VIctory-AMD-Linux, issue #131): scripts/build-radv-keep-chunks.sh
+applies it and builds the driver beside the system's; docs/linux-wine.md says what it was measured at.
+Off unless the variable is set. Same licence as the file it changes (MIT).
+
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+@@ -14,6 +14,7 @@
+ #include "tools/radv_debug.h"
+ #include "util/detect_os.h"
+ #include "util/os_time.h"
++#include "util/simple_mtx.h"
+ #include "util/u_memory.h"
+ #include "ac_cmdbuf_cp.h"
+ #include "ac_debug.h"
+@@ -168,6 +169,103 @@
+    return info;
+ }
+ 
++/* VIctory (github.com/borntofrag34/VIctory-AMD-Linux, issue #131), RADV_KEEP_IB_CHUNKS=1: the chunks a
++ * command stream leaves at its reset are kept for the next command stream that needs one of that size,
++ * instead of being destroyed. A destroyed chunk is an unmap in the kernel's page-table queue of the
++ * process; amdgpu makes that unmap wait for the jobs in flight, and every later page-table update and
++ * every submission of the process waits behind it, on any ring. Kept chunks are never unmapped, and never
++ * given back before the process ends. Off unless set; RADV_KEEP_IB_CHUNKS=2 also prints the counts every
++ * 1024 chunks kept.
++ */
++static struct {
++   simple_mtx_t lock;
++   struct radv_ib_cache_entry {
++      struct radeon_winsys_bo *bo;
++      struct radv_amdgpu_winsys *ws;
++      uint8_t ip;
++   } *e;
++   unsigned count, capacity;
++   int on; /* 0 not read yet, 1 off, 2 on, 3 on and printing */
++   uint64_t kept, reused, made, busy;
++} radv_ib_cache = {.lock = SIMPLE_MTX_INITIALIZER};
++
++static bool
++radv_ib_cache_on(void)
++{
++   if (!radv_ib_cache.on) {
++      const char *e = getenv("RADV_KEEP_IB_CHUNKS");
++      radv_ib_cache.on = !e || e[0] == '0' ? 1 : e[0] == '2' ? 3 : 2;
++      fprintf(stderr, "radv: RADV_KEEP_IB_CHUNKS=%s\n", e ? e : "(unset=0)");
++   }
++   return radv_ib_cache.on >= 2;
++}
++
++/* A chunk the command stream is done with: kept, or destroyed as before. */
++static void
++radv_ib_cache_put(struct radv_amdgpu_cs *cs, struct radeon_winsys_bo *bo)
++{
++   if (!radv_ib_cache_on() || cs->is_secondary) {
++      cs->ws->base.buffer_destroy(&cs->ws->base, bo);
++      return;
++   }
++   simple_mtx_lock(&radv_ib_cache.lock);
++   if (radv_ib_cache.count == radv_ib_cache.capacity) {
++      unsigned capacity = MAX2(1024, radv_ib_cache.capacity * 2);
++      void *e = realloc(radv_ib_cache.e, capacity * sizeof(*radv_ib_cache.e));
++      if (!e) {
++         simple_mtx_unlock(&radv_ib_cache.lock);
++         cs->ws->base.buffer_destroy(&cs->ws->base, bo);
++         return;
++      }
++      radv_ib_cache.e = e;
++      radv_ib_cache.capacity = capacity;
++   }
++   radv_ib_cache.e[radv_ib_cache.count].bo = bo;
++   radv_ib_cache.e[radv_ib_cache.count].ws = cs->ws;
++   radv_ib_cache.e[radv_ib_cache.count++].ip = cs->hw_ip;
++   radv_ib_cache.kept++;
++   if (radv_ib_cache.on == 3 && radv_ib_cache.kept % 1024 == 0)
++      fprintf(stderr, "radv: command stream chunks: %llu kept, %llu used again, %llu made, %llu passed over as still read, %u idle now\n",
++              (unsigned long long)radv_ib_cache.kept, (unsigned long long)radv_ib_cache.reused,
++              (unsigned long long)radv_ib_cache.made, (unsigned long long)radv_ib_cache.busy, radv_ib_cache.count);
++   simple_mtx_unlock(&radv_ib_cache.lock);
++}
++
++/* A kept chunk of that size for that ring, if there is one (the last kept first). */
++static struct radeon_winsys_bo *
++radv_ib_cache_get(struct radv_amdgpu_cs *cs, uint32_t ib_size)
++{
++   struct radeon_winsys_bo *bo = NULL;
++
++   if (!radv_ib_cache_on() || cs->is_secondary)
++      return NULL;
++   simple_mtx_lock(&radv_ib_cache.lock);
++   unsigned looked = 0;
++   for (unsigned i = radv_ib_cache.count; i-- > 0 && looked < 16;) {
++      if (radv_ib_cache.e[i].ws == cs->ws && radv_ib_cache.e[i].ip == cs->hw_ip &&
++          radv_ib_cache.e[i].bo->size == align64(ib_size, 4096)) {
++         /* Only a chunk no job in flight still reads. A reset command stream's chunks are read by no job
++          * (the application may not reset one that is pending), so this passes over none in practice; a
++          * first version that also kept the chunks of destroyed streams and did not ask ran an illegal
++          * opcode on the card. */
++         bool busy = true;
++         looked++;
++         if (ac_drm_bo_wait_for_idle(cs->ws->dev, radv_amdgpu_winsys_bo(radv_ib_cache.e[i].bo)->bo, 0, &busy) || busy) {
++            radv_ib_cache.busy++;
++            continue;
++         }
++         bo = radv_ib_cache.e[i].bo;
++         radv_ib_cache.e[i] = radv_ib_cache.e[--radv_ib_cache.count];
++         radv_ib_cache.reused++;
++         break;
++      }
++   }
++   if (!bo)
++      radv_ib_cache.made++;
++   simple_mtx_unlock(&radv_ib_cache.lock);
++   return bo;
++}
++
+ static void
+ radv_amdgpu_cs_free_annotation(struct hash_entry *entry)
+ {
+@@ -181,6 +279,8 @@
+ 
+    _mesa_hash_table_destroy(cs->annotations, radv_amdgpu_cs_free_annotation);
+ 
++   /* Not kept: RADV destroys command streams of its own (a queue's preambles) while submissions that
++    * read them are still in flight, and counts on the kernel to keep the memory until they end. */
+    if (cs->ib_buffer)
+       cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffer);
+ 
+@@ -235,6 +335,12 @@
+    const enum radeon_bo_flag flags = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING |
+                                      RADEON_FLAG_READ_ONLY | RADEON_FLAG_GL2_BYPASS | gtt_wc_flag;
+ 
++   struct radeon_winsys_bo *kept = radv_ib_cache_get(cs, ib_size);
++   if (kept) {
++      cs->ib_buffer = kept;
++      return VK_SUCCESS;
++   }
++
+    return ws->buffer_create(ws, ib_size, cs->ws->info.ip[cs->hw_ip].ib_alignment, domain, flags, RADV_BO_PRIORITY_CS, 0,
+                             &cs->ib_buffer);
+ }
+@@ -554,7 +660,7 @@
+    cs->ws->base.cs_add_buffer(&cs->base, cs->ib_buffer);
+ 
+    for (unsigned i = 0; i < cs->num_ib_buffers; ++i)
+-      cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffers[i].bo);
++      radv_ib_cache_put(cs, cs->ib_buffers[i].bo);
+ 
+    cs->num_ib_buffers = 0;
+    cs->ib.ib_mc_address = radv_amdgpu_winsys_bo(cs->ib_buffer)->base.va;
