@@ -247,7 +247,8 @@ brightness was taken (0 to 255).
   in run 30, 22.8 in run 32) and halves their waits for the guards (11.0 to 5.5 ms).
 - `VICTORY_OUTPUT=1920x1080`: 39.2 ms a frame (25.5 fps), the card 78 % busy, the picture
   there (run 27). The largest gain left that was measured.
-- `VICTORY_UI_PLANE_720=1` with `VICTORY_OUTPUT=1920x1080` or `1280x720`: the interface gets
+- `VICTORY_UI_PLANE_720=1` with `VICTORY_OUTPUT=1920x1080`, `1280x720` or (since 2026-12-08)
+  `2560x1440`: the interface gets
   the title's second plane, laid out at 3840x2160 and brought down onto the scene by the
   compositor (`VICTORY_PLANES`, on by default). Without it the interface is drawn into the
   scene with its elements as many pixels large as at 3840x2160: twice too large at
@@ -1120,6 +1121,21 @@ layer composes (the log: "1920x1080 scene, 3840x2160 interface", "compositing tw
 The frame is the same: 31.6 and 31.8 ms with, 31.6 and 31.4 without. The prompt "Se
 déplacer / Bouger la caméra" in the prison is at a 1080p interface's size with it, twice that
 without (`sheets/integ/ui-sbs.png` beside the logs). `scripts/play-1080p.sh` sets it.
+
+At 2560x1440 too since 2026-12-08 (`scripts/play-1080p.sh VICTORY_OUTPUT=2560x1440`, for a
+1440p screen): the interface was one and a half times too large there, the switch being read
+at 1280x720 and 1920x1080 only. Two things differ from those. The interface's 3840x2160 is
+the scene's size times one and a half, not a whole number of times: the title's block that
+applies the settings' size is written anew, since tripling and halving the packed size is
+three bytes more than what was patched in front of its end (`ui_plane::output_code_halved`;
+the size setter at +0x2478130 stores ECX and EDX and returns, so it is handed the packed size
+in RCX). And the two planes' buffers are 91.4 MiB (two of 2560x1440 and two of 3840x2160 at
+four bytes a pixel), more than the 82 MiB pool the title has for two planes: 96 MiB is
+written at +0x247ad4b there. Tried by hand in free roam from the car park save on the 27"
+screen (log `play-1440p-dp2-ui`): the log says "2560x1440 scene, 3840x2160 interface" and
+"compositing two planes", the health bar and the radar are at their 4K proportions, no fault.
+The frame was not measured with and without. At 3840x2160 there is nothing to do: the
+scene's plane is the interface's size.
 
 `VICTORY_STORE_BESIDE=1` and `VICTORY_COPY_BESIDE=1` (zocram4cc/victory-linux-perf measured
 -3.2 ms a frame with both on an RX 7900 XTX): nothing here. In the prison, by turns, two runs

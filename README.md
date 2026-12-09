@@ -95,6 +95,8 @@ scripts/play-1080p.sh --warm             # after a first run: every pipeline it 
 - `scripts/play-1080p.sh`: 1920x1080, the fastest settings measured. `KEY=VALUE` words after
   it change a setting; they are described at the top of the script, and every `VICTORY_...`
   switch in a comment where the code reads it.
+- `scripts/play-1080p.sh VICTORY_OUTPUT=2560x1440`: the same on a 1440p screen, the interface
+  at its own size there too.
 - `scripts/play-lab.sh`: 3840x2160 drawn at 2560x1440 ([docs/lab.md](docs/lab.md)).
 - `scripts/play.sh`: the plain launcher (`--safe` leaves out the newest ways, `--start` goes
   into the first scene without the keyboard).

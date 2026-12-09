@@ -39,6 +39,10 @@
 #                                     scene at 1920x1080 (the fork's pull request 28): at the
 #                                     title's single plane it kept its 4K pixel size, hints and
 #                                     subtitles twice too large. Frame the same (runs 216-219).
+#                                     With VICTORY_OUTPUT=2560x1440 as a KEY=VALUE (a 1440p
+#                                     screen) it holds too: the same plane over a 2560x1440
+#                                     scene, where the interface was one and a half times too
+#                                     large (log play-1440p-dp2-ui, 2026-12-08)
 #   VICTORY_SKIP_BINK=intro           the startup logos and intro movies are skipped (UwUCammie,
 #                                     pull request 40); movies in the world, and menus, play.
 #                                     VICTORY_SKIP_BINK=0 on the command line: they play again
