@@ -46,25 +46,50 @@ RESOLUTIONS = [
      "bien plus lourd (piscine ~25-29 fps)."),
 ]
 UPSCALERS = [
-    ("fsr3", "FSR 3.1.6", "Par défaut : nette, et le même coût que le FSR pilote."),
-    ("fsr4", "Vrai FSR 4", "4.1.1 de Proton, le réseau de FSR 4 (INT8 sur RDNA 3) : plus net, "
-     "mais ~5 ms de plus par image en 4K (42.8 → 35.7 fps)."),
-    ("driver", "FSR pilote", "Le « 4.1.2 » de la DLL du pilote AMD : sur la GRE elle ne fait pas "
-     "tourner le réseau de FSR 4 et coûte ce que coûte FSR 3."),
-    ("title", "Upscaler du jeu", "La FidelityFX du titre, depuis 1280 × 720 : plus floue."),
+    ("fsr3", "FSR 3.1.6", "Par défaut. FSR 3.1.6 du SDK FidelityFX 2.4.0 d'AMD : bonne image, "
+     "le moins cher des FSR."),
+    ("fsr4", "FSR 4.1.1 (vrai FSR 4)", "Le réseau de neurones de FSR 4, en INT8 pour RDNA 3, "
+     "fourni par Proton : le plus net, mais ~5 ms de plus par image en 4K (42.8 → 35.7 fps)."),
+    ("driver", "FSR 4.1.2 pilote ⚠", "<b>⚠ Trompeur :</b> la DLL du pilote AMD Windows "
+     "(amdxcffx64 2.4.0.4541) se dit 4.1.2, mais sur la 7900 GRE elle ne fait pas tourner le "
+     "réseau de FSR 4 et coûte ce que coûte FSR 3. Pour le vrai FSR 4 : FSR 4.1.1."),
+    ("title", "Sans FSR (upscaler du jeu)", "La FidelityFX intégrée au jeu, depuis "
+     "1280 × 720 quelle que soit la sortie : la plus floue."),
 ]
+OUTPUTS = {"1080": (1920, 1080), "1440": (2560, 1440), "2160": (3840, 2160)}
+# (value, label, AMD's scale factor of the preset, what it is good for).
 PRESETS = [
-    ("auto", "Auto", "Équilibré ; Qualité en 4K."),
-    ("native", "Natif", "Image calculée à la taille de sortie, FSR en anti-aliasing seul : la plus "
-     "nette, la plus lourde."),
-    ("quality", "Qualité", "Calculée aux 2/3 de la sortie. Au bateau, un triangle noir y "
-     "clignote parfois (#111)."),
-    ("balanced", "Équilibré", "Calculée à 58 % de la sortie : pas de triangle noir au bateau, "
-     "~2 fps de plus que Qualité."),
-    ("performance", "Performance", "Calculée à la moitié de la sortie : plus rapide, plus douce."),
-    ("ultra_performance", "Ultra perf.", "Calculée au tiers : la plus rapide, nettement "
-     "floue."),
+    ("auto", "Auto", None, ""),
+    ("native", "Natif", 1.0, "FSR en anti-aliasing seul : la plus nette, la plus lourde."),
+    ("quality", "Qualité", 1.5, "Au bateau, un triangle noir y clignote parfois (#111)."),
+    ("balanced", "Équilibré", 1.7, "Pas de triangle noir au bateau, ~2 fps de plus que "
+     "Qualité."),
+    ("performance", "Performance", 2.0, "Plus rapide, plus douce."),
+    ("ultra_performance", "Ultra performance", 3.0, "La plus rapide, nettement floue."),
 ]
+
+
+def preset_of(st):
+    """The preset that runs: Auto is Équilibré, Qualité in 4K."""
+    if st["preset"] != "auto":
+        return st["preset"]
+    return "quality" if st["resolution"] == "2160" else "balanced"
+
+
+def preset_text(st):
+    """What the chosen preset does at the chosen output size."""
+    if st["series_s"]:
+        return "Sans effet avec le profil Series S."
+    if st["upscaler"] == "title":
+        return "Sans effet sans FSR : le jeu calcule en 1280 × 720."
+    value = preset_of(st)
+    _v, label, factor, note = next(p for p in PRESETS if p[0] == value)
+    w, h = OUTPUTS[st["resolution"]]
+    size = (f"calculée en {w} × {h}, sans agrandissement" if factor == 1.0 else
+            f"calculée en {round(w / factor)} × {round(h / factor)}, agrandie en {w} × {h}")
+    head = f"{label} : image " if st["preset"] == "auto" else "Image "
+    return head + size + ". " + note
+
 FRAME_RATES = [
     ("60", "60", "Par défaut. Les vidéos d'intro restent à 30, la cadence du jeu."),
     ("30", "30", "La cadence d'origine du jeu."),
@@ -178,11 +203,8 @@ def plan(st):
             if not DRIVER_FSR.is_file():
                 problems.append(f"Pas de {DRIVER_FSR} : le FSR pilote n'est pas là.")
             settings.append("VICTORY_FSR_VERSION=4.1.2")
-        preset = st["preset"]
-        if preset == "auto" and st["resolution"] == "2160":
-            preset = "quality"
-        if up != "title" and preset != "auto":
-            settings.append(f"VICTORY_FSR_4K={preset}")
+        if up != "title" and (st["preset"] != "auto" or st["resolution"] == "2160"):
+            settings.append(f"VICTORY_FSR_4K={preset_of(st)}")
     if not st["detail"]:
         settings += ["VICTORY_SHADOW_CASCADES=0", "VICTORY_LOD_SCALE=0",
                      "VICTORY_LOW_SHADOWS=0", "VICTORY_SMALL_CULL=0"]
@@ -263,6 +285,7 @@ class Launcher(Adw.ApplicationWindow):
         self.set_default_size(760, 940)
         self.st = load_state()
         self.rows = {}
+        self.choices = {}
 
         self.monitors = [("", "Écran principal")] + monitors()
         if self.st["monitor"] not in [m for m, _ in self.monitors]:
@@ -281,8 +304,9 @@ class Launcher(Adw.ApplicationWindow):
 
         g = self.group(page, "Image", "Ce que la carte calcule et à quelle taille.")
         self.choice(g, "resolution", "Résolution de sortie", RESOLUTIONS)
-        self.choice(g, "upscaler", "Mise à l'échelle", UPSCALERS)
-        self.choice(g, "preset", "Qualité du FSR", PRESETS)
+        self.choice(g, "upscaler", "FSR (version)", UPSCALERS)
+        self.choice(g, "preset", "Qualité du FSR",
+                    [(v, label, preset_text) for v, label, *_ in PRESETS])
         self.switch(g, "detail", "Détails allégés (préréglage B)",
                     "2 cascades d'ombres, ombres en 1280 px, modèles détaillés jusqu'à 382 m, "
                     "petits objets coupés plus tôt : 58 → 64 fps au parking. Désactivé : les "
@@ -394,12 +418,10 @@ class Launcher(Adw.ApplicationWindow):
         row.set_selected(values.index(self.st[key]) if self.st[key] in values else 0)
 
         def changed(r, _p):
-            value, _label, what = choices[r.get_selected()]
-            r.set_subtitle(what)
-            self.set(key, value)
+            self.set(key, choices[r.get_selected()][0])
         row.connect("notify::selected", changed)
-        row.set_subtitle(choices[row.get_selected()][2])
         self.rows[key] = row
+        self.choices[key] = choices
         self.add(parent, row)
 
     def switch(self, parent, key, title, what):
@@ -425,6 +447,10 @@ class Launcher(Adw.ApplicationWindow):
         self.rows["preset"].set_sensitive(not st["series_s"] and st["upscaler"] != "title")
         self.rows["prompts"].set_sensitive(st["kbm"])
         self.rows["lab_hud"].set_sensitive(st["hud"])
+        # Each list's line under it: the chosen entry's text (some depend on other choices).
+        for key, choices in self.choices.items():
+            what = choices[self.rows[key].get_selected()][2]
+            self.rows[key].set_subtitle(what(st) if callable(what) else what)
         self.preview.get_buffer().set_text(script(st).rstrip("\n"))
         self.watch()
 
