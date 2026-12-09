@@ -37,6 +37,12 @@ A 3840x2160 picture (`scripts/play-1080p.sh --lab`: drawn at 2560x1440, FSR 3.1.
 | Jason's boat (cutscene) | **39 fps** | 35 | 34 | 100 % |
 | That whole run, 30 to 195 s | **44 fps** | 36 | 25 | |
 
+With FSR 3.1.6 `balanced` at that size (drawn at 2259x1271; what the launcher window's "Auto"
+picks at 3840x2160, `VICTORY_FSR_4K=balanced` on the script's line), by turns against `quality`,
+two runs a side (runs cmp-i131-fs1, fs2, 2026-12-09 afternoon): café 41 -> **47 fps** (p90 low
+39 -> 44), interview 49 -> **56** (43 -> 50), pool 26 -> **32** (18 -> 25; the two `quality`
+runs of that series read low), boat 39 -> **42** (35 -> 38).
+
 "p90 low" is the frame rate of the slowest tenth of the frames. The cutscenes are the mean of
 two runs of 215 s from our own save at each size, on the build of the 0.1.0 release (runs
 cmp-i131-hd1-keep, hd2-keep and cmp-i131-rk1-keep, rk2-keep; they differ by 0.2 to 1.2 fps);
@@ -54,9 +60,10 @@ What is in these figures:
 - **The detail is reduced**: two shadow cascades, low shadows, nearer levels of detail, small
   objects culled (58 -> 64 fps in the car park), and three of the title's ray-tracing passes
   that find nothing with ray tracing off are left out.
-- **The pool is the slow scene at both sizes**, and the card is not what holds it there (82 to
-  88 % busy; 74 to 79 % on the system's driver): 5,800 to 9,300 draws a frame, paced by our
-  processor side ([docs/linux-wine.md](docs/linux-wine.md), issue #131).
+- **The pool is the slow scene at both sizes**, and the card is not all that holds it there (82
+  to 88 % busy; 74 to 79 % on the system's driver): 5,800 to 9,300 draws a frame, the title's
+  render thread and the card waiting for each other in turn
+  ([docs/linux-wine.md](docs/linux-wine.md), issue #131).
 - **The patched driver gives the pool 5 fps more (2026-12-09).** Most of what holds the pool is
   below this project: the kernel makes every submission wait behind an unmap, and RADV unmaps
   pieces of its command buffers all through a run. The RADV that
