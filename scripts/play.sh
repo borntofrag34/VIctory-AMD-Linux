@@ -1,45 +1,38 @@
 #!/bin/bash
-# Linux counterpart of scripts/play.ps1: runs victory.exe under Wine, with vkd3d-proton (D3D12)
-# and DXVK's dxgi copied from Proton into the prefix (Proton's own launcher hangs outside Steam).
+# The plain launcher: victory.exe under Proton's Wine, with vkd3d-proton (D3D12) and DXVK's dxgi
+# copied from Proton into the prefix (Proton's own launcher hangs outside Steam). Linux
+# counterpart of scripts/play.ps1. To play, scripts/launcher.sh (a window) or scripts/play-1080p.sh.
 #   scripts/play.sh [options] [--] <game exe> [KEY=VALUE ...]
 #   scripts/play.sh [--wine system|proton] --cmd <victory args...>   # shaders, config, ...
 #   scripts/play.sh --warm [KEY=VALUE ...]                            # every pipeline made ahead
 # Options:
-#   --safe            without the newer, faster ways (play.ps1 -Safe)
-#   --rt              the title's ray-traced indirect light
-#   --windowed        a window instead of the whole screen
-#   --no-hud          without MangoHud
-#   --start           presses Enter every 4 s from 12 s to 48 s (VICTORY_KEYS, diag builds): from
-#                     the profile screen to the first scene without anyone at the keyboard, the
-#                     world's first frame 33 s after the launch. (From 52 s for a day: the sooner
-#                     the scene started, the oftener nobody but the heroine had a head in it.
-#                     That was a compute pass dropped, not the time: docs/linux-wine.md, "People
-#                     without a head"; 8 runs of 8 with heads at 33 s since.)
-#                     VICTORY_KEYS=<seconds>:Enter,... as a KEY=VALUE gives other times.
-#   --wine W          proton (default): Proton's own Wine, whose write watches use the
-#                     kernel's userfaultfd and PAGEMAP_SCAN; system: Arch's Wine (not measured
-#                     since docs/linux-wine.md: what made both slow was not the write watch)
-#   --warm            no run: the host pipelines of every pipeline the title created in earlier
-#                     runs (the book, VICTORY_PIPELINE_BOOK=1 below) are made ahead, with the
-#                     settings a run of the same line would have (they are part of what a pipeline
-#                     is made from), and a running count in the terminal; `victory warm`'s own
-#                     options in WARM_ARGS ("--used", "--jobs 8", "--again"). Once after a change of the translator, of these
-#                     settings or of the driver; it goes on where it was stopped (Ctrl-C).
-#                     docs/linux-wine.md, "Every pipeline made ahead".
-#   --release         target/.../release instead of target/.../diag
-#   --series-s        the Series S profile (victory run --console series-s): 1080p out, drawn at
-#                     1280x720 through the title's FidelityFX, less memory told to the title
+#   --safe        without the newer, faster ways (play.ps1 -Safe)
+#   --rt          the title's ray-traced indirect light
+#   --windowed    a window instead of the whole monitor
+#   --no-hud      without MangoHud
+#   --start       Enter pressed every 4 s from 12 s to 48 s (VICTORY_KEYS, diag builds): from the
+#                 profile screen into the first scene, the world 33 s after the launch.
+#                 VICTORY_KEYS=<seconds>:Enter,... as a KEY=VALUE gives other times.
+#   --wine W      proton (default): Proton's own Wine; system: Arch's Wine
+#   --warm        no run: every pipeline the title created in earlier runs (VICTORY_PIPELINE_BOOK)
+#                 made ahead with this line's settings, a running count in the terminal; options
+#                 of `victory warm` in WARM_ARGS ("--used", "--jobs 8", "--again"). Once after a
+#                 change of the translator, of the settings or of the driver; Ctrl-C and it goes
+#                 on later where it was. docs/linux-wine.md, "Every pipeline made ahead".
+#   --release     target/.../release instead of target/.../diag
+#   --series-s    the Series S profile (victory run --console series-s): 1080p out, drawn at
+#                 1280x720 through the title's FidelityFX, less memory told to the title
+#   --dry-run     nothing run, nothing copied: the settings and the command that would run
 # Environment: PROTON (Proton folder), WINEPREFIX, GPU_NAME (adapter by name or DXGI index),
-# VICTORY_SCREEN (the monitor the title covers, by its output's name as `xrandr --listmonitors`
-# gives it, e.g. HDMI-1; also as a KEY=VALUE; unset: the primary monitor).
+# VICTORY_SCREEN (the monitor, by its name in `xrandr --listmonitors`, e.g. HDMI-1; also as a
+# KEY=VALUE; unset: the primary monitor), WINEDEBUG (err+all,fixme-all: what Wine complains of).
 # What was learned under Wine, and the tools for measured runs: docs/linux-wine.md.
-# WINEDEBUG=err+all,fixme-all as a KEY=VALUE shows what Wine complains of (-all hides it).
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
 PROTON="${PROTON:-$HOME/.steam/steam/steamapps/common/Proton - Experimental}"
 GPU_NAME="${GPU_NAME:-}"
-build=diag safe=0 rt=0 cmd=0 windowed=0 hud=1 runtime=proton start=0 warm=0 console=()
+build=diag safe=0 rt=0 cmd=0 windowed=0 hud=1 runtime=proton start=0 warm=0 dry=0 console=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -49,6 +42,7 @@ while [[ $# -gt 0 ]]; do
         --no-hud) hud=0 ;;
         --start) start=1 ;;
         --warm) warm=1 ;;
+        --dry-run) dry=1 ;;
         --wine) shift; runtime="${1:-}" ;;
         --release) build=release ;;
         --series-s) console=(--console series-s) ;;
@@ -73,7 +67,10 @@ esac
 export WINESERVER
 
 victory="$here/target/x86_64-pc-windows-msvc/$build/victory.exe"
-[[ -f "$victory" ]] || { echo "No $victory. Build it first: cargo xwin build --locked --profile diag -p victory --features diagnostics --target x86_64-pc-windows-msvc"; exit 1; }
+if [[ ! -f "$victory" ]]; then
+    echo "No $victory. Build it first: cargo xwin build --locked --profile diag -p victory --features diagnostics --target x86_64-pc-windows-msvc" >&2
+    [[ $dry == 1 ]] || exit 1
+fi
 
 winpath() { local p; p="$(realpath -m "$1")"; printf 'Z:%s' "${p//\//\\}"; }
 
@@ -103,11 +100,11 @@ if [[ $hud == 1 ]]; then export MANGOHUD=1; fi
 if [[ $start == 1 ]]; then
     keys=""; for t in $(seq 12 4 48); do keys+="${keys:+,}$t:Enter"; done
     export VICTORY_KEYS="$keys"
-fi                   # MangoHud's Vulkan layer (vkd3d-proton)
+fi
 
 # The prefix, with vkd3d-proton and DXVK's dxgi from Proton.
 sys32="$WINEPREFIX/drive_c/windows/system32"
-if [[ ! -f "$sys32/d3d12core.dll" ]] || grep -q 'Wine builtin DLL' "$sys32/d3d12core.dll"; then
+if [[ $dry == 0 ]] && { [[ ! -f "$sys32/d3d12core.dll" ]] || grep -q 'Wine builtin DLL' "$sys32/d3d12core.dll"; }; then
     dlls="$PROTON/files/lib/wine"
     [[ -d "$dlls/vkd3d-proton" ]] || { echo "No vkd3d-proton in $PROTON (set PROTON=...)"; exit 1; }
     WINEDEBUG=-all "$WINE" wineboot -i >/dev/null 2>&1
@@ -117,7 +114,7 @@ fi
 # Microsoft's D3DCompile: Wine's own (vkd3d-shader) cannot compile the runtime's internal
 # shaders (InterlockedOr on byte buffers...), which leaves the picture black. Taken from
 # Lutris' d3d_extras or D3DCOMPILER=<path of a 64-bit d3dcompiler_47.dll>.
-if [[ ! -f "$sys32/d3dcompiler_47.dll" ]] || grep -q 'Wine builtin DLL' "$sys32/d3dcompiler_47.dll"; then
+if [[ $dry == 0 ]] && { [[ ! -f "$sys32/d3dcompiler_47.dll" ]] || grep -q 'Wine builtin DLL' "$sys32/d3dcompiler_47.dll"; }; then
     src="${D3DCOMPILER:-$HOME/.local/share/lutris/runtime/d3d_extras/v2/x64/d3dcompiler_47.dll}"
     [[ -f "$src" ]] || { echo "No native 64-bit d3dcompiler_47.dll (set D3DCOMPILER=...)"; exit 1; }
     cp "$src" "$sys32/"
@@ -126,7 +123,7 @@ export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3dcompiler_47=n;${WINEDLLOVERRIDE
 export WINEDEBUG="${WINEDEBUG:--all}" DISABLE_LSFGVK="${DISABLE_LSFGVK:-1}"
 # vkd3d-proton's pipeline cache, kept with the rest of the cache (otherwise the current folder).
 export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$HOME/Games/victory-cache/vkd3d}"
-mkdir -p "$VKD3D_SHADER_CACHE_PATH"
+[[ $dry == 1 ]] || mkdir -p "$VKD3D_SHADER_CACHE_PATH"
 # Mesa's cache of compiled pipelines, in a folder of the title's own with room for all of them.
 # In ~/.cache/mesa_shader_cache it shares 1 GB with every other program that draws, and whichever
 # of them writes an entry past the gigabyte throws the oldest out: the title's 84,000 pipelines
@@ -134,7 +131,7 @@ mkdir -p "$VKD3D_SHADER_CACHE_PATH"
 # is there, so that the first run from this folder is not a cold one.
 if [[ -z "${MESA_SHADER_CACHE_DIR:-}" ]]; then
     export MESA_SHADER_CACHE_DIR="$HOME/Games/victory-cache/mesa"
-    if [[ ! -d "$MESA_SHADER_CACHE_DIR" ]]; then
+    if [[ $dry == 0 && ! -d "$MESA_SHADER_CACHE_DIR" ]]; then
         mkdir -p "$MESA_SHADER_CACHE_DIR"
         old="${XDG_CACHE_HOME:-$HOME/.cache}"
         [[ -d "$old/mesa_shader_cache" ]] && cp -a "$old/mesa_shader_cache" "$MESA_SHADER_CACHE_DIR/" || true
@@ -158,8 +155,16 @@ if [[ -z "${WAYLAND_DISPLAY:-}" && -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/waylan
     export WAYLAND_DISPLAY=wayland-0
 fi
 
+# --dry-run: what would run, the settings first (sorted), then the command; nothing started.
+dry_run() {
+    env | grep -E '^(VICTORY_|MANGOHUD|VK_|RADV_|VKD3D_|MESA_|WINE|DXVK_|DISABLE_)' | sort
+    printf '%q ' "$@"; echo
+    exit 0
+}
+
 cd "$here"   # victory.toml is looked for here
 if [[ $cmd == 1 ]]; then
+    [[ $dry == 0 ]] || dry_run "$WINE" "$victory" "$@"
     exec "$WINE" "$victory" "$@"
 fi
 if [[ $warm == 1 ]]; then
@@ -168,6 +173,7 @@ if [[ $warm == 1 ]]; then
     # Without MangoHud: nothing is drawn.
     for kv in "$@"; do case "$kv" in *=*) export "$kv" ;; esac; done
     unset MANGOHUD VICTORY_KEYS
+    [[ $dry == 0 ]] || dry_run "$WINE" "$victory" warm ${WARM_ARGS:-}
     code=0
     # shellcheck disable=SC2086
     "$WINE" "$victory" warm ${WARM_ARGS:-} || code=$?
@@ -177,7 +183,7 @@ fi
 
 [[ $# -ge 1 ]] || { echo "usage: $0 [options] <game exe> [KEY=VALUE ...] (see the top of this file)"; exit 1; }
 exe="$1"; shift
-[[ -f "$exe" ]] || { echo "No $exe."; exit 1; }
+[[ -f "$exe" || $dry == 1 ]] || { echo "No $exe."; exit 1; }
 for kv in "$@"; do export "$kv"; done
 # VICTORY_SCREEN: the title's borderless window over that monitor and not the primary one
 # (VICTORY_FULLSCREEN_AT: its rectangle, counted from the primary monitor's corner as Wine does).
@@ -195,4 +201,5 @@ if [[ -n "${VICTORY_SCREEN:-}" && "${VICTORY_FULLSCREEN:-}" == 1 ]]; then
         echo "VICTORY_SCREEN=$VICTORY_SCREEN: no such monitor (xrandr --listmonitors); the primary one is used." >&2
     fi
 fi
+[[ $dry == 0 ]] || dry_run "$WINE" "$victory" run "$(winpath "$exe")" --execute "${console[@]}"
 exec "$WINE" "$victory" run "$(winpath "$exe")" --execute "${console[@]}"
