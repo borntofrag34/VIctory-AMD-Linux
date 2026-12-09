@@ -183,9 +183,11 @@ commits taken from elsewhere name the commit and its author.
   AVX2/BMI2 BCPack decoder, descriptor views and dynamic slots read without locks, the guards
   taken by batches, SSE2 and AVX2 copies, mimalloc behind a build feature, the pool's staging.
 
-Fixes and ideas taken from the other forks and ports of the project. Each commit that carries
-one names the source commit and, where the source said it, its author; what was read and not
-taken is in [docs/linux-wine.md](docs/linux-wine.md).
+Fixes and ideas taken from the other forks and ports of the project. Most were found by a
+watch of those repositories (their new commits and pull requests read twice a day since
+2026-11-30, each finding judged and written into an issue here before it is ported). Each
+commit that carries one names the source commit and, where the source said it, its author;
+what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
 
 - **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**, since
   renamed Darner ([tyr0nsur/Darner](https://github.com/tyr0nsur/Darner) mirrors it), and its
@@ -197,8 +199,10 @@ taken is in [docs/linux-wine.md](docs/linux-wine.md).
 - **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**: keyboard-and-mouse
   play (the mouse hook, key caps in the prompts, vehicle keys), the story-mode cheats and the
   free camera, the title's hidden settings tabs, the ray-tracing passes left out with ray
-  tracing off, host lists with nothing for the card left out, the depth plane the light
-  stand-in reads.
+  tracing off.
+- **[VGLALALA/ReVictory-RDNA3](https://github.com/VGLALALA/ReVictory-RDNA3)**: host lists
+  with nothing for the card left out of their submission, idle windows the card wrote kept
+  while their memory is committed.
 - **[lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)** and its contributors
   (vMohammad24, prinzjo, loyodea, Oliwier Kulczycki, TreXito, Spel0, kyle41313): the
   statistics panel, AMD frame generation on the upscaled frames, the idea of making every
@@ -239,7 +243,10 @@ taken is in [docs/linux-wine.md](docs/linux-wine.md).
 - **[Raptorbk45/victory-linux](https://github.com/Raptorbk45/victory-linux)** and
   **[Slaktarn700/SlaktarnVI](https://github.com/Slaktarn700/SlaktarnVI)**: the places the
   title writes after sending learnt, title memory read around its holes, a mesh record's
-  single count, more lists waited for late.
+  single count, the depth plane the light stand-in reads, more lists waited for late.
+- **[AntoninMichelq/VIctory-forkAMD](https://github.com/AntoninMichelq/VIctory-forkAMD)**: a
+  submission's joined parts in one call to the queue, small linear views in one page kept,
+  writes the guards do not see told to the textures at the page's other views.
 - **[MJ26gaming](https://github.com/MJ26gaming)**'s RDNA 4 forks and
   **[fcompanies/victory-linux-rdna4](https://github.com/fcompanies/victory-linux-rdna4)**:
   fills behind a copy at its place, copies cut to their destination, kept slots swept, the
@@ -251,14 +258,15 @@ taken is in [docs/linux-wine.md](docs/linux-wine.md).
 - **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)**,
   **[fsrajner/VIctory-7900XTX](https://github.com/fsrajner/VIctory-7900XTX)**,
   **[pablogonz12/Scarlight](https://github.com/pablogonz12/Scarlight)**,
-  **[AntoninMichelq/VIctory-forkAMD](https://github.com/AntoninMichelq/VIctory-forkAMD)**,
+  **[kcdev1/victory-linux-native](https://github.com/kcdev1/victory-linux-native)**,
+  **[Caionickpi/KaynVI-Fork-GTA6](https://github.com/Caionickpi/KaynVI-Fork-GTA6)**,
   **[maakiopus/Legendary](https://github.com/maakiopus/Legendary)**,
   **[LloydNicholson/VIctory-Linux](https://github.com/LloydNicholson/VIctory-Linux)**,
   **[n-romanovich/NVIctory](https://github.com/n-romanovich/NVIctory)**,
   **[eikkapine/victory-amd](https://github.com/eikkapine/victory-amd)**,
   **[Xeltax/VIcky](https://github.com/Xeltax/VIcky)**,
-  **[bordersky/victory-linux](https://github.com/bordersky/victory-linux)** and Some1sm
-  (clankerVI): one or two fixes each, named in their commits.
+  **[bordersky/victory-linux](https://github.com/bordersky/victory-linux)**, ScarlettPort
+  and Some1sm (clankerVI): one or two fixes each, named in their commits.
 - **avatarmanz/VIctory-7900XTX** (removed from GitHub on 2026-11-27): the repository this
   Linux line was first sent to; its main is merged here, with dfm's XMem fix.
 - **[Mesa](https://www.mesa3d.org)**'s RADV (MIT): `patches/radv-keep-command-stream-chunks.patch`
