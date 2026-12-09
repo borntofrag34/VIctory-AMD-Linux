@@ -7,38 +7,42 @@ runs it on Linux under Proton with vkd3d-proton, on AMD Radeon cards (RADV), ray
 **This repository contains no game files, code or assets.** You need your own copy of the
 game. It is not affiliated with or endorsed by the game's developer or publisher.
 
-## Performance (2026-12-08)
+## Performance (2026-12-09)
 
 One PC: Radeon RX 7900 GRE 16 GB, Ryzen 9 9900X, 46 GB RAM, CachyOS (kernel 7.3.7), Mesa
 26.3.1, Proton Experimental. Series X profile, ray tracing off, from `scripts/play-1080p.sh`
-with the frame limit lifted. "Card busy" is the share of the time the card spends on the game's
+with the frame limit lifted, on the patched RADV that `scripts/build-radv-keep-chunks.sh`
+builds (the script uses it when it is there, see "Run it on Linux"; the system's driver is
+compared further down). "Card busy" is the share of the time the card spends on the game's
 frames: at 100 % the card is what limits the frame rate, below it our processor side is.
 
 A 1920x1080 picture (the script as it is):
 
 | Scene | Average | p90 low | Worst second | Card busy |
 |---|---|---|---|---|
-| Café and police cutscene | **72 fps** | 57 | 50 | 95 % |
-| Lucia's interview (cutscene) | **100 fps** | 92 | 63 | 100 % |
-| The pool (a crowded outdoor shot) | **36 fps** | 26 | 26 | 77 % |
-| Jason's boat (cutscene) | **60 fps** | 52 | 49 | 99 % |
-| That whole run, 30 to 195 s | **79 fps** | 56 | 26 | |
-| Free roam, standing in a town car park (2026-12-07) | **65 to 68 fps** | 58 to 60 | | 94 % |
+| Café and police cutscene | **74 fps** | 62 | 59 | 96 % |
+| Lucia's interview (cutscene) | **101 fps** | 93 | 62 | 100 % |
+| The pool (a crowded outdoor shot) | **43 fps** | 31 | 32 | 82 % |
+| Jason's boat (cutscene) | **61 fps** | 56 | 54 | 100 % |
+| That whole run, 30 to 195 s | **81 fps** | 58 | 32 | |
+| Free roam, standing in a town car park | **68 fps** | 63 | 66 | 100 % |
 
 A 3840x2160 picture (`scripts/play-1080p.sh --lab`: drawn at 2560x1440, FSR 3.1.6 `quality`):
 
 | Scene | Average | p90 low | Worst second | Card busy |
 |---|---|---|---|---|
-| Café and police cutscene | **41 fps** | 35 | 32 | 98 % |
+| Café and police cutscene | **42 fps** | 40 | 36 | 100 % |
 | Lucia's interview (cutscene) | **49 fps** | 43 | 38 | 100 % |
-| The pool (a crowded outdoor shot) | **25 fps** | 18 | 19 | 74 % |
-| Jason's boat (cutscene) | **38 fps** | 34 | 33 | 99 % |
-| That whole run, 30 to 195 s | **43 fps** | 35 | 19 | |
+| The pool (a crowded outdoor shot) | **30 fps** | 25 | 25 | 88 % |
+| Jason's boat (cutscene) | **39 fps** | 35 | 34 | 100 % |
+| That whole run, 30 to 195 s | **44 fps** | 36 | 25 | |
 
 "p90 low" is the frame rate of the slowest tenth of the frames. The cutscenes are the mean of
-three runs of 215 s from our own save at each size (runs cmp-i131-r1 to r3 and cmp-i131-g1 to
-g3; they differ by 0.3 to 1 fps); the car park is a save another player shared, measured on
-2026-12-07 before the last changes (runs 1173, 1183) and not again.
+two runs of 215 s from our own save at each size, on the build of the 0.1.0 release (runs
+cmp-i131-hd1-keep, hd2-keep and cmp-i131-rk1-keep, rk2-keep; they differ by 0.2 to 1.2 fps);
+the car park is a save another player shared, standing with a step every few seconds (runs
+cmp-i131-pk1-keep, pk2-keep). No new run was made for these tables: they are the patched
+driver's side of the comparison below.
 
 What is in these figures:
 
@@ -50,15 +54,15 @@ What is in these figures:
 - **The detail is reduced**: two shadow cascades, low shadows, nearer levels of detail, small
   objects culled (58 -> 64 fps in the car park), and three of the title's ray-tracing passes
   that find nothing with ray tracing off are left out.
-- **The pool is the slow scene at both sizes**, and the card is not what holds it there (74 to
-  77 % busy): 5,800 to 9,300 draws a frame, paced by our processor side
-  ([docs/linux-wine.md](docs/linux-wine.md), issue #131).
-- **A patched driver gives the pool 5 fps more (2026-12-09).** Most of what holds the pool is
+- **The pool is the slow scene at both sizes**, and the card is not what holds it there (82 to
+  88 % busy; 74 to 79 % on the system's driver): 5,800 to 9,300 draws a frame, paced by our
+  processor side ([docs/linux-wine.md](docs/linux-wine.md), issue #131).
+- **The patched driver gives the pool 5 fps more (2026-12-09).** Most of what holds the pool is
   below this project: the kernel makes every submission wait behind an unmap, and RADV unmaps
-  pieces of its command buffers all through a run. With the RADV that
-  `scripts/build-radv-keep-chunks.sh` builds (one patch, see "Run it on Linux"), the 3840x2160
-  run above gives, against the system's driver on the same build, by turns, two runs a side
-  (runs cmp-i131-rk1, rk2):
+  pieces of its command buffers all through a run. The RADV that
+  `scripts/build-radv-keep-chunks.sh` builds (one patch, see "Run it on Linux") keeps them. The
+  3840x2160 run above, the system's driver against it on the same build, by turns, two runs a
+  side (runs cmp-i131-rk1, rk2):
 
   | Scene | System's RADV | Patched RADV |
   |---|---|---|
@@ -79,7 +83,7 @@ What is in these figures:
   | Standing in a town car park | 66.9 (62.7) | 68.2 (63.3) |
 
   The car park is the card's (100 % busy on both drivers): the patch changes nothing there.
-  The tables at the top are with the system's driver. Not measured with the patched one:
+  The tables at the top are the patched driver's columns of these two. Not measured with it:
   driving through town, a long session, another card.
 - **Memory**: 11 to 13 GB of the card's 16 GB, about 16 GB of RAM for the process.
 - **Not measured with these settings**: driving through town (about 30 fps driven on
