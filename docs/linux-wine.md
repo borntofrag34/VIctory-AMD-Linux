@@ -4510,7 +4510,16 @@ and 37.3 (32.8) against 38.7 and 38.7 (35.4, 35.3). A filmed pair (cmp-i131-rkf-
 scenes, side by side: the same pictures; `film-jumps.py` over 138 to 156 s counts 60 against 75 frames
 out of their turn (58 and 61 in the two films of the remap pair above) and the frames it names are cuts
 and camera moves. No fault of the card in the kernel's log over the six runs with the chunks kept.
-Not run with it: free roam, a 1920x1080 output, a session longer than four minutes.
+Not run with it: a session longer than four minutes, driving.
+
+At a 1920x1080 output (FSR 3.1.6 `balanced`, the launcher's size), the same build, after a warm-up run,
+two runs a side by turns (runs cmp-i131-hd1, hd2): pool 36.6 and 37.3 (26.8, 26.5) against 42.0 and 43.2
+(30.6, 31.2); cafe 69.8 and 72.6 (56.2, 56.2) against 74.2 and 74.8 (61.9, 62.1); interview 101.4 and
+99.3 against 100.4 and 101.8; boat 59.6 and 59.2 (52.8, 51.9) against 61.0 and 61.4 (55.3, 56.0). The
+car park of the shared save, standing with a step every 5 s (runs cmp-i131-pk1-sys, pk1-keep, pk2-keep,
+after a warm-up): 66.9 (62.7) against 69.1 and 67.2 (64.2, 62.4); the card is 100 % busy there on both
+drivers, so nothing of ours holds it and the patch changes nothing. No fault of the card in the
+kernel's log.
 
 The first form of that patch hung the card (run cmp-i131-ib2-keep, 30 s in: "Illegal opcode in command
 stream", the ring reset, the session kept): it also kept the chunks of command streams RADV destroys,

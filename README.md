@@ -67,8 +67,20 @@ What is in these figures:
   | The pool | 25.8 (20.1) | **30.5** (24.8) |
   | Jason's boat | 37.4 (32.8) | **38.7** (35.4) |
 
-  The tables above are with the system's driver. Not measured with the patched one: a
-  1920x1080 picture, free roam, a long session, another card.
+  At 1920x1080 (`scripts/play-1080p.sh`'s size), the same way (runs cmp-i131-hd1, hd2), and
+  the car park of the free-roam save (one run against two, runs cmp-i131-pk1, pk2):
+
+  | Scene | System's RADV | Patched RADV |
+  |---|---|---|
+  | Café and police cutscene | 71.2 fps (p90 low 56.2) | **74.5** (62.0) |
+  | Lucia's interview | 100.4 (91.6) | 101.1 (93.1) |
+  | The pool | 37.0 (26.7) | **42.6** (30.9) |
+  | Jason's boat | 59.4 (52.4) | **61.2** (55.7) |
+  | Standing in a town car park | 66.9 (62.7) | 68.2 (63.3) |
+
+  The car park is the card's (100 % busy on both drivers): the patch changes nothing there.
+  The tables at the top are with the system's driver. Not measured with the patched one:
+  driving through town, a long session, another card.
 - **Memory**: 11 to 13 GB of the card's 16 GB, about 16 GB of RAM for the process.
 - **Not measured with these settings**: driving through town (about 30 fps driven on
   2026-12-04, before the detail was reduced), a long session, another card.
