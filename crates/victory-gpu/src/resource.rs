@@ -1271,6 +1271,11 @@ pub(crate) struct HostTexture {
     pub(crate) grown: std::sync::atomic::AtomicBool,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
+    /// The title level its views start at, the levels before it lacking
+    /// bytes at the read the last submitted upload put in it; 0: the
+    /// view's own (`VICTORY_FILLED_LEVELS`, `crate::texture::filled_on`).
+    /// Shared with its staging buffers.
+    pub(crate) filled_from: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
     /// Made whole from the store (`crate::texstore`): its levels below the
@@ -2663,6 +2668,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            filled_from: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
             prefilled: Default::default(),
@@ -2690,6 +2696,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            filled_from: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
             prefilled: Default::default(),
