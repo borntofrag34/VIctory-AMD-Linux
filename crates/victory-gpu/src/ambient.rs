@@ -983,6 +983,86 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
+/// A compute pass of ours of one entry, its root signature in its source.
+struct SmallPass {
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+}
+
+/// A compute pass of one entry whose source holds its root signature.
+fn make_small_pass(device: &ID3D12Device, source: &str, entry: &str) -> windows::core::Result<SmallPass> {
+    let code = crate::dxc::compile(source, entry, "cs_5_1")?;
+    // SAFETY: the shader contains its root signature; the code lives through creation.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        Ok(SmallPass { root, pipeline: device.CreateComputePipelineState(&desc)? })
+    }
+}
+
+/// Whether a dispatch of the reflections' miss program that is left out
+/// (`draw.rs`, `sky_miss_left_out`) has its image cleared ([`clear_miss`]): on
+/// unless `VICTORY_RAYMISS_CLEAR=0`, which leaves the image as it was.
+pub(crate) fn miss_clear_on() -> bool {
+    crate::toggled!("VICTORY_RAYMISS_CLEAR")
+}
+
+const CLEAR_MISS_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), DescriptorTable(UAV(u0))"
+cbuffer Params : register(b0) { uint width; uint height; };
+RWTexture2D<float3> reflected : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void clear_miss(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    reflected[at.xy] = float3(0.0, 0.0, 0.0);
+}
+"#;
+
+/// In place of a dispatch of the reflections' miss program that is left out:
+/// its image (R11G11B10, half the picture's size) cleared, so the texels the
+/// screen-space passes after it resolve nothing for get no reflected light.
+/// Left as it was, they showed what the memory held before: earlier frames, or
+/// another target's bytes where render targets share memory
+/// (`VICTORY_ALIAS_TARGETS`), which on Series S is red, green and purple speckle
+/// on every car window and shop glass (upstream #2464 and #2139; RTX 5060 Ti,
+/// 2026-11-29). In `list` after the program's binding, with its view heap set;
+/// the title's barriers before its dispatch have made the image writable.
+/// Replaces the list's compute root signature and pipeline; false if it
+/// recorded nothing.
+pub(crate) fn clear_miss(list: &HostList, desc: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE) -> bool {
+    let (Ok(width), height) = (u32::try_from(desc.Width), desc.Height) else { return false };
+    if width == 0 || height == 0 || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return false;
+    }
+    static PASS: OnceLock<Option<SmallPass>> = OnceLock::new();
+    let Some(pass) = PASS.get_or_init(|| {
+        make_small_pass(&host()?.device, CLEAR_MISS_SOURCE, "clear_miss")
+            .inspect_err(|error| tracing::warn!(%error, "the reflections' miss image cannot be cleared"))
+            .ok()
+    }) else {
+        return false;
+    };
+    let words = [width, height];
+    let l = &list.list;
+    // SAFETY: an open list with the program's heap set; the image is the one
+    // its view names, in the state the program would have written it in.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 2, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, image);
+        l.SetPipelineState(&pass.pipeline);
+        l.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
+        uav_barrier(l);
+    }
+    true
+}
+
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1603,6 +1683,14 @@ mod tests {
             let code = crate::dxc::compile(&format!("#define {part}\n{SOURCE}"), entry, "cs_5_1");
             assert!(code.is_ok(), "{part}: {:?}", code.err());
         }
+    }
+
+    /// The clear that stands in for a miss program left out compiles: one that
+    /// did not would leave the old bytes on every window again.
+    #[test]
+    fn the_miss_image_clear_compiles() {
+        let code = crate::dxc::compile(CLEAR_MISS_SOURCE, "clear_miss", "cs_5_1");
+        assert!(code.as_ref().is_ok_and(|c| !c.is_empty()), "{:?}", code.err());
     }
 
     #[test]

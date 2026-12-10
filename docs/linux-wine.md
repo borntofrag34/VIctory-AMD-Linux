@@ -3654,6 +3654,16 @@ parquet, the bed, a door and the aquarium's glass were covered in a white-blue g
   68.6 -> 69.1 and 69.5 -> 69.6 fps, p90 low unchanged (~64 fps); `ab-fit.py`: the miss program costs
   +0.03/+0.11 ms (se 0.06). Free.
 
+Square blocks on glass, the follow-up (2026-12-10 afternoon): with the miss program left out, its image
+(R11G11B10, half the picture's size) was no longer written, so the texels the screen-space passes resolve
+nothing for kept what the memory held; with targets sharing memory (`VICTORY_ALIAS_SHARE`), another target's
+bytes: blocks of sky on a glass coffee table and on car windows (Carlos's screenshot of 14:26, his run of
+14:24). Port of trustno1-coder/VIctory-NVIDIA `ab37f19a` (diego, PR #3411, open there; Darner has the same as
+`DARNER_RAYMISS_CLEAR`, off): where the program is left out it is bound and its image cleared by a pass of
+ours (`ambient::clear_miss`), direct and indirect; `VICTORY_RAYMISS_CLEAR=0` leaves the image as it was
+(A/B-able). Run 1318, played by Carlos from the car park, the clear on the whole run: "c'est fixé". Not
+measured for cost (NV: 71.3 against 71.0 ms, within the noise; one 8x8-group clear of a half-size image).
+
 Diagnostics added with it (diagnostics builds only): F9 with `VICTORY_CAPTURE` captures the frame after the
 press as if listed in `VICTORY_CAPTURE_FRAMES` (its ops, and its targets with `VICTORY_DUMP_TARGETS=1`; from
 the same commit), and `VICTORY_AB=<s>,VICTORY_RAYMISS_ALL` leaves the miss program out for water too.
