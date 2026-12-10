@@ -248,7 +248,8 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   bounce of the light stand-in, narrow barriers, presents shown at an even pace, BCPack's BC7
   index order, the swizzle modes of textures, sRGB planes in the two-plane present, sampler,
   read-back and render-target fixes, the retail build's write sites, the R9G9B9E5 aliases
-  shared, and a long series of shader translator fixes. As Darner: views of a partly mapped
+  shared, the reflections' miss program left out for opaque and transparent surfaces and the F9
+  frame capture (e2d7854e, PsyloZ), and a long series of shader translator fixes. As Darner: views of a partly mapped
   texture started at its first complete level (09a8468e, from CNF-Larp and DropItLikeItsHot),
   the rain height map's range taken with its view (39f14dad, from CNF-Larp / larp), the title's
   record sets kept from passing their 16-bit capacity (e41113d2, Lucid, from Gimzzy-Larp).

@@ -3622,6 +3622,43 @@ park and not taken (runs 840-843, 2026-12-05, two pairs, ~65 s each). The `texla
 found the memory away to the upload" came later with it, not sooner: mean 326/375 ms without, 535/708 ms with;
 90 % <250/<500 ms without, <250/<4000 ms with. Carlos saw the trees go blurry and sharp in both. 41.1 -> 41.1 fps.
 
+### Floors and the aquarium frosted white-blue in Jason's house: the miss program left out for opaque and transparent surfaces (`VICTORY_RAYMISS_KEEP`, issue #140, runs 1308-1317, 2026-12-10)
+
+Carlos's screenshots of 2026-12-09 and 12-10 (`~/Games/victory-logs/frosted-floors/`; the launcher window:
+`play-1080p.sh --release`, Series X, 1080p out, FSR 3.1.6 quality, distance "middle"): in Jason's house the
+parquet, the bed, a door and the aquarium's glass were covered in a white-blue grain where the sun came in.
+
+- Not `VICTORY_AMBIENT_SPECULAR_BOUND_ALONE` (5145a2b0): in his own log of 13:19 and in run 1308 (A/B by 8 s)
+  the stand-in's line counts 0 dispatches left as the title had them, on and off, except during the load.
+- Port of trustno1-coder/VIctory-NVIDIA `e2d7854e` (PsyloZ, read from the mirror): a dispatch of
+  `sr_tracing:CS_RayMiss` whose first root constant is 0 or 1 (opaque, transparent) is not run, so those rays
+  keep what the screen-space passes found instead of the sky's light; water's still runs (left out, water
+  holds earlier frames' bytes). `VICTORY_RAYMISS_KEEP=1` runs it as before, with
+  `VICTORY_AMBIENT_SPECULAR(_ALPHA)` after it; with it left out the stand-in no longer applies to those
+  surfaces. Under `VICTORY_AB` naming `VICTORY_RAYMISS_KEEP` (diagnostics builds), A/B-able. Default on, in
+  `play-1080p.sh` and the launcher alike (it is the code's default).
+- Car park (run 1310, A/B of `VICTORY_RAYMISS_KEEP` and a diagnostics-only `VICTORY_AMBIENT_SPECULAR_OFF`):
+  the pickup's hood clean with the port, a light grain with the miss program and the stand-in (as before), and
+  frosted with the title's sky alone (= `VICTORY_AMBIENT_SPECULAR=0`).
+- Jason's house, played by Carlos (the save does not start there; `tools/i140-hand.sh`): in run 1311 (four
+  phases by 8 s) the grain stayed in every phase; the title's temporal filters seem to carry it from the phases
+  with the miss program into the others. In runs 1312 (the miss program never run for opaque surfaces) and
+  1313 (no miss program at all, water's too), Carlos: **parquet and aquarium clean; the bed and a door still
+  frosted**, with no miss program at all. Their grain is another pass's: in an F9 capture (run 1314, frame 5080,
+  `VICTORY_DUMP_TARGETS=1`) the bed is white-blue in three 1280x720 R11G11B10 targets written after the
+  reflections (dispatches 10345, 10354 and 10390 of that frame, 160x180 groups); maybe the probes'
+  light on rough surfaces (not checked). Left open in #140.
+- Boat save (run 1317, A/B by 8 s): water, the boat's wake and Lucia's interview the same in both phases; no
+  black or stale water.
+- Cost, car park, `VICTORY_AB=10,VICTORY_RAYMISS_KEEP`, two runs (1315, 1316, frame interval 8.333 ms):
+  68.6 -> 69.1 and 69.5 -> 69.6 fps, p90 low unchanged (~64 fps); `ab-fit.py`: the miss program costs
+  +0.03/+0.11 ms (se 0.06). Free.
+
+Diagnostics added with it (diagnostics builds only): F9 with `VICTORY_CAPTURE` captures the frame after the
+press as if listed in `VICTORY_CAPTURE_FRAMES` (its ops, and its targets with `VICTORY_DUMP_TARGETS=1`; from
+the same commit), and `VICTORY_AB=<s>,VICTORY_RAYMISS_ALL` leaves the miss program out for water too.
+`tools/ab-frames.py <log> <capture folder>` says which A/B phase each saved frame was in.
+
 ### The title's range allocator under its own lock: `VICTORY_TITLE_RANGE_LOCK` (issue #109 point 1, runs 846-849, 2026-12-05)
 
 From lobomfz/VIctory-xmem PR #466 (vMohammad24, `a8df01c`; their xmem #436 "allocator freeze" and #142, a

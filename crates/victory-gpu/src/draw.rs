@@ -3375,6 +3375,9 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        if self.sky_miss_left_out(p) {
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -3435,6 +3438,37 @@ impl State {
         }
     }
 
+    /// Which surfaces a dispatch of the reflections' miss program (`CS_RayMiss`) is of: its first
+    /// root constant (`crate::ambient::MISS_OPAQUE`, `MISS_ALPHA`, then water's); `u32::MAX` if
+    /// unknown.
+    fn miss_layer(&self, p: &HostPipeline) -> u32 {
+        p.stages
+            .first()
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
+    /// surfaces, which is left out (after trustno1-coder/VIctory-NVIDIA e2d7854e, issue #140;
+    /// `VICTORY_RAYMISS_KEEP=1`: run, as before, with the stand-in of `crate::ambient` after it).
+    /// Without the ray-tracing structures nearly every ray the screen-space march does not
+    /// resolve reaches it, and it gives each the sky's light: floors, a bed, doors and an
+    /// aquarium's glass frosted white-blue indoors where the sun comes in (Jason's house,
+    /// 2026-12-09 and 12-10). Left out, those rays keep what the screen-space passes found.
+    /// Water's are kept: without them its reflections hold earlier frames' bytes. Under
+    /// `VICTORY_AB` naming `VICTORY_RAYMISS_KEEP`, run in the phases that have it on.
+    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            && (raymiss_all()
+                || !raymiss_keep()
+                    && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA))
+    }
+
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
@@ -3450,15 +3484,7 @@ impl State {
         // constant): water's reflections are left as they are (the depth
         // here is of what lies under it).
         let layer = match role {
-            Role::Miss => t
-                .used
-                .iter()
-                .find(|u| u.root == RootType::Constants)
-                .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
-                    Some(Root::Constants(c)) => c.first().copied(),
-                    _ => None,
-                })
-                .unwrap_or(u32::MAX),
+            Role::Miss => self.miss_layer(p),
             _ => 0,
         };
         // The alpha layer only with VICTORY_AMBIENT_SPECULAR_ALPHA=1 (after
@@ -4943,6 +4969,9 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        if kind == DISPATCH && self.sky_miss_left_out(p) {
+            return false;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
@@ -5923,4 +5952,29 @@ mod texback_test;
 fn tabled_levels() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_LEVELS").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_RAYMISS_KEEP=1`: the reflections' miss program runs for opaque and transparent
+/// surfaces too, as before issue #140 (see `State::sky_miss_left_out`). Off by default.
+fn raymiss_keep() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_RAYMISS_KEEP") {
+        return on;
+    }
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"));
+    if !keep {
+        once!("the reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+    }
+    keep
+}
+
+/// Diagnostics only, issue #140: `VICTORY_AB=<s>,VICTORY_RAYMISS_ALL` leaves the miss program out
+/// for every surface, water's too, in the phases that have it on.
+fn raymiss_all() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_RAYMISS_ALL") {
+        return on;
+    }
+    false
 }
