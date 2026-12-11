@@ -36,6 +36,8 @@ pub mod frame_rate;
 #[cfg(windows)]
 pub mod graphics_menu;
 pub mod nort_prune;
+#[cfg(windows)]
+pub mod phase_times;
 pub mod prepare;
 pub(crate) mod publish;
 #[cfg(windows)]

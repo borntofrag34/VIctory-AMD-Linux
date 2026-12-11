@@ -289,6 +289,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   on the picture while pipelines load, the audio mix's exit, the tint lookup. Through
   **[oDEVU/larp-amd-linux](https://github.com/oDEVU/larp-amd-linux)** (Mert Bak, Antoan
   Peychev): task queue termination that waits for running callbacks, a call's result taken once.
+- **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
+  title's render phases (`VICTORY_PHASE_TIMES`, c4dd2f22), and where its recording threads' job
+  queue lies.
 - **[dankxylese/leotux](https://github.com/dankxylese/leotux)** (Yoshi-233, AscilCH, davuts,
   Fibrak): gfx10 decoder fixes, the compare of `s_min`/`s_max`, title memory compared by words
   with AVX2, the wait for new card memory's mapping taken once.

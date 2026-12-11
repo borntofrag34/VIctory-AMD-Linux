@@ -320,6 +320,10 @@ pub fn run(
         // The retail build only.
         // SAFETY: as above.
         unsafe { victory_loader::rain_range::apply_asked(image.base(), size, retail) };
+        // The title's render phases timed, a line every 5 s (port-gellhorn
+        // c4dd2f22, issue #143 step 1): VICTORY_PHASE_TIMES=1, off by default.
+        // SAFETY: as above.
+        unsafe { victory_loader::phase_times::apply_asked(image.base(), size, retail) };
         // The title's record sets of type-0x1a records kept from passing
         // their 16-bit capacity, which writes below their buffer
         // (tyr0nsur/Darner e41113d2, issue #135): on by default as there;
