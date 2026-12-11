@@ -342,9 +342,64 @@ fn format_bytes(fmt: DXGI_FORMAT) -> u64 {
     crate::resource::element(fmt.0 as u32).map_or(12, |(b, _)| b)
 }
 
-/// Returns how many contiguous committed, CPU-readable bytes exist starting at
-/// `addr` (capped at `max_bytes`).
+/// `VICTORY_HWRT_PROBE` (on unless `0`): [`readable_len`] reads a byte of each page;
+/// `0`: it asks `VirtualQuery`, as before.
+fn probe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HWRT_PROBE").is_some_and(|v| v == "0"))
+}
+
+/// Returns how many contiguous CPU-readable bytes exist starting at `addr`
+/// (capped at `max_bytes`), to the start of the first page that cannot be read.
+///
+/// Each page of 4 KiB is read one byte of, with a copy that fails instead of
+/// faulting ([`crate::safecopy`]; the kernel's read with `VICTORY_SAFE_COPY=0`).
+/// It asked `VirtualQuery`, which takes the process's address-space lock and,
+/// under Wine, walks the views: the builder's calls ask it for every geometry's
+/// transform, on the title's threads, several hundred times a frame (from
+/// Darner 6dbe5ddc, MesoPlz, written for a stall on Windows; `VICTORY_HWRT_PROBE=0`:
+/// `VirtualQuery`).
 fn readable_len(addr: u64, max_bytes: u64) -> u64 {
+    let started = std::time::Instant::now();
+    let len = if probe_on() { readable_len_probe(addr, max_bytes) } else { readable_len_query(addr, max_bytes) };
+    RECORD[6].fetch_add(1, Ordering::Relaxed);
+    RECORD[7].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    len
+}
+
+fn readable_len_probe(addr: u64, max_bytes: u64) -> u64 {
+    fn page_readable(at: u64) -> bool {
+        let mut byte = 0u8;
+        if crate::safecopy::on() {
+            // SAFETY: the destination is our byte; an unreadable source page
+            // fails the copy.
+            return unsafe { crate::safecopy::copy(&mut byte, at as *const u8, 1) };
+        }
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: the kernel checks the source and writes only our byte.
+        unsafe {
+            ReadProcessMemory(GetCurrentProcess(), at as _, (&raw mut byte).cast(), 1, std::ptr::null_mut()) != 0
+        }
+    }
+    if addr == 0 || max_bytes == 0 {
+        return 0;
+    }
+    // A range past the end of all addresses (the title's garbage, such as all ones) is not there.
+    let Some(end) = addr.checked_add(max_bytes) else { return 0 };
+    let mut page = addr;
+    while page < end {
+        if !page_readable(page) {
+            return page - addr;
+        }
+        page = (page | 0xFFF).saturating_add(1);
+    }
+    max_bytes
+}
+
+/// [`readable_len`] as it was (`VICTORY_HWRT_PROBE=0`): the committed, readable bytes from
+/// `addr` by `VirtualQuery`.
+fn readable_len_query(addr: u64, max_bytes: u64) -> u64 {
     #[repr(C)]
     #[derive(Default)]
     struct MemBasicInfo {
@@ -1004,6 +1059,27 @@ static STATS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 /// (counted in 17) 22 that the title's memory no longer held when the build
 /// was made, 23 of them with something there that is no transform.
 static GEOM: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+
+/// What the builder's calls cost where the title makes them (its own threads), summed:
+/// 0/1 prebuild-info calls and their ns, 2/3 build calls and ns, 4/5 rehydrate calls and
+/// ns, 6/7 [`readable_len`] calls and ns (wherever they are made).
+static RECORD: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Adds a call and its time to [`RECORD`] when dropped.
+struct Recorded(usize, std::time::Instant);
+
+impl Recorded {
+    fn new(at: usize) -> Self {
+        Self(at, std::time::Instant::now())
+    }
+}
+
+impl Drop for Recorded {
+    fn drop(&mut self) {
+        RECORD[self.0].fetch_add(1, Ordering::Relaxed);
+        RECORD[self.0 + 1].fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
 // 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
 // 9: decoded_meshlet_ibs, 10: blas_update_fallbacks, 11: blas_waves,
@@ -2098,6 +2174,8 @@ impl HwRtManager {
             return;
         };
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("hwrt blas-batch of {}", builds.len()));
         let mut stage: Vec<u8> = Vec::new();
         let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(builds.len().min(64));
 
@@ -2546,6 +2624,8 @@ impl HwRtManager {
             }
         }
         self.flush_blas_batch(list, &list4, &mut stage, &mut prepared);
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| "hwrt after-blas".to_owned());
         STATS[12].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
@@ -2674,6 +2754,8 @@ impl HwRtManager {
                     },
                 };
                 // SAFETY: open list, live buffers kept on list, state clobber flagged below.
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| format!("hwrt tlas-remap {n} instances"));
                 unsafe {
                     list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     list4.SetComputeRootSignature(&self.remap_root);
@@ -2738,6 +2820,8 @@ impl HwRtManager {
             };
             list.keep(&dest_as.buffer);
 
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| format!("hwrt tlas-build {} instances, title flags {:#x}", inputs.NumDescs, b.flags));
             // SAFETY: open list, live resources kept on list.
             unsafe {
                 list4.BuildRaytracingAccelerationStructure(
@@ -2770,6 +2854,8 @@ impl HwRtManager {
                 }
             }
             self.emit_postbuild(list, &list4, dest_as.gpu_va, &b.postbuild);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| "hwrt after-tlas".to_owned());
             STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             let tlas_n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
             if tlas_n <= 5 || tlas_n.is_multiple_of(600) {
@@ -2873,6 +2959,15 @@ impl HwRtManager {
                     sampled_missing = STATS[19].load(Ordering::Relaxed),
                     recipes = self.recipes.lock().unwrap_or_else(|e| e.into_inner()).len(),
                     instances = inputs.NumDescs,
+                    title_flags = format_args!("{:#x}", b.flags),
+                    prebuild_calls = RECORD[0].load(Ordering::Relaxed),
+                    prebuild_ms = RECORD[1].load(Ordering::Relaxed) / 1_000_000,
+                    build_calls = RECORD[2].load(Ordering::Relaxed),
+                    build_ms = RECORD[3].load(Ordering::Relaxed) / 1_000_000,
+                    rehydrate_calls = RECORD[4].load(Ordering::Relaxed),
+                    rehydrate_ms = RECORD[5].load(Ordering::Relaxed) / 1_000_000,
+                    readable_calls = RECORD[6].load(Ordering::Relaxed),
+                    readable_ms = RECORD[7].load(Ordering::Relaxed) / 1_000_000,
                     dest_va = format_args!("{:#x}", b.dest_va),
                     "hwrt: built native DXR TLAS"
                 );
@@ -3032,6 +3127,7 @@ pub fn prebuild_info(
         return;
     }
     let Some(mgr) = manager() else { return };
+    let _recorded = Recorded::new(0);
     // SAFETY: checked non-null inputs.
     let inp = unsafe { inputs.read_unaligned() };
     let mut host_geoms = Vec::new();
@@ -3150,6 +3246,7 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
     if list.is_null() || descs.is_null() || num_descs == 0 {
         return;
     }
+    let _recorded = Recorded::new(2);
     let mut builds = Vec::with_capacity(num_descs as usize);
     for i in 0..num_descs as usize {
         // SAFETY: title passed `num_descs` descriptors.
@@ -3215,6 +3312,7 @@ pub fn rehydrate_batched2(
     if num_descs == 0 {
         return S_OK;
     }
+    let _recorded = Recorded::new(4);
     let mut builds = Vec::with_capacity(num_descs as usize);
     for i in 0..num_descs as usize {
         // SAFETY: title passed `num_descs` descriptors.

@@ -352,7 +352,8 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   carries it (61e389e0, 5f55bca8, 93d25392, a204fb3b: the port to this code generation, and the
   structures let go when the title no longer uses them, after maren-halv/VIctory-DXR's
   ideas). From Darner (trustno1-coder's tree above): a bottom-level build takes the
-  transform recorded with it (6a5f7eeb, cafe). From larp (above, emit/rayquery.rs): a lifted
+  transform recorded with it (6a5f7eeb, cafe), and the readable check that reads a byte of
+  each page instead of asking `VirtualQuery` (6dbe5ddc, MesoPlz; issue #147). From larp (above, emit/rayquery.rs): a lifted
   query's ray is traced only when it is one. Issue #145.
 - **avatarmanz/VIctory-7900XTX** (removed from GitHub on 2026-11-27): the repository this
   Linux line was first sent to; its main is merged here, with dfm's XMem fix.
