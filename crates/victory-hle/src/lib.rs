@@ -18,6 +18,9 @@ mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
+/// What `VICTORY_HWRT` is for a launch that did not say.
+#[cfg(windows)]
+pub use victory_gpu::hwrt::by_default as hardware_ray_tracing_by_default;
 
 pub mod modules;
 /// The direct 1:1 mouse camera (`VICTORY_MOUSE_CAMERA=direct|native|1`, with

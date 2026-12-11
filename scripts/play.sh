@@ -90,7 +90,7 @@ export VICTORY_RELAY=2 VICTORY_WIDE_BACK=1 VICTORY_CARD_REHASH_RUNS=1 \
 # drew with. Measured with everything warmed, boat save and car park: no gain on the frame or on
 # the start, 1.2 to 3.1 GB more of the PC's memory. docs/linux-wine.md, "Every pipeline made ahead".)
 if [[ $safe == 1 ]]; then
-    export VICTORY_UNDER_WIDE=0 VICTORY_LAND_ECHO=0
+    export VICTORY_UNDER_WIDE=0 VICTORY_LAND_ECHO=0 VICTORY_HWRT=0   # (and no hardware ray tracing)
 else
     export VICTORY_THIN=1 VICTORY_JOIN_PARTS=8 VICTORY_UPLOAD_AHEAD=1
 fi

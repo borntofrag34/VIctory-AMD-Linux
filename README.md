@@ -2,7 +2,9 @@
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an
 Xbox Series title natively on a PC from files the user supplies. This branch (`linux-wine`)
-runs it on Linux under Proton with vkd3d-proton, on AMD Radeon cards (RADV), ray tracing off.
+runs it on Linux under Proton with vkd3d-proton, on AMD Radeon cards (RADV). Since 2026-12-11
+the title's ray tracing runs on the card's ray-tracing hardware by default (`VICTORY_HWRT=0`
+turns it off; about 10 fps on the card below, see "Known limits").
 
 **This repository contains no game files, code or assets.** You need your own copy of the
 game. It is not affiliated with or endorsed by the game's developer or publisher.
@@ -10,7 +12,7 @@ game. It is not affiliated with or endorsed by the game's developer or publisher
 ## Performance (2026-12-09)
 
 One PC: Radeon RX 7900 GRE 16 GB, Ryzen 9 9900X, 46 GB RAM, CachyOS (kernel 7.3.7), Mesa
-26.3.1, Proton Experimental. Series X profile, ray tracing off, from `scripts/play-1080p.sh`
+26.3.1, Proton Experimental. Series X profile, ray tracing off (`VICTORY_HWRT=0` today), from `scripts/play-1080p.sh`
 with the frame limit lifted, on the patched RADV that `scripts/build-radv-keep-chunks.sh`
 builds (the script uses it when it is there, see "Run it on Linux"; the system's driver is
 compared further down). "Card busy" is the share of the time the card spends on the game's
@@ -135,7 +137,14 @@ Known to be wrong (the issues of this repository have the detail):
   wrong in about one run in four (#77).
 - Textures of what just came into view can arrive late; the first run of a new build stutters
   while the driver makes pipelines.
-- Ray tracing is not worked on in this branch.
+- Ray tracing (2026-12-11, issue #145): the title's ray-traced reflections and indirect light
+  run on the card's ray-tracing hardware by default where the card has DXR 1.1 (lifted to ray
+  queries over host structures, from dakisback2's work, see Credits). It costs about 10 fps
+  here (car park 66 -> 57, the boat save's cafe 69 -> 56, its interview 95 -> 84; one run
+  each) and the indirect light is weaker than the title's own builder gives. `VICTORY_HWRT=0`,
+  or the launcher's "Ray tracing matériel" switch, gives the stand-ins and the frame rates of
+  the tables above. Not run: a night scene, a long drive, any other card.
+  `docs/fork-ray-tracing.md`.
 
 ## Run it on Linux
 
@@ -336,7 +345,7 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   **[bordersky/victory-linux](https://github.com/bordersky/victory-linux)**, ScarlettPort
   and Some1sm (clankerVI): one or two fixes each, named in their commits.
 - **[dakisback2/VIctory-Nvidia-Linux](https://github.com/dakisback2/VIctory-Nvidia-Linux)**
-  (ecc49d5b, 72f8316a) wrote the hardware ray tracing behind `VICTORY_HWRT`: the title's
+  (ecc49d5b, 72f8316a) wrote the hardware ray tracing (on by default; `VICTORY_HWRT=0`: off): the title's
   `XboxBvhBuilder.dll` calls made DXR 1.1 structures (`hwrt.rs`, `xboxbvh.rs`), and the
   trace programs' traversal loops lifted to ray queries (`emit/rayquery.rs`, 5485daf7). Taken as
   **[Leslie-d-a/VIctory-NVIDIA-HWRT](https://github.com/Leslie-d-a/VIctory-NVIDIA-HWRT)**

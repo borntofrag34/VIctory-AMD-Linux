@@ -24,10 +24,23 @@ use windows::core::Interface;
 use crate::host::{HostList, host, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
-/// Whether hardware RT-core raytracing is requested (`VICTORY_HWRT=1`).
+/// Whether hardware RT-core raytracing is requested (`VICTORY_HWRT=1`; the app's launches set
+/// it when they do not say, see [`by_default`]).
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT").is_some_and(|v| v == "1"))
+}
+
+/// What `VICTORY_HWRT` is for a launch that did not say (the app sets it from this before
+/// anything reads it): on where the host card traces rays (DXR 1.1), and not when the
+/// title's own builder was asked for (`VICTORY_BVH_BUILDER=1`). On by default since
+/// 2026-12-11, at Carlos's word (issue #145).
+pub fn by_default() -> bool {
+    if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
+        return false;
+    }
+    // (A device of its own, let go at once: the host's is made later, with the title's.)
+    victory_shader::emit::host::create_preferred_device().is_ok_and(|device| supported(&device))
 }
 
 /// Whether per-frame dynamic BLAS `PERFORM_UPDATE` refits are enabled

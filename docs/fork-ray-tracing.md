@@ -6,7 +6,16 @@ card's time a frame (the dorm: 75 of 90 ms busy against 34 of 64). Off by
 default. **`VICTORY_AMBIENT=1`** puts an estimate of that light in its place
 for next to nothing (below).
 
-## On the card's ray-tracing hardware (`VICTORY_HWRT=1`, off; issue #145, in progress)
+## On the card's ray-tracing hardware (on by default since 2026-12-11; `VICTORY_HWRT=0`: the stand-ins; issue #145)
+
+On by default at Carlos's word, 2026-12-11: `victory run`, `shaders` and `warm`
+set `VICTORY_HWRT` themselves when the launch does not say (`main.rs`,
+`ray_tracing_by_default`): 1 where the host card has DXR 1.1, 0 where it has
+not or when the title's own builder is asked for (`VICTORY_BVH_BUILDER=1`,
+`--rt`). `scripts/play.sh --safe` sets 0; the launcher's "Ray tracing matériel"
+switch (on) sets 0 when off. It costs about 10 fps on the RX 7900 GRE (table
+below); that is the next piece of work.
+
 
 In place of `VICTORY_BVH_BUILDER=1`, on a card with DXR 1.1 (vkd3d-proton offers it
 on RADV). From dakisback2/VIctory-Nvidia-Linux (ecc49d5b, 72f8316a) as

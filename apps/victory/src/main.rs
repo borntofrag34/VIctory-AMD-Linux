@@ -181,6 +181,26 @@ enum Console {
     SeriesS,
 }
 
+/// The title's ray tracing runs on the card's ray-tracing hardware unless the launch says
+/// otherwise (`VICTORY_HWRT=0`: the stand-ins, as before 2026-12-11) or the card has no
+/// DXR 1.1: `VICTORY_HWRT` is set here for everything that reads it (the translator's key
+/// among them, so `shaders` and `warm` fill the cache the game will read).
+#[cfg(windows)]
+fn ray_tracing_by_default() {
+    if std::env::var_os("VICTORY_HWRT").is_some() {
+        return;
+    }
+    let on = victory_hle::hardware_ray_tracing_by_default();
+    // SAFETY: before any thread of ours reads the environment (Windows's own calls are
+    // safe between threads).
+    unsafe { std::env::set_var("VICTORY_HWRT", if on { "1" } else { "0" }) };
+    if on {
+        println!("ray tracing    on the card's ray-tracing hardware (VICTORY_HWRT=0: the stand-ins)");
+    } else if std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1") {
+        println!("ray tracing    the stand-ins: the card offers no DXR 1.1");
+    }
+}
+
 fn main() -> Result<()> {
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
@@ -189,6 +209,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let cli = Cli::parse();
+    #[cfg(windows)]
+    if matches!(cli.command, Command::Run { .. } | Command::Shaders { .. } | Command::Warm { .. }) {
+        ray_tracing_by_default();
+    }
     match cli.command {
         Command::Inspect {
             file,
