@@ -856,12 +856,49 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
-/// The barrier on host resources, or `None` if it names a resource the host
-/// GPU does not have (buffers so far).
+/// Whether the host textures that aliasing and unordered access barriers
+/// name are held by the list until its reset (`VICTORY_BARRIER_KEEP=0`:
+/// not, as before). The barrier names them by their raw pointer, and a
+/// title texture released between the barrier and the list's submission
+/// let its host copy or twin go with it (larpcity/larp#4011,
+/// lobomfz/VIctory-xmem 449b1e12).
 #[cfg(windows)]
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+fn barrier_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BARRIER_KEEP").is_none_or(|v| v != "0");
+        if !on {
+            tracing::warn!("VICTORY_BARRIER_KEEP=0: the textures aliasing and unordered access barriers name are not held by their list");
+        }
+        on
+    })
+}
+
+/// A host texture a barrier names: its pointer, and with
+/// [`barrier_keep`] the texture, for the list to hold.
+#[cfg(windows)]
+type Named = (This, Option<std::sync::Arc<crate::resource::HostTexture>>);
+
+/// The barrier on host resources, or `None` if it names a resource the host
+/// GPU does not have (buffers so far). The host textures it names by
+/// pointer go into `held` once every one of them is found.
+#[cfg(windows)]
+fn host_barrier(
+    list: &crate::host::HostList,
+    b: &Barrier,
+    held: &mut Vec<std::sync::Arc<crate::resource::HostTexture>>,
+) -> Option<Barrier> {
     use windows::core::Interface;
-    let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
+    let keep = barrier_keep();
+    let raw = |t: &windows::Win32::Graphics::Direct3D12::ID3D12Resource| -> This { t.as_raw().cast_const().cast() };
+    let host = |r: This| -> Option<Named> {
+        if keep {
+            let copy = crate::resource::host_copy(r)?;
+            Some((raw(&copy.texture), Some(copy)))
+        } else {
+            crate::resource::host_resource(r).map(|h| (raw(h), None))
+        }
+    };
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -871,6 +908,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
+            // (The list's states hold the texture.)
             let wanted = crate::host::texture_state(b.last as u32);
             let (texture, before) = list.transition(b.first, wanted)?;
             Some(Barrier {
@@ -881,33 +919,44 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 last: u64::from(crate::host::legal_state(texture, wanted)),
             })
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
+        1 => {
+            let first = if b.first.is_null() {
+                (b.first, None)
             } else {
                 host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
+            };
+            let second = if b.second == 0 {
+                (std::ptr::null(), None)
             } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
+                host(b.second as This)?
+            };
+            held.extend(first.1.into_iter().chain(second.1));
+            Some(Barrier {
+                first: first.0,
+                second: second.0 as u64,
+                ..*b
+            })
+        }
+        2 => {
+            let first = if b.first.is_null() {
+                (b.first, None)
             } else {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
+                let twin = if keep {
+                    crate::resource::twin(b.first).map(|t| (raw(&t.colour.texture), Some(t.colour.clone())))
+                } else {
+                    crate::resource::twin_resource(b.first).map(|t| (raw(t), None))
+                };
+                match twin {
+                    Some(twin) => twin,
                     None => host(b.first)?,
                 }
-            },
-            ..*b
-        }),
+            };
+            held.extend(first.1);
+            Some(Barrier { first: first.0, ..*b })
+        }
         _ => None,
     }
 }
@@ -954,22 +1003,29 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        let mut held = Vec::new();
         let mut host: Vec<Barrier> = barriers
             .iter()
-            .filter_map(|b| host_barrier(list, b))
+            .filter_map(|b| host_barrier(list, b, &mut held))
             .collect();
         // An unordered access barrier on a depth texture with a stencil
         // plane also waits for the writes to its depth plane's twin
         // (trustno1-coder/VIctory-NVIDIA#2049, Rixnei's 5055c401).
         for b in barriers {
-            if b.kind == 2
-                && !b.first.is_null()
-                && let Some(plane) = crate::resource::twin_plane_resource(b.first)
-            {
-                use windows::core::Interface;
+            if b.kind != 2 || b.first.is_null() {
+                continue;
+            }
+            use windows::core::Interface;
+            if barrier_keep() {
+                if let Some(plane) = crate::resource::twin(b.first).and_then(|t| t.plane.clone()) {
+                    host.push(Barrier { first: plane.texture.as_raw().cast_const().cast(), ..*b });
+                    held.push(plane);
+                }
+            } else if let Some(plane) = crate::resource::twin_plane_resource(b.first) {
                 host.push(Barrier { first: plane.as_raw().cast_const().cast(), ..*b });
             }
         }
+        list.hold_textures(held);
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it. With
         // `VICTORY_NARROW_BARRIERS` (`crate::host::place`) not one from
@@ -997,7 +1053,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
+            // SAFETY: the same layout; resource pointers the list holds
+            // (`held`; borrowed with `VICTORY_BARRIER_KEEP=0`), never
             // released through this slice.
             let host = unsafe {
                 std::slice::from_raw_parts(
@@ -3374,6 +3431,51 @@ mod tests {
         host.execute(&[list]);
         // SAFETY: as above. The second submission uses the materialized list.
         unsafe { host.device.GetDeviceRemovedReason() }.expect("the device is healthy");
+    }
+
+    /// The host textures that aliasing and unordered access barriers name
+    /// by pointer are held by the list, once each, past the title's
+    /// release of their textures and until the list's reset
+    /// (`VICTORY_BARRIER_KEEP`; larpcity/larp#4011). Fails with
+    /// `VICTORY_BARRIER_KEEP=0`.
+    #[cfg(windows)]
+    #[test]
+    fn the_textures_a_barrier_names_are_held_until_the_list_is_reset() {
+        use std::sync::Arc;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let list = host.new_list().expect("an open host list");
+        // R8G8B8A8_UNORM with unordered access; D16_UNORM, depth and
+        // unordered access (a colour twin, if twins are on).
+        let colour = crate::resource::test_texture(4, 4, 28, 4);
+        let depth = crate::resource::test_texture(4, 4, 55, 6);
+        let copy = Arc::downgrade(&crate::resource::host_copy(colour).expect("a host copy"));
+        let twin = crate::resource::twin(depth).map(|t| Arc::downgrade(&t.colour));
+        let (copies, twins) = (copy.strong_count(), twin.as_ref().map(|t| t.strong_count()));
+
+        let null = std::ptr::null();
+        let uav = |first| Barrier { kind: 2, flags: 0, first, second: 0, last: 0 };
+        let alias = Barrier { kind: 1, flags: 0, first: null, second: colour as u64, last: 0 };
+        let mut held = Vec::new();
+        for b in [uav(colour), alias, uav(depth)] {
+            assert!(host_barrier(&list, &b, &mut held).is_some(), "the barrier names host textures");
+        }
+        list.hold_textures(held);
+        // Two barriers on the colour texture: held once.
+        assert_eq!(copy.strong_count(), copies + 1);
+        assert_eq!(twin.as_ref().map(|t| t.strong_count()), twins.map(|n| n + 1));
+
+        // The title lets go of both before it would submit the list.
+        assert_eq!(crate::resource::test_release(colour), 0);
+        assert_eq!(crate::resource::test_release(depth), 0);
+        assert!(copy.upgrade().is_some(), "the list holds the released texture's host copy");
+        assert!(twin.as_ref().is_none_or(|t| t.upgrade().is_some()), "and the twin");
+        let (copies, twins) = (copy.strong_count(), twin.as_ref().map(|t| t.strong_count()));
+        list.close();
+        list.reset();
+        assert_eq!(copy.strong_count(), copies - 1, "the reset lets go");
+        assert_eq!(twin.as_ref().map(|t| t.strong_count()), twins.map(|n| n - 1));
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the
