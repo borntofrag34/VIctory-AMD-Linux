@@ -44,7 +44,53 @@ aa41c03a, with a204fb3b's every query lifted).
   program runs for every layer again, and `VICTORY_NORT_PRUNE` is not applied.
 - Not taken from the source's translator: its single-wave LDS work, wave32.rs,
   the NaN guard, early depth (none is the lifter's).
-- NOT RUN YET with a lifted query on the card.
+- A bottom-level build takes its geometries' transforms as the title left them
+  when it recorded the build (cafe's fix in Darner, 6a5f7eeb;
+  `VICTORY_HWRT_TX_COPY=0`: the title's memory when the build is made). On the
+  boat save 27 of 4,963 transforms were no longer in the title's memory by then,
+  8 to 13 of them replaced by something that is no transform; at the car park 1
+  of 2,900.
+- A lifted query's ray is traced only when it is one: no NaN among its origin,
+  direction, t min and t max, and t min not past t max; else the lane misses, as
+  on the console (after larp's guard; `VICTORY_HWRT_RAY_GUARD=0`: the ray as it
+  is). `TRANSLATOR_VERSION` 0x4c00_000d: the 64 lifted programs change, nothing
+  without the switch (25,694 of 25,694 as before, 195 refused either way).
+
+Where it stands on the RX 7900 GRE (RADV, 2026-12-11; one run each, no device
+loss and no `amdgpu` kernel line in any of the 21 runs with the switch on):
+
+| | off | software builder | `VICTORY_HWRT=1` | larp |
+|---|---|---|---|---|
+| car park | 66.4 (61.6) | 14.0 (11.7) | 56.7 (53.3) | 65.9 (62.9) |
+| cafe | 69.1 (57.0) | 17.2 (12.4) | 56.5 (45.0) | 70.0 (64.4) |
+| interview | 95.3 (76.6) | 50.2 (44.8) | 84.4 (77.0) | 97.5 (89.4) |
+
+(fps, p90 low in brackets.) **The picture is not right yet**: reflections are
+(no sky in glass, no bright object behind Lucia, issue #140's fault), and there
+is indirect light, but far less than with the software builder or larp: the
+rooms of the boat save's interview stay dark, a character in open shade too.
+
+Ruled out by runs (`~/Games/victory-logs/rt-sheets/`): geometries left out of
+the bottom levels (none of 1.2 million), vertex data read as zeroes, 64-lane
+waves, transforms read late (fixed, no visible change), invalid rays (guarded,
+no visible change), any one family of programs (each left unlifted in turn),
+the candidate bodies (every triangle forced opaque is darker, not brighter).
+
+Diagnostics for this, off: `VICTORY_HWRT_LEAVE=<name>,...` keeps the traversal
+loops of the programs whose container holds one of the names (their rays then
+miss); `VICTORY_HWRT_OPAQUE=1` makes every lifted query take each triangle as
+opaque. Both are in the shader cache's key. The line of counts has
+`geometries=[...]`: what became of the bottom levels' geometries (`GEOM` in
+`hwrt.rs`).
+
+larp does not lift automatically: seven programs have their sites described by
+hand (`emit/sites/table.rs`) and 86 have a replacement shader written from the
+translation (`shaders/replace/`), each with notes on what the console's walk
+does that a host query does not by itself: the hit triangle's real vertices
+from a copy of the positions (this lifter gives synthetic ones, enough for a
+facing test only), the candidate loop stopped where the console's walk stops,
+each lane's own texture and record in the candidate bodies. Those notes are the
+specification to check this lifter against, program by program.
 
 Different from the source: no `watch::materialize` (this tree has no views kept
 in its books alone); the tables filled at submission go through

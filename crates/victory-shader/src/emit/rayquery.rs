@@ -671,6 +671,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     if !super::super::hw_rt()
         || parts.native.stage != HwStage::Cs
         || parts.res.bvh.is_empty()
+        || super::RQ_LEFT.get()
     {
         return plan;
     }
@@ -6900,7 +6901,15 @@ impl<'a> Lower<'a> {
 
         // 2. Allocate `RayQuery` handle in entry block (dominates all post-loop uses!)
         //    and obtain the TLAS SRV handle (either root TLAS SRV or `ResourceDescriptorHeap`).
-        let rq = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags);
+        // (`VICTORY_HWRT_OPAQUE=1`, a diagnostic: every triangle opaque, nothing culled for it.)
+        let forced_opaque = super::super::hw_rt_opaque();
+        let const_flags = if forced_opaque {
+            (q.const_ray_flags & !(ray_flag::FORCE_NON_OPAQUE | ray_flag::CULL_OPAQUE | ray_flag::CULL_NON_OPAQUE))
+                | ray_flag::FORCE_OPAQUE
+        } else {
+            q.const_ray_flags
+        };
+        let rq = self.s.allocate_ray_query(self.s.entry, const_flags);
         self.rq_handles.insert(qidx, rq);
         let tlas_handle = match q.tlas {
             TlasSource::RootTable { tlas_slot, .. } => self.s.root_tlas_handle(tlas_slot),
@@ -6949,6 +6958,37 @@ impl<'a> Lower<'a> {
                 let k24 = self.s.m.i32(24);
                 self.s.m.bin(entry_blk, Bin::LShr, mv, k24)
             }
+        };
+        // The trace's guard (after larp's, emit/rayquery.rs there): a ray with a NaN among its
+        // origin, direction, t min and t max, or with t min past t max, finds nothing on the
+        // console (every test of its walk fails), and is not a ray a host query may be given.
+        // Such a lane traces a ray of no length against no instance: a miss.
+        // `VICTORY_HWRT_RAY_GUARD=0`: the ray as it is, as before.
+        let (instance_mask, origin, dir, tmin, tmax) = if super::super::hw_rt_ray_guard() {
+            let one = self.s.m.i32(1);
+            let zero = self.s.m.i32(0);
+            let mut ok = one;
+            let ordered = self.s.m.cmp(entry_blk, pred::OGE, tmax, tmin);
+            ok = self.s.m.select(entry_blk, ordered, ok, zero);
+            for x in origin.into_iter().chain(dir) {
+                let number = self.s.m.cmp(entry_blk, pred::OGE, x, x);
+                ok = self.s.m.select(entry_blk, number, ok, zero);
+            }
+            let valid = self.s.m.cmp(entry_blk, pred::EQ, ok, one);
+            let f0 = self.s.m.f32(0.0f32.to_bits());
+            let f1 = self.s.m.f32(1.0f32.to_bits());
+            let mask = self.s.m.select(entry_blk, valid, instance_mask, zero);
+            let o = origin.map(|x| self.s.m.select(entry_blk, valid, x, f0));
+            let d = [
+                self.s.m.select(entry_blk, valid, dir[0], f0),
+                self.s.m.select(entry_blk, valid, dir[1], f0),
+                self.s.m.select(entry_blk, valid, dir[2], f1),
+            ];
+            let lo = self.s.m.select(entry_blk, valid, tmin, f0);
+            let hi = self.s.m.select(entry_blk, valid, tmax, f0);
+            (mask, o, d, lo, hi)
+        } else {
+            (instance_mask, origin, dir, tmin, tmax)
         };
         // Read initial values of user callback accumulators (if any).
         let mut acc_inits = Vec::with_capacity(q.accumulators.len());
@@ -7007,6 +7047,12 @@ impl<'a> Lower<'a> {
         let dyn_flags = match q.dyn_ray_flags {
             Some(df) => self.i32_of(df).map_err(fail)?,
             None => self.s.m.i32(0),
+        };
+        let dyn_flags = if forced_opaque && q.dyn_ray_flags.is_some() {
+            let keep = self.s.m.i32(!(ray_flag::FORCE_NON_OPAQUE | ray_flag::CULL_OPAQUE | ray_flag::CULL_NON_OPAQUE));
+            self.s.m.bin(trace_c, Bin::And, dyn_flags, keep)
+        } else {
+            dyn_flags
         };
         self.s.ray_query_trace_inline(
             trace_c,

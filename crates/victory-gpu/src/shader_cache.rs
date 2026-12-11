@@ -141,6 +141,16 @@ fn build() -> [u8; 32] {
         // The same for the trace programs' loops as host ray queries (`VICTORY_HWRT=1`).
         if victory_shader::emit::hw_rt() {
             bytes.extend_from_slice(b"VICTORY_HWRT=1\0");
+            if !victory_shader::emit::hw_rt_ray_guard() {
+                bytes.extend_from_slice(b"VICTORY_HWRT_RAY_GUARD=0\0");
+            }
+            if victory_shader::emit::hw_rt_opaque() {
+                bytes.extend_from_slice(b"VICTORY_HWRT_OPAQUE=1\0");
+            }
+            let left = victory_shader::emit::hw_rt_leave();
+            if !left.is_empty() {
+                bytes.extend_from_slice(format!("VICTORY_HWRT_LEAVE={}\0", left.join(",")).as_bytes());
+            }
         }
         // The same for a pixel program's kill as a discard (`VICTORY_KILL_CONTINUE=1`): unset
         // and `=0` are one set of translations.

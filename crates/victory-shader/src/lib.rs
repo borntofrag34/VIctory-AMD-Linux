@@ -52,8 +52,10 @@ pub mod structure;
 /// ray-query lifter), in the shader cache's key when on: 405 traversal loops
 /// of 64 programs become host ray queries with it set, none skipped; without
 /// it all 25,694 translations come out as before, and 195 are refused either
-/// way.)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_000c;
+/// way; 0x4c00_000d (issue #145): with `VICTORY_HWRT`, a lifted query's ray is
+/// traced only when it is one (no NaN, t min not past t max), after larp's
+/// guard; nothing changes without the switch.)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_000d;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

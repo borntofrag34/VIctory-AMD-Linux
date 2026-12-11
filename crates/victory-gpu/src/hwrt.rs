@@ -155,6 +155,11 @@ pub(crate) enum OwnedGeometry {
         index_buffer: u64,
         vertex_buffer: u64,
         vertex_stride: u64,
+        /// The transform's 12 floats as the title left them when it recorded the
+        /// build (cafe's fix in Darner, 6a5f7eeb): the build is made when its list
+        /// is translated, or again after an eviction, and the title may have used
+        /// that memory for something else by then.
+        tx_copy: Option<[u32; 12]>,
     },
     Aabbs {
         flags: u32,
@@ -215,6 +220,10 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
             let index_buffer = g.data[3];
             let vertex_buffer = g.data[4];
             let vertex_stride = g.data[5];
+            let tx_copy = (transform3x4 != 0 && title_readable(transform3x4, 48)).then(|| {
+                // SAFETY: `title_readable(transform3x4, 48)` verified.
+                unsafe { (transform3x4 as *const [u32; 12]).read_unaligned() }
+            });
             out.push(OwnedGeometry::Triangles {
                 flags: g.flags & 0x3,
                 transform3x4,
@@ -225,6 +234,7 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
                 index_buffer,
                 vertex_buffer,
                 vertex_stride,
+                tx_copy,
             });
         } else {
             out.push(OwnedGeometry::Aabbs {
@@ -236,6 +246,14 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
         }
     }
     out
+}
+
+/// `VICTORY_HWRT_TX_COPY` (on unless `0`): bottom-level builds take the transforms
+/// recorded with them ([`OwnedGeometry::Triangles::tx_copy`]); `0`: the title's
+/// memory when the build is made, as before.
+fn tx_copy_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HWRT_TX_COPY").is_some_and(|v| v == "0"))
 }
 
 /// Masks console build flags to PC-valid `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS`.
@@ -966,7 +984,9 @@ static STATS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 /// transforms 16 from the host copy, 17 staged, 18 none asked, 10 not readable
 /// (none applied), 11 no host copy (none applied); quantised vertex buffers
 /// read from title memory 19 with a scale of all zeroes, 20 with every vertex
-/// the same, 21 with all of their bytes zero.
+/// the same, 21 with all of their bytes zero; transforms taken as recorded
+/// (counted in 17) 22 that the title's memory no longer held when the build
+/// was made, 23 of them with something there that is no transform.
 static GEOM: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
 // 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
@@ -2094,6 +2114,7 @@ impl HwRtManager {
                         index_buffer,
                         vertex_buffer,
                         vertex_stride,
+                        tx_copy,
                     } => {
                         if vertex_buffer == 0 || vertex_count == 0 {
                             GEOM[0].fetch_add(1, Ordering::Relaxed);
@@ -2368,7 +2389,31 @@ impl HwRtManager {
                                 }
                             };
 
-                        let (host_tx, tx_staged) = if transform3x4 != 0 {
+                        // Counted (with the copy or without): a recorded transform the
+                        // title's memory no longer holds, and what it holds now being no
+                        // transform.
+                        if let Some(words) = tx_copy {
+                            if title_readable(transform3x4, 48) {
+                                // SAFETY: `title_readable(transform3x4, 48)` verified.
+                                let now = unsafe { (transform3x4 as *const [u32; 12]).read_unaligned() };
+                                if now != words {
+                                    GEOM[22].fetch_add(1, Ordering::Relaxed);
+                                    if now.iter().any(|&w| !(f32::from_bits(w).abs() < 1.0e7)) {
+                                        GEOM[23].fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            } else {
+                                GEOM[22].fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        let (host_tx, tx_staged) = if let Some(words) = tx_copy.filter(|_| tx_copy_on()) {
+                            GEOM[17].fetch_add(1, Ordering::Relaxed);
+                            let tx_off = align_stage(&mut stage);
+                            for w in words {
+                                stage.extend_from_slice(&w.to_le_bytes());
+                            }
+                            (tx_off, true)
+                        } else if transform3x4 != 0 {
                             if let Some(sh) = crate::shadow::find(transform3x4, 48) {
                                 sh.refresh(list, transform3x4, 48);
                                 list.keep(&sh.buffer);
@@ -3565,6 +3610,7 @@ void main() {
                     index_buffer: 0,
                     vertex_buffer: vb_va,
                     vertex_stride: 12,
+                    tx_copy: None,
                 }],
                 postbuild: vec![(pb_va, 3)],
             },
@@ -3729,6 +3775,7 @@ void main() {
             index_buffer: 0,
             vertex_buffer: vb,
             vertex_stride: 12,
+            tx_copy: None,
         };
 
         let out_uav = make_buffer(

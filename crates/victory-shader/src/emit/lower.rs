@@ -97,6 +97,12 @@ pub(crate) struct Parts<'a> {
     pub early_depth: bool,
 }
 
+thread_local! {
+    /// The program under translation keeps its traversal loops (`VICTORY_HWRT_LEAVE`,
+    /// [`super::hw_rt_leave`]).
+    pub(super) static RQ_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),

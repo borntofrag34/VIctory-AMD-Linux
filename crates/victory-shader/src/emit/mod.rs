@@ -538,6 +538,40 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// `VICTORY_HWRT_LEAVE=<name>,<name>...` (a diagnostic, issue #145): with `VICTORY_HWRT=1`,
+/// the programs whose container holds one of these names keep their traversal loops as they
+/// are. They walk title memory no builder fills, so their rays miss: what the picture owes
+/// to one program's hits shows by leaving it out. In the shader cache's key.
+pub fn hw_rt_leave() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        std::env::var("VICTORY_HWRT_LEAVE")
+            .map(|v| v.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// `VICTORY_HWRT_OPAQUE=1` (a diagnostic, issue #145): every lifted query takes each
+/// triangle as opaque, so the nearest one is committed and the title's code for non-opaque
+/// candidates never runs. In the shader cache's key.
+pub fn hw_rt_opaque() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_OPAQUE").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_HWRT_RAY_GUARD` (on unless `0`): a lifted query's ray is traced only when it is
+/// one (no NaN, t min not past t max); else the lane misses, as on the console. In the shader
+/// cache's key when off.
+pub fn hw_rt_ray_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HWRT_RAY_GUARD").is_some_and(|v| v == "0"))
+}
+
+fn hw_rt_left(container: &[u8]) -> bool {
+    hw_rt()
+        && hw_rt_leave().iter().any(|n| container.windows(n.len()).any(|w| w == n.as_bytes()))
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -563,6 +597,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
+    lower::RQ_LEFT.set(hw_rt_left(container));
     emit(&c, &native, &p, &st, &io, &res)
 }
 
