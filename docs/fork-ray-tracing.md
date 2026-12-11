@@ -6,6 +6,41 @@ card's time a frame (the dorm: 75 of 90 ms busy against 34 of 64). Off by
 default. **`VICTORY_AMBIENT=1`** puts an estimate of that light in its place
 for next to nothing (below).
 
+## On the card's ray-tracing hardware (`VICTORY_HWRT=1`, off; issue #145, in progress)
+
+In place of `VICTORY_BVH_BUILDER=1`, on a card with DXR 1.1 (vkd3d-proton offers it
+on RADV). From dakisback2/VIctory-Nvidia-Linux (ecc49d5b, 72f8316a) as
+Leslie-d-a/VIctory-NVIDIA-HWRT carries it (61e389e0, 5f55bca8, 93d25392).
+
+Piece 1, in the tree: the structures alone.
+
+- The title's `XboxBvhBuilder.dll` is ours (`victory-hle` `xboxbvh.rs`, its 12
+  exports): prebuild is answered with the host's sizes; build, rehydrate and copy
+  are recorded on the title's list (the thin stream's `HWRT` op) and become host
+  bottom and top levels keyed by the console structure's address (`victory-gpu`
+  `hwrt.rs`), with refits, a scratch pool, the instances' addresses remapped on
+  the card, the console's packed index format 53 and quantised vertex format 16
+  decoded first. The title's own builder programs are never created.
+- A structure is let go when the title releases the buffer or frees the memory it
+  was built into (`VICTORY_HWRT_EVICT=0`: kept), or when no top level has named it
+  for 30 s (`VICTORY_HWRT_IDLE_S`, 0: never), and built again from its kept
+  description if one names it later.
+- A view heap slot the title fills with a structure view shows the host top level
+  built at that address (an empty one of ours until then), made again when it moves.
+- No traversal loop is lifted yet: the trace programs still walk the title's
+  structure memory, which nothing writes, so the picture is the one without ray
+  tracing and the stand-ins stay.
+
+Different from the source: no `watch::materialize` (this tree has no views kept
+in its books alone); the tables filled at submission go through
+`HostList::upload` and `defer_host`; no breadcrumbs. Not taken: its F3 panel
+lines, the NVIDIA wide-indirect change, and c8f08560 (a texture read back again
+after its memory is reused).
+
+`VICTORY_HWRT_REFIT=0` builds dynamic bottom levels whole every time. The log has
+"hardware DXR 1.1 RT manager initialized" once and a line of counts at the top
+level builds.
+
 ## What the title does
 
 The title's indirect light (probes, bounce, reflections) and the

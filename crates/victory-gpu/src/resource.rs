@@ -3203,6 +3203,8 @@ impl Drop for Resource {
         }
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(address, self.data() as u64);
+            // Hardware ray tracing: the structures the title built into it go with it.
+            crate::hwrt::title_buffer_released(self.data() as usize, self.desc.width as usize);
         }
     }
 }

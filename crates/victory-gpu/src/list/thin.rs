@@ -112,6 +112,7 @@ impl Front {
                 WORK.notify_all();
             }
         }
+        drop_untranslated_hwrt(&self.words);
         self.words.clear();
     }
 
@@ -499,6 +500,9 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        for chunk in &inner.chunks {
+            drop_untranslated_hwrt(chunk);
+        }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -786,6 +790,32 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+/// A hardware ray-tracing structure operation (`VICTORY_HWRT=1`): one word, a
+/// boxed [`crate::hwrt::HwRtOp`] (Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0,
+/// after dakisback2/VIctory-Nvidia-Linux ecc49d5b).
+const HWRT: u64 = after(17);
+
+/// Appends a hardware ray-tracing structure operation to the stream.
+pub(super) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
+    let f = front(this);
+    if f.closed || f.recording.is_none() {
+        return;
+    }
+    f.put(HWRT, &[Box::into_raw(Box::new(op)) as u64]);
+}
+
+/// Drops the boxed operations of a stream that will not be translated.
+fn drop_untranslated_hwrt(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        if op == HWRT && len >= 1 && i + 1 < stream.len() {
+            // SAFETY: boxed by `record_hwrt` and never taken by `translate`.
+            drop(unsafe { Box::from_raw(stream[i + 1] as *mut crate::hwrt::HwRtOp) });
+        }
+        i += 1 + len;
+    }
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -1034,6 +1064,14 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
             held(uploads).push(block);
+            continue;
+        }
+        if op == HWRT {
+            // SAFETY: boxed by `record_hwrt`, taken once.
+            let hw = *unsafe { Box::from_raw(w[0] as *mut crate::hwrt::HwRtOp) };
+            if !skip {
+                super::with_state(list, |host, state| crate::hwrt::execute_op(host, state, hw));
+            }
             continue;
         }
         if skip && op != CLOSE && op != RESET {

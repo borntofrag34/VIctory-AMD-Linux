@@ -167,6 +167,21 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     crate::copystat::recorded(started);
 }
 
+/// Records a hardware ray-tracing structure operation (`VICTORY_HWRT=1`,
+/// [`crate::hwrt`]) at the current place of title list `this`: in its thin
+/// stream when there is one, so that it runs in the title's order.
+#[cfg(windows)]
+pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
+    if this.is_null() {
+        return;
+    }
+    if thin::on() {
+        thin::record_hwrt(this, op);
+    } else {
+        with_state(this, |list, state| crate::hwrt::execute_op(list, state, op));
+    }
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.

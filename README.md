@@ -335,6 +335,13 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   **[Xeltax/VIcky](https://github.com/Xeltax/VIcky)**,
   **[bordersky/victory-linux](https://github.com/bordersky/victory-linux)**, ScarlettPort
   and Some1sm (clankerVI): one or two fixes each, named in their commits.
+- **[dakisback2/VIctory-Nvidia-Linux](https://github.com/dakisback2/VIctory-Nvidia-Linux)**
+  (ecc49d5b, 72f8316a) wrote the hardware ray tracing behind `VICTORY_HWRT`: the title's
+  `XboxBvhBuilder.dll` calls made DXR 1.1 structures (`hwrt.rs`, `xboxbvh.rs`). Taken as
+  **[Leslie-d-a/VIctory-NVIDIA-HWRT](https://github.com/Leslie-d-a/VIctory-NVIDIA-HWRT)**
+  carries it (61e389e0, 5f55bca8, 93d25392: the port to this code generation, and the
+  structures let go when the title no longer uses them, after maren-halv/VIctory-DXR's
+  ideas). Issue #145.
 - **avatarmanz/VIctory-7900XTX** (removed from GitHub on 2026-11-27): the repository this
   Linux line was first sent to; its main is merged here, with dfm's XMem fix.
 - **[Mesa](https://www.mesa3d.org)**'s RADV (MIT): `patches/radv-keep-command-stream-chunks.patch`

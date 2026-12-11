@@ -5731,6 +5731,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::hwrt::title_memory_freed(at, len);
     forget_directly(at, len);
     invalidate_res_range(at, len);
     if len != 0 {

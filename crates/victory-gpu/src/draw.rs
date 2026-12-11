@@ -1455,6 +1455,13 @@ impl State {
         self.host_heaps_set = false;
     }
 
+    /// A pass of ours in the middle of the list (hardware ray tracing's instance
+    /// remap) set its own compute root signature and pipeline on the host list.
+    pub(crate) fn clobber_compute(&mut self) {
+        self.host_pipeline = 0;
+        self.clear_host_roots(1);
+    }
+
     #[inline]
     fn clear_host_roots(&mut self, domain: usize) {
         self.host_roots[domain] = 0;
