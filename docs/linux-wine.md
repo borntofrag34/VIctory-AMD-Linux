@@ -4912,7 +4912,7 @@ fix as a term: -0.10 ms a frame with it (se 0.04, residual sd 0.15 ms). Carlos a
 the eight planned. A p90 low was not read (the report lines are 5 s means).
 
 **The boat save by scene** (runs 1455-1458, on off off on, `play-1080p.sh` as the launcher sets it, FSR quality,
-120 Hz, every present timed, no frames saved; mean fps and p90 low of two runs a side): café 73.1 / 61.9 on,
+120 Hz, every present timed, no frames saved; mean fps and p90 low of two runs a side): café 73.0 / 61.8 on,
 72.9 / 62.1 off; interview 99.1 / 91.3 on, 98.3 / 90.6 off; pool 41.7 / 30.0 on, 42.2 / 29.9 off; boat
 60.7 / 55.4 on, 60.6 / 55.2 off. No difference beyond the runs' own spread; the fix's line is in both "on"
 logs, no error, no amdgpu timeout. The picture of these runs was not looked at.
