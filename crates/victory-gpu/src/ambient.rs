@@ -256,7 +256,7 @@ fn parse_band(set: &str) -> Option<Band> {
 /// set, and the title's rays find nothing (or the band is asked for with
 /// them).
 pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && (rt_band().is_some() || !crate::pipeline::builder_runs())
+    (set() != Set::Off || specular().is_some()) && (rt_band().is_some() || !crate::pipeline::rays_traced())
 }
 
 /// `VICTORY_AMBIENT_ONCE=1` (after trustno1-coder/VIctory-NVIDIA 8cf0a75): the
@@ -309,7 +309,7 @@ fn specular() -> Option<Specular> {
 /// most four times it.
 fn bounds() -> (f32, f32) {
     match rt_band() {
-        Some(b) if crate::pipeline::builder_runs() => (b.least, b.most),
+        Some(b) if crate::pipeline::rays_traced() => (b.least, b.most),
         _ => (1.0, 4.0),
     }
 }
@@ -1478,7 +1478,7 @@ pub(crate) fn skin_draw(list: &HostList, images: Option<(usize, usize)>) -> bool
         return false;
     };
     // With rays the traced passes fill them.
-    if crate::pipeline::builder_runs() {
+    if crate::pipeline::rays_traced() {
         say_skin();
         return false;
     }

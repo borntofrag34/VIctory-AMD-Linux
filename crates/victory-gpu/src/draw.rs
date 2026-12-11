@@ -1455,6 +1455,13 @@ impl State {
         self.host_heaps_set = false;
     }
 
+    /// A pass of ours in the middle of the list (hardware ray tracing's instance
+    /// remap) set its own compute root signature and pipeline on the host list.
+    pub(crate) fn clobber_compute(&mut self) {
+        self.host_pipeline = 0;
+        self.clear_host_roots(1);
+    }
+
     #[inline]
     fn clear_host_roots(&mut self, domain: usize) {
         self.host_roots[domain] = 0;
@@ -2299,6 +2306,25 @@ impl State {
                         match self.heap_buffers(list) {
                             Some(gpu) => self.set_root_srv(list, compute, param, gpu),
                             None => once!("a shader picks buffers from a view heap that is not set"),
+                        }
+                        continue;
+                    }
+                    if srv && (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX).contains(&slot)
+                    {
+                        // Ours: the host top level of a lifted ray query, built
+                        // at the title address that the table's entry names.
+                        let console_va = t
+                            .host
+                            .tlas_srvs
+                            .iter()
+                            .find(|&&(s, _, _)| s == slot)
+                            .map_or(0, |&(_, table_slot, table_dword)| self.view_address(compute, table_slot, table_dword));
+                        // (Kept alive on the list; an empty structure of ours when none is built there.)
+                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        if gpu != 0 {
+                            self.set_root_srv(list, compute, param, gpu);
+                        } else {
+                            once!(slot, "a program with a lifted ray query runs without the host's ray-tracing structures");
                         }
                         continue;
                     }
@@ -3586,6 +3612,8 @@ impl State {
     /// trustno1-coder/VIctory-NVIDIA ab37f19a; `VICTORY_RAYMISS_CLEAR=0`: not).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            // (With the host's ray tracing the rays that reach it found nothing indeed.)
+            && !crate::hwrt::active()
             && (raymiss_all()
                 || !raymiss_keep()
                     && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA))

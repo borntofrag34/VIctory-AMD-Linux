@@ -6,6 +6,128 @@ card's time a frame (the dorm: 75 of 90 ms busy against 34 of 64). Off by
 default. **`VICTORY_AMBIENT=1`** puts an estimate of that light in its place
 for next to nothing (below).
 
+## On the card's ray-tracing hardware (on by default since 2026-12-11; `VICTORY_HWRT=0`: the stand-ins; issue #145)
+
+On by default at Carlos's word, 2026-12-11: `victory run`, `shaders` and `warm`
+set `VICTORY_HWRT` themselves when the launch does not say (`main.rs`,
+`ray_tracing_by_default`): 1 where the host card has DXR 1.1, 0 where it has
+not or when the title's own builder is asked for (`VICTORY_BVH_BUILDER=1`,
+`--rt`). `scripts/play.sh --safe` sets 0; the launcher's "Ray tracing matériel"
+switch (on) sets 0 when off. It costs about 10 fps on the RX 7900 GRE (table
+below); that is the next piece of work.
+
+
+In place of `VICTORY_BVH_BUILDER=1`, on a card with DXR 1.1 (vkd3d-proton offers it
+on RADV). From dakisback2/VIctory-Nvidia-Linux (ecc49d5b, 72f8316a) as
+Leslie-d-a/VIctory-NVIDIA-HWRT carries it (61e389e0, 5f55bca8, 93d25392).
+
+Piece 1, in the tree: the structures alone.
+
+- The title's `XboxBvhBuilder.dll` is ours (`victory-hle` `xboxbvh.rs`, its 12
+  exports): prebuild is answered with the host's sizes; build, rehydrate and copy
+  are recorded on the title's list (the thin stream's `HWRT` op) and become host
+  bottom and top levels keyed by the console structure's address (`victory-gpu`
+  `hwrt.rs`), with refits, a scratch pool, the instances' addresses remapped on
+  the card, the console's packed index format 53 and quantised vertex format 16
+  decoded first. The title's own builder programs are never created.
+- A structure is let go when the title releases the buffer or frees the memory it
+  was built into (`VICTORY_HWRT_EVICT=0`: kept), or when no top level has named it
+  for 30 s (`VICTORY_HWRT_IDLE_S`, 0: never), and built again from its kept
+  description if one names it later.
+- A view heap slot the title fills with a structure view shows the host top level
+  built at that address (an empty one of ours until then), made again when it moves.
+
+Piece 2, in the tree: the translator (`emit/rayquery.rs`, from the same source at
+aa41c03a, with a204fb3b's every query lifted).
+
+- A traversal loop of a trace program (`image_bvh64_intersect_ray`,
+  `image_bvh_intersect_ray`) becomes a host `RayQuery`; the top level is a root
+  SRV of ours (`t240..t251`), bound from the title address in the table entry
+  the loop read (`HostShader::tlas_srvs`). Whole archive: 405 loops of 64
+  programs lifted, none skipped (`VICTORY_HWRT_WHY=1` says why one is); the 64
+  pass Microsoft's validator (`lift_cached_gta6_rt_shaders`). With the switch
+  off all 25,694 translations come out as before; 195 refused either way.
+  `TRANSLATOR_VERSION` 0x4c00_000c; the switch is in the cache's key when on.
+- With the host's structures alive the stand-ins step aside
+  (`pipeline::rays_traced`: `ambient::on`, the skin fill), the reflections' miss
+  program runs for every layer again, and `VICTORY_NORT_PRUNE` is not applied.
+- Not taken from the source's translator: its single-wave LDS work, wave32.rs,
+  the NaN guard, early depth (none is the lifter's).
+- A bottom-level build takes its geometries' transforms as the title left them
+  when it recorded the build (cafe's fix in Darner, 6a5f7eeb;
+  `VICTORY_HWRT_TX_COPY=0`: the title's memory when the build is made). On the
+  boat save 27 of 4,963 transforms were no longer in the title's memory by then,
+  8 to 13 of them replaced by something that is no transform; at the car park 1
+  of 2,900.
+- A lifted query's ray is traced only when it is one: no NaN among its origin,
+  direction, t min and t max, and t min not past t max; else the lane misses, as
+  on the console (after larp's guard; `VICTORY_HWRT_RAY_GUARD=0`: the ray as it
+  is). `TRANSLATOR_VERSION` 0x4c00_000d: the 64 lifted programs change, nothing
+  without the switch (25,694 of 25,694 as before, 195 refused either way).
+
+Where it stands on the RX 7900 GRE (RADV, 2026-12-11; one run each, no device
+loss and no `amdgpu` kernel line in any of the 21 runs with the switch on):
+
+| | off | software builder | `VICTORY_HWRT=1` | larp |
+|---|---|---|---|---|
+| car park | 66.4 (61.6) | 14.0 (11.7) | 56.7 (53.3) | 65.9 (62.9) |
+| cafe | 69.1 (57.0) | 17.2 (12.4) | 56.5 (45.0) | 70.0 (64.4) |
+| interview | 95.3 (76.6) | 50.2 (44.8) | 84.4 (77.0) | 97.5 (89.4) |
+
+(fps, p90 low in brackets.) **The picture is not right yet**: reflections are
+(no sky in glass, no bright object behind Lucia, issue #140's fault), and there
+is indirect light, but far less than with the software builder or larp: the
+rooms of the boat save's interview stay dark, a character in open shade too.
+
+Carlos's eye, 2026-12-11 afternoon, larp then this on the boat save one after the
+other (rt-m1, rt-m2): not much darker, acceptable. So the picture is kept as it
+is; what is left is the frame rate (the car park is 9 fps under larp's) and what
+was not run: a night scene, town by hand, the release build. With the switch off
+the branch runs as `linux-wine` does (car park 66.1 fps, p90 low 61.4, rt-n1;
+66.4 / 61.6 there). The launcher has the switch under "Plus d'options"
+("Ray tracing matériel", off).
+
+Tried and set aside, not in the tree: the title's own builder kept beside the
+host's structures (`VICTORY_HWRT_BESIDE=1` with `VICTORY_BVH_BUILDER=1`, its
+build, copy and rehydrate calls made and recorded for the host too), so that one
+program at a time could take the card's rays in the software walk's picture. Its
+first run lost the card 16 s into the world (rt-k0: amdgpu page fault, a read by
+a shader at a host address no longer mapped, ring reset), with every program
+lifted (the run's "none" was every program by a mistake of the switch). Cause
+not found.
+
+Ruled out by runs (`~/Games/victory-logs/rt-sheets/`): geometries left out of
+the bottom levels (none of 1.2 million), vertex data read as zeroes, 64-lane
+waves, transforms read late (fixed, no visible change), invalid rays (guarded,
+no visible change), any one family of programs (each left unlifted in turn),
+the candidate bodies (every triangle forced opaque is darker, not brighter).
+
+Diagnostics for this, off: `VICTORY_HWRT_LEAVE=<name>,...` keeps the traversal
+loops of the programs whose container holds one of the names (their rays then
+miss); `VICTORY_HWRT_OPAQUE=1` makes every lifted query take each triangle as
+opaque. Both are in the shader cache's key. The line of counts has
+`geometries=[...]`: what became of the bottom levels' geometries (`GEOM` in
+`hwrt.rs`).
+
+larp does not lift automatically: seven programs have their sites described by
+hand (`emit/sites/table.rs`) and 86 have a replacement shader written from the
+translation (`shaders/replace/`), each with notes on what the console's walk
+does that a host query does not by itself: the hit triangle's real vertices
+from a copy of the positions (this lifter gives synthetic ones, enough for a
+facing test only), the candidate loop stopped where the console's walk stops,
+each lane's own texture and record in the candidate bodies. Those notes are the
+specification to check this lifter against, program by program.
+
+Different from the source: no `watch::materialize` (this tree has no views kept
+in its books alone); the tables filled at submission go through
+`HostList::upload` and `defer_host`; no breadcrumbs. Not taken: its F3 panel
+lines, the NVIDIA wide-indirect change, and c8f08560 (a texture read back again
+after its memory is reused).
+
+`VICTORY_HWRT_REFIT=0` builds dynamic bottom levels whole every time. The log has
+"hardware DXR 1.1 RT manager initialized" once and a line of counts at the top
+level builds.
+
 ## What the title does
 
 The title's indirect light (probes, bounce, reflections) and the

@@ -257,6 +257,12 @@ pub(crate) struct HostHeap {
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
     placed: std::sync::Arc<Mutex<Spans>>,
+    /// Hardware ray tracing (`VICTORY_HWRT=1`): the title slots that hold a view
+    /// of a ray-tracing structure, with the title address of the structure, so
+    /// that [`HostHeap::refresh_tlas`] makes them again in place when the host
+    /// structure of that address is first built or moves.
+    has_tlas_slots: std::sync::atomic::AtomicBool,
+    tlas_slots: Mutex<std::collections::HashMap<u32, u64>>,
     /// The slots that may be in `placed` (a slot noted there is put here
     /// under its lock, and taken out when it is forgotten there; a slot
     /// another's view made stale stays, which says only "may"): a write of
@@ -2010,6 +2016,8 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
+            tlas_slots: Mutex::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -4001,7 +4009,13 @@ impl HostHeap {
                     }
                     _ => false,
                 };
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) || waiting_tex {
+                // (With hardware ray tracing a structure view's host address may
+                // change after a build in the same list.)
+                if at >= ListViews::SLOTS
+                    || matches!(view, View::Constant(..))
+                    || waiting_tex
+                    || (crate::hwrt::requested() && tlas_view_va(&view).is_some())
+                {
                     return MakeListed::NotCached(view);
                 }
                 let twin = twinned(&view);
@@ -4785,6 +4799,7 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 self.make_null(index);
+                self.note_tlas_slot(index, None);
                 let _ = self.note_buffer_inner(index, None, false, record_change);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
@@ -4903,11 +4918,70 @@ impl HostHeap {
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
+            self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
         }
         Some(view)
+    }
+
+    /// Notes or forgets slot `index` as one that holds a view of the ray-tracing
+    /// structure at title address `console_va` (hardware ray tracing only).
+    fn note_tlas_slot(&self, index: u32, console_va: Option<u64>) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if let Some(va) = console_va {
+            if !crate::hwrt::requested() {
+                return;
+            }
+            let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.insert(index, va);
+            self.has_tlas_slots.store(true, Release);
+        } else if self.has_tlas_slots.load(Acquire) {
+            let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.remove(&index);
+            if slots.is_empty() {
+                self.has_tlas_slots.store(false, Release);
+            }
+        }
+    }
+
+    /// Makes again every slot that shows the structure at title address
+    /// `console_va`: the host top level built there is now at `host_va`.
+    pub(crate) fn refresh_tlas(&self, console_va: u64, host_va: u64, kept: &ID3D12Resource) {
+        if self.sampler || !self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let matching: Vec<u32> = {
+            let slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.iter().filter_map(|(&idx, &va)| (va == console_va).then_some(idx)).collect()
+        };
+        if matching.is_empty() {
+            return;
+        }
+        let Some(host) = host() else { return };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: host_va },
+            },
+        };
+        for index in matching {
+            let _held = self.made.lock(index);
+            let still = {
+                let slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+                slots.get(&index) == Some(&console_va)
+            };
+            if !still {
+                continue;
+            }
+            // SAFETY: a slot of our heap and a live host structure's address.
+            unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
+            self.put(index);
+            self.keep(index, Some(kept.clone()));
+        }
     }
 
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
@@ -5209,6 +5283,16 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
 }
 
 /// The address a shader finds in a descriptor of title memory: where a
+/// The title address of the ray-tracing structure a structure's view names;
+/// None for any other view.
+fn tlas_view_va(view: &View) -> Option<u64> {
+    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    match view {
+        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => Some(u64::from(desc[4]) | u64::from(desc[5]) << 32),
+        _ => None,
+    }
+}
+
 /// buffer view starts, or the ray-tracing structure of a structure's view
 /// (no resource: the view's description holds the address, and the shader
 /// walks the structure from there itself).
@@ -6162,6 +6246,30 @@ fn make_twinned(
                 (crate::resource::buffer_bytes(resource), desc)
             {
                 buffer_srv(data as u64, len, srv_desc(desc), at, twin)
+            } else if let Some(desc) = desc
+                && desc[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+                && crate::hwrt::active()
+            {
+                // Hardware ray tracing: the host top level built at the title
+                // address the view names (an empty one of ours until then).
+                let console_tlas_va = u64::from(desc[4]) | u64::from(desc[5]) << 32;
+                if let Some((host_va, kept)) = crate::hwrt::tlas_for_descriptor(console_tlas_va) {
+                    let host_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                                Location: host_va,
+                            },
+                        },
+                    };
+                    // SAFETY: a slot of our heap and a live host structure's address.
+                    unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&host_desc), at) };
+                    Some(Some(kept))
+                } else {
+                    None
+                }
             } else {
                 None
             }

@@ -346,7 +346,8 @@ pub fn run(
         // is built (ReVIctory PR #288, issue #120): off by default, they
         // darken the shade (VICTORY_NORT_PRUNE=1: the three that darken it
         // least; 2: tier 2; 3: tier 3), never with VICTORY_BVH_BUILDER=1.
-        let rt_active = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        let rt_active = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+            || std::env::var_os("VICTORY_HWRT").is_some_and(|v| v == "1");
         // SAFETY: as above.
         unsafe { victory_loader::nort_prune::apply_asked(image.base(), size, rt_active) };
         // The direct 1:1 mouse camera (VICTORY_MOUSE_CAMERA=direct, with

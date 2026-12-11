@@ -354,6 +354,14 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// Whether the title's rays find the scene: its own builder runs
+/// ([`builder_runs`]) or the host's ray tracing does (`VICTORY_HWRT=1`,
+/// `crate::hwrt`). The stand-ins of `crate::ambient` are for when not.
+#[cfg(windows)]
+pub(crate) fn rays_traced() -> bool {
+    crate::hwrt::active() || builder_runs()
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
