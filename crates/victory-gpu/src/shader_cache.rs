@@ -138,6 +138,10 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::legacy_fused() {
             bytes.extend_from_slice(b"VICTORY_LEGACY_FUSED=1\0");
         }
+        // The same for the trace programs' loops as host ray queries (`VICTORY_HWRT=1`).
+        if victory_shader::emit::hw_rt() {
+            bytes.extend_from_slice(b"VICTORY_HWRT=1\0");
+        }
         // The same for a pixel program's kill as a discard (`VICTORY_KILL_CONTINUE=1`): unset
         // and `=0` are one set of translations.
         if victory_shader::emit::kill_continue() {
@@ -415,6 +419,15 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, dword);
     }
+    // Only with lifted ray queries (`VICTORY_HWRT=1`): an entry without is as it was before them.
+    if !s.tlas_srvs.is_empty() {
+        word(&mut out, s.tlas_srvs.len() as u32);
+        for &(tlas_slot, table_slot, dword) in &s.tlas_srvs {
+            word(&mut out, u32::from(tlas_slot));
+            word(&mut out, u32::from(table_slot));
+            word(&mut out, dword);
+        }
+    }
     out
 }
 
@@ -490,6 +503,16 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
     for _ in 0..n {
         half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let mut tlas_srvs = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        if n == 0 {
+            return None;
+        }
+        for _ in 0..n {
+            tlas_srvs.push((u8::try_from(r.word()?).ok()?, u8::try_from(r.word()?).ok()?, r.word()?));
+        }
+    }
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -502,6 +525,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_uavs,
         root_indexed_views,
         half_views,
+        tlas_srvs,
         },
         made_by,
     ))
@@ -539,6 +563,7 @@ mod tests {
                 shift: 5,
             }],
             half_views: vec![(0, 8), (4, 0)],
+            tlas_srvs: vec![(240, 1, 16)],
         }
     }
 

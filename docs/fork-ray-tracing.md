@@ -27,9 +27,24 @@ Piece 1, in the tree: the structures alone.
   description if one names it later.
 - A view heap slot the title fills with a structure view shows the host top level
   built at that address (an empty one of ours until then), made again when it moves.
-- No traversal loop is lifted yet: the trace programs still walk the title's
-  structure memory, which nothing writes, so the picture is the one without ray
-  tracing and the stand-ins stay.
+
+Piece 2, in the tree: the translator (`emit/rayquery.rs`, from the same source at
+aa41c03a, with a204fb3b's every query lifted).
+
+- A traversal loop of a trace program (`image_bvh64_intersect_ray`,
+  `image_bvh_intersect_ray`) becomes a host `RayQuery`; the top level is a root
+  SRV of ours (`t240..t251`), bound from the title address in the table entry
+  the loop read (`HostShader::tlas_srvs`). Whole archive: 405 loops of 64
+  programs lifted, none skipped (`VICTORY_HWRT_WHY=1` says why one is); the 64
+  pass Microsoft's validator (`lift_cached_gta6_rt_shaders`). With the switch
+  off all 25,694 translations come out as before; 195 refused either way.
+  `TRANSLATOR_VERSION` 0x4c00_000c; the switch is in the cache's key when on.
+- With the host's structures alive the stand-ins step aside
+  (`pipeline::rays_traced`: `ambient::on`, the skin fill), the reflections' miss
+  program runs for every layer again, and `VICTORY_NORT_PRUNE` is not applied.
+- Not taken from the source's translator: its single-wave LDS work, wave32.rs,
+  the NaN guard, early depth (none is the lifter's).
+- NOT RUN YET with a lifted query on the card.
 
 Different from the source: no `watch::materialize` (this tree has no views kept
 in its books alone); the tables filled at submission go through

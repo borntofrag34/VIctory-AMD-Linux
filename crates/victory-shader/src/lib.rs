@@ -48,8 +48,12 @@ pub mod structure;
 /// cell-window prepass (xmem fe13f182, 1 program), mesh groups in whole waves,
 /// mesh loops left through their exit at the limit, 16-bit writes over the
 /// registers the host lacks (VIctory-NVIDIA 6bbb6bca without its oracle tests,
-/// 291 programs).)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_000b;
+/// 291 programs); 0x4c00_000c (issue #145): `VICTORY_HWRT` (dakisback2's
+/// ray-query lifter), in the shader cache's key when on: 405 traversal loops
+/// of 64 programs become host ray queries with it set, none skipped; without
+/// it all 25,694 translations come out as before, and 195 are refused either
+/// way.)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_000c;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

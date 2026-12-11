@@ -3178,7 +3178,6 @@ pub(crate) fn execute_op(list: &HostList, state: &mut crate::draw::State, op: Hw
 
 /// Returns the host DXR TLAS GPU VA for `console_tlas_va` (keeping its buffer
 /// alive on `list`), or the valid empty dummy TLAS if not built yet.
-#[allow(dead_code)] // bound by the lifted trace programs (the translator's part, to come)
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
     let Some(mgr) = manager() else { return 0 };
     if console_tlas_va != 0 {
