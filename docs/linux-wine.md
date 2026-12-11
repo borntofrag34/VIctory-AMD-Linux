@@ -4904,5 +4904,12 @@ of the dumped frames (the first four dumps after loading are without foliage wit
 the instance buffers the records pick by index at +40 (slots, raw twins, strides and copies were right, and
 making them again before each dispatch changed nothing), the zero-width unordered view at s1+16.
 
-**Not measured:** the cost in frames a second (two to four textures of 55 KB compared a submission); the far
-cascades (cascade 1 is empty in every frame, with or without the fix); other places than the car park.
+**Cost: none measurable.** Four launches standing still at the car park, by turns, no frames saved,
+`VICTORY_FRAME_INTERVAL_MS=8.333` (runs 1451-1454, the 5 s report lines from second 50 to 110, twelve a run):
+on 74.1 and 71.9 fps, `=0` 72.5 and 71.7 fps; slowest line 71.9 and 69.9 fps on, 69.9 and 70.4 fps off. The
+draws drifted up from run to run (4,276 to 4,732 a frame), so the 48 lines fitted together on draws with the
+fix as a term: -0.10 ms a frame with it (se 0.04, residual sd 0.15 ms). Carlos asked for four launches, not
+the eight planned. A p90 low was not read (the report lines are 5 s means).
+
+**Not measured:** the far cascades (cascade 1 is empty in every frame, with or without the fix); other places
+than the car park.
