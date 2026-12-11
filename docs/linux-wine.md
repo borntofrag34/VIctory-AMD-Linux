@@ -4919,3 +4919,38 @@ logs, no error, no amdgpu timeout. The picture of these runs was not looked at.
 
 **Not measured:** the far cascades (cascade 1 is empty in every frame, with or without the fix); the picture
 at other places than the car park.
+
+### Native at a 3840x2160 output: the title's render-target memories sized for the scene (issue #135 P1; runs 1459-1464, 2026-12-11)
+
+RX 7900 GRE, Gapfels' save at the car park (`i140-run.sh`, his launcher settings of 2026-12-10), ray tracing
+off.
+
+**The fault.** `VICTORY_OUTPUT=3840x2160 VICTORY_FSR_4K=native` (the launcher's "Natif" at 4K) stopped two
+seconds in, before the first frame: `int3` at `+0x2219650` (run 1459), the title's own check that its
+render-target pool holds the targets asked of it. Two of its render-target memories are sized for the Series X
+scene, 2560x1440; native at 4K draws 2.25 times its pixels.
+
+**The fix (on whenever the scene is larger than 2560x1440).** Ported from ReTerryDavis/ReVIctory#474
+(arthur-beelen, 8711808e), its Series X part (`apps/victory/src/fsr_4k.rs`, `size_render_memory`, called after
+`prepare_fsr_4k`): the render-target pool, an entry of the memory layout table (`.rdata` +0x61862b8), from
+2199 MiB to 4095 MiB (scaled with the pixels, capped where the title's 32-bit allocator stops;
+`VICTORY_RENDER_POOL_MB` sets it); the physical pages each frame's targets share (an immediate of +0x1d488a0)
+from 710 to 1597 MiB, their page-number array (room for 0x4000 at +0x75eaee0) moved into a zero-filled section
+`.vpages` appended to the image's headers, the four `lea` that take its address pointed there. Each patch
+checks the stock bytes first. Our loader writes the prepared bytes to a file and maps it with
+`LoadLibraryExW`: Wine's loader maps the added section.
+
+**Measured.** Run 1460, the same launch with the fix: both "Sized the title's ..." lines, first frame, 3 min
+20 s with no fault and no kernel message, card memory 13.2 GB in use of a 15.9 GB budget, the picture clean at
+frame 4096. The frame rate was not measured (the run kept the 30 fps interval). At a 1920x1080 output (runs
+1461-1464, quality) no "Sized" line: nothing changes there, nor (unit tests) at 2560x1440 or below, nor quality
+and below at 4K. Unit tests with the retail image: the stock bytes checked, the section added and parsed.
+
+**Not measured:** native at 4K at the boat save, a long session (ReVIctory's README warns a 16 GB card can
+overflow in long sessions), the frame rate.
+
+**Point 3 of the same day, set aside: `VICTORY_BARRIER_KEEP` (draft PR #144).** Aliasing and unordered access
+barriers held their host textures until the list's reset (after larpcity/larp#4011 and lobomfz/VIctory-xmem
+449b1e12). A diagnostics counter of the held textures only their list still held at its reset (those the hole
+would free) never fired at the boat save (runs 1461 and 1464); cost about -0.7 fps (café 71.9 / 72.2 on,
+72.7 / 72.8 off; all scenes 78.0 / 78.3 on, 78.7 / 79.2 off). Not merged.
