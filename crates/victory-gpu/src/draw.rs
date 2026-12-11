@@ -227,6 +227,26 @@ fn bake_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
 }
 
+/// The programs of the title's culling chain whose views name textures by
+/// index ([`cull_textures`]), by the start of their hash.
+const CULLING: [&str; 5] = ["55679a05", "89d08e56", "17af15c4", "fdd56d97", "9209777e"];
+
+/// Whether the textures a culling dispatch's views name by index are brought
+/// up to date before it (`VICTORY_CULL_TEXTURES=0`: left to the looks of the
+/// pass for textures picked by index, as before). The title's culling chain
+/// on the compute queue (55679a05, 89d08e56, 17af15c4, fdd56d97, 9209777e)
+/// reads, by an index its view holds at +924 (and +928), a 128x72 texture
+/// the title rasterises on the processor just before it records the
+/// dispatch: one of three in turn for each view. Nothing tells of those
+/// writes, so the host copies were brought up to date only by the looks 4
+/// to 400 frames apart: each of the three held whatever its last look had
+/// found, and the sun shadow's near cascade lost its trees and palms in the
+/// frames of the two that held the wrong thing (runs 1418-1445).
+fn cull_textures() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CULL_TEXTURES").is_none_or(|v| v != "0"))
+}
+
 /// Whether a texture found changed with nothing to tell of it is looked at
 /// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
 /// before).
@@ -3289,6 +3309,94 @@ impl State {
         }
     }
 
+    /// Before a culling dispatch: the textures its views name by index (the
+    /// words at +924 and +928 of each view the list's records name), brought
+    /// up to date as the textures of a table are.
+    fn cull_textures(&self, list: &HostList) {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        let (mut list_at, mut list_len, mut ring) = (0u64, 0u64, 0u64);
+        for stage in &p.stages {
+            for u in &stage.translated().used {
+                let (RootType::Table, Some(Root::Table(table))) = (u.root, self.roots_ref(true).get(usize::from(u.slot))) else {
+                    continue;
+                };
+                let range = match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) {
+                    Some(View::Placed(_, r, d)) if r[0] == 1 => {
+                        Some((u64::from(d[10]) | u64::from(d[11]) << 32, u64::from(r[4]) | u64::from(r[5]) << 32))
+                    }
+                    Some(v @ (View::Shader(..) | View::Unordered(..))) => crate::descriptor::host::buffer_range(&v),
+                    _ => None,
+                };
+                if let Some((at, len)) = range {
+                    if u.slot == 1 && u.table_offset_dwords == 0 {
+                        (list_at, list_len) = (at, len);
+                    }
+                    if u.slot == 0 && u.table_offset_dwords == 688 {
+                        ring = at;
+                    }
+                }
+            }
+        }
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers());
+        let (Some(heap), true) = (heap, ring != 0 && list_len >= 4) else {
+            return;
+        };
+        if !crate::texture::committed(list_at as *const u8, list_len as usize) {
+            return;
+        }
+        let mut views: Vec<u32> = Vec::new();
+        let mut slots: Vec<u32> = Vec::new();
+        for n in 0..(list_len / 4).min(4096) {
+            // SAFETY: committed title memory (checked above).
+            let off = u64::from(unsafe { ((list_at + n * 4) as *const u32).read_unaligned() });
+            if !crate::texture::committed((ring + off) as *const u8, 8) {
+                continue;
+            }
+            // SAFETY: 8 committed bytes of title memory.
+            let pair = unsafe { ((ring + off) as *const [u32; 2]).read_unaligned() };
+            for v in pair {
+                if views.contains(&v) || views.len() >= 16 {
+                    continue;
+                }
+                views.push(v);
+                if !crate::texture::committed((ring + u64::from(v) + 924) as *const u8, 8) {
+                    continue;
+                }
+                // SAFETY: 8 committed bytes of title memory.
+                let named = unsafe { ((ring + u64::from(v) + 924) as *const [u32; 2]).read_unaligned() };
+                for idx in named {
+                    let idx = idx & 0x1f_ffff;
+                    if idx != 0 && !slots.contains(&idx) {
+                        slots.push(idx);
+                    }
+                }
+            }
+        }
+        let mut read = 0u64;
+        for idx in slots {
+            let Some(view) = heap.handle(idx).and_then(crate::descriptor::view) else {
+                continue;
+            };
+            // Only a texture the title placed and fills itself.
+            if !matches!(&view, View::Placed(false, r, _) if r[0] != 1) {
+                continue;
+            }
+            readable(list, ResourceType::Srv, &view);
+            read += 1;
+        }
+        static TOLD: AtomicU64 = AtomicU64::new(0);
+        if read > 0 && TOLD.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(textures = read, "culling: the textures its views name by index are brought up to date before each dispatch (VICTORY_CULL_TEXTURES=0: as before)");
+        }
+    }
+
     /// For the frame listing, after a dropped dispatch's line: its group
     /// counts and the compute root arguments it was recorded with (root
     /// constants as hex dwords, root views with the title buffer they
@@ -3420,6 +3528,9 @@ impl State {
                     }
                 }
             }
+        }
+        if cull_textures() && CULLING.iter().any(|h| p.name.contains(h)) {
+            self.cull_textures(list);
         }
         #[cfg(feature = "diagnostics")]
         let stamp = crate::host::rtstamps::before(&list.list);

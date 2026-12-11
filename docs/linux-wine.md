@@ -4866,3 +4866,43 @@ records, capacity 0x80e0) and never 0xC000; the guard never acted on either side
 was not seen acting, it would stay out under the merge rule; merged on at Carlos's word (as the rain range of
 #134): it costs nothing, and a scene or activity not played here may fill a set (larp's figure is from a 2,000 s
 run, the scene not said).
+
+### Tree and palm sun shadows right in one frame of three: the culling's own textures brought up to date (`VICTORY_CULL_TEXTURES`, on; runs 1319-1449, 2026-12-10)
+
+**Symptom.** In free roam the sun shadows of palms and trees flickered: right in 0, 1 or 2 game frames of a
+cycle of 3, the share drawn at launch and mostly fixed for the run (cars, the player and the ground always
+right). Not a regression (the 2026-12-06 exe has it). In the sun shadow atlas (640x2560 D16, four cascades of
+640x640 stacked) the near cascade held no foliage in the bad frames: the title's culling chain on the compute
+queue (91b10a73, 24317e78, 55679a05, 89d08e56, 17af15c4, fdd56d97, 9209777e, c1488f48) gave the foliage's
+indirect draws zero instances.
+
+**Cause.** Each view the chain's records name (their words +0 and +4, offsets into the whole-ring view s0+688)
+holds at +924 the view heap index of a placed 128x72 R32F texture with 7 levels (55,552 bytes), and at +928
+another (none for the shadow view, the 512x256 depth pyramid for the main view). The title rasterises that
+128x72 texture on the processor just before it records the chain, one of three textures in turn for each view.
+Nothing tells the host of those writes (no descriptor write, no notice from the runtime), so the host copies
+were brought up to date only by the looks of the pass for textures picked by index (`RECHECK_FRAMES`: 4, 12,
+40, 120, 400 frames after an upload, then never; the log's "a texture picked by index changed after its upload
+with nothing to tell of it" named these very slots). Each of the three copies kept what its last look had
+found, right or wrong, hence a verdict by frame of three.
+
+**Fix.** Before each dispatch of 55679a05, 89d08e56, 17af15c4, fdd56d97 and 9209777e (`State::cull_textures`,
+`draw.rs`), the placed textures the list's views name at +924 and +928 go through `readable` as the textures
+of a table do: staged, compared with title memory at every submission that reads them, uploaded by the list's
+prelude when they changed. `VICTORY_CULL_TEXTURES=0`: as before. The programs are matched by their hash and the
+offsets are the title's: a general rule for textures the title repaints with nothing to tell of it was not
+tried.
+
+**Runs** (`tools/palm-atlas-run.sh`: the atlas dumped every 7th frame from 30 to 50 s at the free-roam car
+park, the share of frames with foliage in the near cascade by frame number modulo 3). Reference, twelve
+launches (1418-1442): 0/3 to 2/3, never 3/3. With the fix, five launches (1443-1446, 1448): 3/3 each, 95-96 %
+of the dumped frames (the first four dumps after loading are without foliage with or without it). 1447 with
+`=0`: 1/3. Carlos by hand (run 1449): "fixed". No amdgpu timeout or reset in the kernel log.
+
+**Ruled out on the way** (none changes the share): the table s0+712 put back as recorded or as submitted
+(`VICTORY_PALM_SNAP`, three launches each), every new descriptor mirrored at once (`VICTORY_HEAP_SYNC=all`),
+the instance buffers the records pick by index at +40 (slots, raw twins, strides and copies were right, and
+making them again before each dispatch changed nothing), the zero-width unordered view at s1+16.
+
+**Not measured:** the cost in frames a second (two to four textures of 55 KB compared a submission); the far
+cascades (cascade 1 is empty in every frame, with or without the fix); other places than the car park.
