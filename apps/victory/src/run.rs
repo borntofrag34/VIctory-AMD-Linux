@@ -93,6 +93,9 @@ pub fn run(
         // names (applied below, as without a profile).
         let (width, height) = victory_loader::resolution::asked_output().unwrap_or((3840, 2160));
         fsr_4k::prepare_fsr_4k(&mut prepared, preset, [width, height])?;
+        // A scene larger than the console's (native at 3840x2160) needs
+        // larger render-target memories (ReTerryDavis/ReVIctory#474).
+        fsr_4k::size_render_memory(&mut prepared, preset.render_size([width, height]))?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
             "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
         )?;
