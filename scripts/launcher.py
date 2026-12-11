@@ -386,6 +386,11 @@ class Launcher(Adw.ApplicationWindow):
         self.choice(g, "upscaler", "FSR (version)", UPSCALERS)
         self.choice(g, "preset", "Qualité du FSR",
                     [(v, label, preset_text) for v, label, *_ in PRESETS])
+        self.switch(g, "hwrt", "Ray tracing",
+                    "Activé par défaut. La lumière indirecte et les reflets du jeu, tracés par "
+                    "le matériel de ray tracing de la carte (DXR 1.1). Désactivé : les "
+                    "substituts d'avant, ~10 fps de plus (parking 57 → 66, café 56 → 69). "
+                    "Sans effet en mode sûr (toujours désactivé).")
         self.switch(g, "detail", "Détails allégés (préréglage B)",
                     "2 cascades d'ombres, ombres en 1280 px, modèles détaillés jusqu'à 382 m, "
                     "petits objets coupés plus tôt : 58 → 64 fps au parking. Désactivé : les "
@@ -439,10 +444,6 @@ class Launcher(Adw.ApplicationWindow):
                         "Activé par défaut. Garde les morceaux de flux de commandes : piscine "
                         "28.4 → 30.0 fps en 4K (23.7 → 29.1 avant VICTORY_LIST_BY_SIZE). "
                         "Désactivé : le pilote du système.")
-        self.switch(more, "hwrt", "Ray tracing matériel",
-                    "Activé par défaut. La lumière indirecte et les reflets du jeu, tracés par "
-                    "le matériel de ray tracing de la carte (DXR 1.1). Désactivé : les "
-                    "substituts, ~10 fps de plus (parking 57 → 66, café 56 → 69).")
         self.choice(more, "build", "Build", self.builds)
         self.switch(more, "terminal", "Sortie dans un terminal",
                     "Le texte du jeu dans une fenêtre de terminal, pas seulement dans le "
@@ -535,6 +536,7 @@ class Launcher(Adw.ApplicationWindow):
         self.rows["framegen"].set_subtitle(framegen_text(st, self.rates))
         self.rows["prompts"].set_sensitive(st["kbm"])
         self.rows["distance"].set_sensitive(st["detail"])
+        self.rows["hwrt"].set_sensitive(not st["safe"])
         self.rows["lab_hud"].set_sensitive(st["hud"])
         # Each list's line under it: the chosen entry's text (some depend on other choices).
         for key, choices in self.choices.items():
