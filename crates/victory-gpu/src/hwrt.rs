@@ -539,6 +539,11 @@ fn decode_rockstar_quant24_vb(
     let stage_off = align_stage(stage);
     stage.reserve((vcount as usize) * 12);
     let mut first_pos = [0.0f32; 3];
+    let mut all_same = vcount > 2;
+    let mut any_bits = 0u32;
+    if scale.iter().all(|&f| f == 0.0) {
+        GEOM[19].fetch_add(1, Ordering::Relaxed);
+    }
     for i in 0..vcount as usize {
         // SAFETY: `title_readable(vb_va, vbytes)` verified.
         let (w0, w1) = unsafe {
@@ -559,9 +564,17 @@ fn decode_rockstar_quant24_vb(
         if i == 0 {
             first_pos = pos;
         }
+        any_bits |= w0 | w1;
+        all_same &= pos == first_pos;
         stage.extend_from_slice(&pos[0].to_le_bytes());
         stage.extend_from_slice(&pos[1].to_le_bytes());
         stage.extend_from_slice(&pos[2].to_le_bytes());
+    }
+    if all_same {
+        GEOM[20].fetch_add(1, Ordering::Relaxed);
+    }
+    if any_bits == 0 {
+        GEOM[21].fetch_add(1, Ordering::Relaxed);
     }
     Some((stage_off, bias, scale, swizzle, first_pos))
 }
@@ -946,6 +959,15 @@ unsafe impl Send for HwRtManager {}
 unsafe impl Sync for HwRtManager {}
 
 static STATS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+/// What became of the geometries of bottom-level builds (a diagnostic, in the
+/// line of counts): left out for 0 no vertices, 1 no host copy of the vertex
+/// buffer, 2/3 its address or stride not aligned, 4..9 the index buffer (no
+/// indices, no host copy, not aligned, not readable), 12..14 boxes; taken 15;
+/// transforms 16 from the host copy, 17 staged, 18 none asked, 10 not readable
+/// (none applied), 11 no host copy (none applied); quantised vertex buffers
+/// read from title memory 19 with a scale of all zeroes, 20 with every vertex
+/// the same, 21 with all of their bytes zero.
+static GEOM: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
 // 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
 // 9: decoded_meshlet_ibs, 10: blas_update_fallbacks, 11: blas_waves,
@@ -2074,6 +2096,7 @@ impl HwRtManager {
                         vertex_stride,
                     } => {
                         if vertex_buffer == 0 || vertex_count == 0 {
+                            GEOM[0].fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         // Bit 15 of StrideInBytes is Rockstar's winding-flip flag
@@ -2144,6 +2167,7 @@ impl HwRtManager {
                                     .saturating_add(fmt_sz.max(vstride))
                                     .max(16);
                                 let Some(sh) = crate::shadow::find(vertex_buffer, vbytes) else {
+                                    GEOM[1].fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 };
                                 sh.refresh(list, vertex_buffer, vbytes);
@@ -2153,6 +2177,7 @@ impl HwRtManager {
                                     || !host_vb.is_multiple_of(valign)
                                     || !vstride.is_multiple_of(valign)
                                 {
+                                    GEOM[2].fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
                                 (vfmt, host_vb, vstride, false)
@@ -2161,6 +2186,7 @@ impl HwRtManager {
                         let (host_ib, icount, ifmt_eff, vcount_eff, ib_staged) =
                             if index_format == ROCKSTAR_MESHLET_IFMT {
                                 if index_buffer == 0 || index_count < 3 {
+                                    GEOM[3].fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
                                 if !b.is_rehydrate {
@@ -2184,6 +2210,7 @@ impl HwRtManager {
                                                 "hwrt: failed to decode Rockstar meshlet IB; skipping geometry"
                                             );
                                         }
+                                        GEOM[4].fetch_add(1, Ordering::Relaxed);
                                         continue;
                                     };
                                     (ib_gpu, decoded_icount, DXGI_FORMAT_R16_UINT, vertex_count, false)
@@ -2225,18 +2252,21 @@ impl HwRtManager {
                                             DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT
                                         )
                                     {
+                                        GEOM[5].fetch_add(1, Ordering::Relaxed);
                                         continue;
                                     }
                                     let icount = (index_count / 3) * 3;
                                     let isize = if ifmt == DXGI_FORMAT_R16_UINT { 2u64 } else { 4u64 };
                                     let ibytes = u64::from(icount).saturating_mul(isize).max(4);
                                     let Some(sh) = crate::shadow::find(index_buffer, ibytes) else {
+                                        GEOM[6].fetch_add(1, Ordering::Relaxed);
                                         continue;
                                     };
                                     sh.refresh(list, index_buffer, ibytes);
                                     list.keep(&sh.buffer);
                                     let host_ib = sh.gpu(index_buffer);
                                     if host_ib == 0 || !host_ib.is_multiple_of(isize) {
+                                        GEOM[7].fetch_add(1, Ordering::Relaxed);
                                         continue;
                                     }
                                     let mut eff_vc = vertex_count;
@@ -2323,6 +2353,7 @@ impl HwRtManager {
                                                     "hwrt: BLAS standard IB has OOB index; skipping geometry"
                                                 );
                                             }
+                                            GEOM[8].fetch_add(1, Ordering::Relaxed);
                                             continue;
                                         }
                                     }
@@ -2330,6 +2361,7 @@ impl HwRtManager {
                                 } else {
                                     let vc = (vertex_count / 3) * 3;
                                     if vc < 3 {
+                                        GEOM[9].fetch_add(1, Ordering::Relaxed);
                                         continue;
                                     }
                                     (0, 0, DXGI_FORMAT_UNKNOWN, vc, false)
@@ -2342,8 +2374,10 @@ impl HwRtManager {
                                 list.keep(&sh.buffer);
                                 let tx = sh.gpu(transform3x4);
                                 if tx.is_multiple_of(16) {
+                                    GEOM[16].fetch_add(1, Ordering::Relaxed);
                                     (tx, false)
                                 } else if title_readable(transform3x4, 48) {
+                                    GEOM[17].fetch_add(1, Ordering::Relaxed);
                                     let tx_off = align_stage(&mut stage);
                                     // SAFETY: `title_readable(transform3x4, 48)` verified.
                                     let slice = unsafe {
@@ -2352,14 +2386,18 @@ impl HwRtManager {
                                     stage.extend_from_slice(slice);
                                     (tx_off, true)
                                 } else {
+                                    GEOM[10].fetch_add(1, Ordering::Relaxed);
                                     (0, false)
                                 }
                             } else {
+                                GEOM[11].fetch_add(1, Ordering::Relaxed);
                                 (0, false)
                             }
                         } else {
+                            GEOM[18].fetch_add(1, Ordering::Relaxed);
                             (0, false)
                         };
+                        GEOM[15].fetch_add(1, Ordering::Relaxed);
 
                         let gi = host_geoms.len();
                         if vb_staged {
@@ -2397,16 +2435,19 @@ impl HwRtManager {
                         stride,
                     } => {
                         if start_address == 0 || count == 0 || stride < 24 {
+                            GEOM[12].fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         let bytes = count.saturating_mul(stride);
                         let Some(sh) = crate::shadow::find(start_address, bytes) else {
+                            GEOM[13].fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
                         sh.refresh(list, start_address, bytes);
                         list.keep(&sh.buffer);
                         let host_aabb = sh.gpu(start_address);
                         if host_aabb == 0 || !host_aabb.is_multiple_of(8) {
+                            GEOM[14].fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         host_geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC {
@@ -2743,6 +2784,7 @@ impl HwRtManager {
                 };
                 tracing::info!(
                     tlas_builds = tlas_n,
+                    geometries = ?GEOM.iter().map(|g| g.load(Ordering::Relaxed)).collect::<Vec<_>>(),
                     blas_builds = STATS[0].load(Ordering::Relaxed),
                     blas_refits = STATS[1].load(Ordering::Relaxed),
                     blas_update_fb = STATS[10].load(Ordering::Relaxed),
