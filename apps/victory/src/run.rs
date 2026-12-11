@@ -320,10 +320,12 @@ pub fn run(
         // The retail build only.
         // SAFETY: as above.
         unsafe { victory_loader::rain_range::apply_asked(image.base(), size, retail) };
-        // The title's render phases timed, a line every 5 s (port-gellhorn
-        // c4dd2f22, issue #143 step 1): VICTORY_PHASE_TIMES=1, off by default.
+        // The title's recording threads take the heaviest queued render
+        // phase first (port-gellhorn c4dd2f22 + a298260, issue #143): on by
+        // default, VICTORY_PHASE_ORDER=0 leaves the title's order; the phases'
+        // times a line every 5 s with VICTORY_PHASE_TIMES=1 (off).
         // SAFETY: as above.
-        unsafe { victory_loader::phase_times::apply_asked(image.base(), size, retail) };
+        unsafe { victory_hle::phase_times::apply_asked(image.base(), size, retail) };
         // The title's record sets of type-0x1a records kept from passing
         // their 16-bit capacity, which writes below their buffer
         // (tyr0nsur/Darner e41113d2, issue #135): on by default as there;

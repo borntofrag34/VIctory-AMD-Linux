@@ -4955,10 +4955,10 @@ barriers held their host textures until the list's reset (after larpcity/larp#40
 would free) never fired at the boat save (runs 1461 and 1464); cost about -0.7 fps (café 71.9 / 72.2 on,
 72.7 / 72.8 off; all scenes 78.0 / 78.3 on, 78.7 / 79.2 off). Not merged.
 
-### The title's render phases timed; port-gellhorn's heavy-phase-first order set aside (`VICTORY_PHASE_TIMES`, off; issue #143, runs 1465-1474, 2026-12-11)
+### The title's render phases timed, and port-gellhorn's heavy-phase-first order (`VICTORY_PHASE_TIMES`, off; `VICTORY_PHASE_ORDER`, on; issue #143, runs 1465-1475, 2026-12-11)
 
 **`VICTORY_PHASE_TIMES=1` (diagnostic, off).** An entry hook on `frame_render_phase_invoke` (+0x43c3890, bytes
-compared; `crates/victory-loader/src/phase_times.rs`, after luannzin/port-gellhorn c4dd2f22) writes every 5 s,
+compared; `crates/victory-hle/src/phase_times.rs`, after luannzin/port-gellhorn c4dd2f22) writes every 5 s,
 per render phase and per frame: ms recorded, calls, longest call, when it begins and ends after phase 62 ("begin
 of the frame's draws"), share on the render thread; and the span from 62's start to 64's end. Runs 1465-1466
 (`play-1080p.sh`'s settings, 120 Hz uncapped): no phase reaches 8 ms on the 9900X (port-gellhorn's lighting: 16.9
@@ -4966,7 +4966,7 @@ ms on a 2016 Xeon; ours 1.4-1.7 ms). The one heavy, late parallel phase is 15, t
 begun 4.8 ms in at the car park, 6.1 ms begun 4.5 ms in at the boat save's pool, the last parallel job to end,
 right before the render thread's phase 64 (where it waits for the lists and sends them) begins.
 
-**The order, set aside.** port-gellhorn's second hook (c4dd2f22 + a298260): the recording threads' call of the
+**The order (`VICTORY_PHASE_ORDER`, on; `=0` leaves the title's order).** port-gellhorn's second hook (c4dd2f22 + a298260): the recording threads' call of the
 job queue's lock (+0x43c42ac -> +0x4e9b640; ring of 128 at +0x9c3ba30, last taken +0x9c3be4c, count +0x9c3be50:
 read again in our image, as theirs) returns through a stub that moves the heaviest queued job of the run to the
 front, here at 4 ms or more, two a frame. The job's phase number at +8 matched the phase then called in every one
@@ -4975,7 +4975,10 @@ ms earlier. It gains nothing: car park by turns in one run (run 1467, `VICTORY_A
 100 % busy; boat save by scene, three runs on, four off by turns (1468-1474; mean fps / p90 low): café 75.2 / 62.7
 on, 74.1 / 60.3 off (one off run at 72.0, without it 74.8 / 61.4); interview 102.3 / 93.3 on, 102.1 / 93.2 off;
 pool 42.3 / 29.9 on, 42.6 / 30.8 off; boat 61.7 / 56.2 on, 62.1 / 56.6 off. The frame is not held by the
-recording threads on this processor, so earlier lists change nothing. Not merged; the code is kept as
-`~/Games/victory-logs/patches/i143-phase-order.patch` (`VICTORY_PHASE_ORDER`, `VICTORY_PHASE_HEAVY_US`,
-`VICTORY_PHASE_MOVES`, with a public `victory_gpu::ab_pick` for switches read outside that crate). No hang in 8
-runs with the hooks. Not looked at: the picture (no film; the lists' order does not change), town driven by hand.
+recording threads on this processor, so earlier lists change nothing here. **On by default all the same, at
+Carlos's word** (a change that acts and may serve another scene or another machine goes on): on a slower
+processor, where the recording holds the frame, it is what port-gellhorn measured (24.5 -> 27.1 fps on a 2016
+Xeon). `VICTORY_PHASE_HEAVY_US` (4,000) and `VICTORY_PHASE_MOVES` (2) tune it; without the table a line every
+minute gives the jobs moved a frame and the job-number check. `victory_gpu::ab_pick` reads `VICTORY_AB` for
+switches outside that crate. No hang in 9 runs with the hooks; run 1475 (car park, defaults): 70.0 fps, p90 low
+64.9, ~1.5 jobs moved a frame. Not looked at: the picture (no film; the lists' order does not change), town driven by hand.

@@ -111,6 +111,21 @@ pub mod signature;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
+
+/// Whether `switch` is on now, if `VICTORY_AB` names it (diagnostics builds
+/// on Windows; `None` elsewhere): for switches read outside this crate,
+/// which `toggled!` cannot reach.
+pub fn ab_pick(switch: &str) -> Option<bool> {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        ab::pick(switch)
+    }
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    {
+        let _ = switch;
+        None
+    }
+}
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]

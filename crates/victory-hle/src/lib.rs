@@ -43,6 +43,11 @@ pub use modules::gameinput::prompts;
 /// place.
 #[cfg(windows)]
 pub mod record_guard;
+/// The title's render phases timed and its recording threads' job queue
+/// reordered (`VICTORY_PHASE_TIMES`, off; `VICTORY_PHASE_ORDER`, on;
+/// issue #143), for the launcher to place.
+#[cfg(windows)]
+pub mod phase_times;
 mod registry;
 pub mod runtime;
 /// Story-mode cheats by the game's own functions, asked for with key chords
