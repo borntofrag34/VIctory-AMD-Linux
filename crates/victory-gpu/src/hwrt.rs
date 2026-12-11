@@ -3538,6 +3538,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs dxcompiler.dll and a card with DXR 1.1 (the CI's runner has neither): --ignored"]
     fn dxr11_hardware_probe_and_dump() {
         let Some(host) = crate::host::host() else {
             return;
@@ -3725,6 +3726,7 @@ void main() {
     }
 
     #[test]
+    #[ignore = "needs dxcompiler.dll and a card with DXR 1.1 (the CI's runner has neither): --ignored"]
     fn dxr11_blas_refit_and_concurrent_batch() {
         let Some(host) = crate::host::host() else {
             return;
