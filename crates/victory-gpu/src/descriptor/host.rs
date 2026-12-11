@@ -5407,6 +5407,52 @@ fn twin_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TWIN_EXACT").is_none_or(|v| v != "0"))
 }
 
+/// Bytes a buffer view that is not a raw window of a structured one reaches
+/// past the last element the title gave it, within its host copy
+/// ([`with_margin`]; on by default, `VICTORY_TYPED_VIEW_MARGIN=0`: the
+/// title's count, as before). Read once.
+///
+/// The console does not stop a typed access at the view's last element. The
+/// fog's `CS_GenerateRayCoords` (022eb4531da1421b) appends 80 x 46 ray-tile
+/// blocks (2x2 groups of tiles: one padding row) to a two-class list of
+/// 80 x 45 entries a class, one R32 view of 7200 elements, and the classified
+/// reconstructions read them back by group. When every block is one class
+/// (open sky), 80 entries land past the view: dropped on the host and read
+/// back as zeros, their blocks were never rebuilt and kept the fog and clouds
+/// of two frames before: squares in the sky while the camera turns (issue
+/// #142; larp #5522, Ortomanic).
+const TYPED_VIEW_MARGIN: u64 = 4096;
+
+fn typed_view_margin() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TYPED_VIEW_MARGIN").is_none_or(|v| v != "0"))
+}
+
+/// Buffer views given [`TYPED_VIEW_MARGIN`] (widened), and those whose host
+/// copy had no room past their last element (left as the title made them).
+pub(crate) static VIEW_MARGINS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `count` elements of `element` bytes from `first`, and up to
+/// [`TYPED_VIEW_MARGIN`] bytes more where the copy of `width` bytes has
+/// them. A view the host would refuse as it is keeps its count.
+fn with_margin(first: u64, count: u32, element: u64, width: u64) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if element == 0 || count == 0 || !typed_view_margin() {
+        return count;
+    }
+    let end = first.saturating_add(u64::from(count));
+    let room = (width / element).saturating_sub(end);
+    let more = room.min(TYPED_VIEW_MARGIN / element);
+    if more == 0 {
+        if end <= width / element {
+            VIEW_MARGINS[1].fetch_add(1, Relaxed);
+        }
+        return count;
+    }
+    VIEW_MARGINS[0].fetch_add(1, Relaxed);
+    count.saturating_add(u32::try_from(more).unwrap_or(0))
+}
+
 /// Moves the raw view at `at`, a slot of our heaps the card does not see,
 /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
 /// twin whose view begins between two multiples of 16, where the host makes
@@ -5515,9 +5561,12 @@ fn buffer_srv(
         }
         buffer.FirstElement += offset / element;
     }
+    let width = shadow.width();
+    if window.is_none() {
+        buffer.NumElements = with_margin(buffer.FirstElement, buffer.NumElements, element, width);
+    }
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    let width = shadow.width();
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -5644,6 +5693,11 @@ fn buffer_uav(
         buffer.FirstElement += offset / element;
     }
     buffer.CounterOffsetInBytes = 0;
+    // SAFETY: a live buffer.
+    let width = unsafe { shadow.buffer.GetDesc() }.Width;
+    if window.is_none() {
+        buffer.NumElements = with_margin(buffer.FirstElement, buffer.NumElements, element, width);
+    }
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
     if window.is_some() {
@@ -5651,8 +5705,6 @@ fn buffer_uav(
         // refused by `buffer_view_ok` and left null, runs 15 and 16.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
-    // SAFETY: a live buffer.
-    let width = unsafe { shadow.buffer.GetDesc() }.Width;
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -6928,6 +6980,18 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fog's ray-tile list (7200 R32 entries, 80 written past them) reaches
+    /// past its end within a wider copy, not past the copy; an empty view, or one
+    /// already past its copy, keeps its count.
+    #[test]
+    fn typed_views_reach_past_their_end_within_their_copy() {
+        assert_eq!(with_margin(0, 7200, 4, 1 << 16), 7200 + 1024);
+        assert_eq!(with_margin(0, 7200, 4, 7280 * 4), 7280);
+        assert_eq!(with_margin(0, 7200, 4, 7200 * 4), 7200);
+        assert_eq!(with_margin(0, 0, 4, 1 << 16), 0);
+        assert_eq!(with_margin(10, 7200, 4, 7200 * 4), 7200);
+    }
 
     /// A heap that goes takes its queued flips and held-back slots with it, and no other
     /// heap's: a heap made again at its address does not inherit them.

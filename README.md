@@ -286,7 +286,8 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
 - **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** and
   **[iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)**: the walk key, melee on
   the left button, the aiming sensitivity, the mouse on the map, the driving keys, the count
-  on the picture while pipelines load, the audio mix's exit, the tint lookup. Through
+  on the picture while pipelines load, the audio mix's exit, the tint lookup, typed buffer views
+  reaching 4 KiB past their last element against squares in the sky (e9ff69c1, #5522, Ortomanic). Through
   **[oDEVU/larp-amd-linux](https://github.com/oDEVU/larp-amd-linux)** (Mert Bak, Antoan
   Peychev): task queue termination that waits for running callbacks, a call's result taken once.
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the

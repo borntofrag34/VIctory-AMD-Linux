@@ -4982,3 +4982,29 @@ Xeon). `VICTORY_PHASE_HEAVY_US` (4,000) and `VICTORY_PHASE_MOVES` (2) tune it; w
 minute gives the jobs moved a frame and the job-number check. `victory_gpu::ab_pick` reads `VICTORY_AB` for
 switches outside that crate. No hang in 9 runs with the hooks; run 1475 (car park, defaults): 70.0 fps, p90 low
 64.9, ~1.5 jobs moved a frame. Not looked at: the picture (no film; the lists' order does not change), town driven by hand.
+
+### Square blocks in the sky: typed buffer views reach 4 KiB past their last element (`VICTORY_TYPED_VIEW_MARGIN`, on; issue #142, run 1476, 2026-12-11)
+
+**The fault.** Square blocks in the sky and clouds while the camera turns; Carlos saw them in the boat save's boat
+cutscene. **The cause, as larpcity/larp #5522 (Ortomanic, e9ff69c1) found it:** the fog's `CS_GenerateRayCoords`
+(022eb4531da1421b) appends ray-tile blocks in 2x2 groups of tiles, so a grid with an odd number of rows has one
+padding row: at 1280x720, 80 x 46 blocks into a two-class list of 80 x 45 entries a class (one R32 view of 7200
+elements). When the whole sky is one class, 80 entries land past the view. The console does not stop a typed
+access at the view's last element; the host does, so those writes were dropped and the reconstructions that read
+the list back by group got zeros: those blocks were never rebuilt and kept the fog and clouds of two frames before.
+
+**The fix.** `buffer_srv` and `buffer_uav` (`crates/victory-gpu/src/descriptor/host.rs`) give every buffer view that
+is not a raw window of a structured one up to 4 KiB of elements more than the title's `NumElements`, bounded by the
+host copy's width (`with_margin`); a view the host would refuse as it is keeps its count, and the raw twin follows
+the widened count. Re-implemented by hand (no common history with larp, whose own copies are whole 64 KiB).
+`VICTORY_TYPED_VIEW_MARGIN=0`: the title's count, as before (read once). The frame line counts the views widened and
+those whose copy had no room past them.
+
+**Run.** Run 1476 (`tools/i142-hand.sh`, boat save played by hand, `play-1080p.sh`'s settings with
+`VICTORY_FSR_4K=quality`, the margin on the whole run): Carlos, "pas de carrés" through the boat cutscene, where he
+saw them before on the same save. The mechanism acts: 56.3 million view writes widened by the end of the run
+(descriptors are written again every frame), 9.3 million with no room past them in their copy. No panic, no device
+loss, no amdgpu timeout. **Not checked:** the cost in fps (not measured; the change is a few integer operations a
+view write, no extra card work beyond the wider ranges), an off run the same day (the squares were seen on the build
+before it), whether the fog's own list was among the widened views (no per-program counter), larp #2998 (the same
+fault fixed in the program itself, padding lanes kept from taking a list slot; not needed with the margin).
