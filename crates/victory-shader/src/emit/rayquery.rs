@@ -18,6 +18,9 @@
 //! and every post-loop BVH memory load accounted for) is left untouched so it
 //! safely falls back to the software `intersect.rs` lowering.
 
+// (Kept as its source wrote it, for comparing with it.)
+#![allow(clippy::collapsible_if, clippy::manual_range_contains)]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
@@ -8635,7 +8638,7 @@ mod tests {
                 },
                 None,
             );
-            list.ResourceBarrier(&[uav_barrier.clone()]);
+            list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
             list.BuildRaytracingAccelerationStructure(
                 &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: tlas_buf.GetGPUVirtualAddress(),

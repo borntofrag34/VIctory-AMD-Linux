@@ -9,6 +9,10 @@
 //! the GPU with a tiny compute shader, and hands host TLAS GPU VAs to lifted
 //! `RayQuery` trace shaders.
 
+// (The bodies of `XboxBvhBuilder.dll`'s exports, `victory-hle`'s `xboxbvh.rs`: the pointers are
+// the title's arguments, checked for null where they are read.)
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -784,7 +788,6 @@ fn geom_keys_from_descs(geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> Vec<GeomKey
 struct PreparedBlas<'a> {
     dest_va: u64,
     source_va: u64,
-    #[cfg(feature = "diagnostics")]
     was_update_req: bool,
     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
     geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
@@ -2398,7 +2401,7 @@ impl HwRtManager {
                                 let now = unsafe { (transform3x4 as *const [u32; 12]).read_unaligned() };
                                 if now != words {
                                     GEOM[22].fetch_add(1, Ordering::Relaxed);
-                                    if now.iter().any(|&w| !(f32::from_bits(w).abs() < 1.0e7)) {
+                                    if now.iter().any(|&w| f32::from_bits(w).is_nan() || f32::from_bits(w).abs() >= 1.0e7) {
                                         GEOM[23].fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
@@ -2516,7 +2519,6 @@ impl HwRtManager {
                 prepared.push(PreparedBlas {
                     dest_va: b.dest_va,
                     source_va: b.source_va,
-                    #[cfg(feature = "diagnostics")]
                     was_update_req,
                     flags,
                     geoms: host_geoms,
@@ -2660,7 +2662,7 @@ impl HwRtManager {
                 };
                 // SAFETY: open list, live buffers kept on list, state clobber flagged below.
                 unsafe {
-                    list4.ResourceBarrier(&[uav_barrier.clone()]);
+                    list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     list4.SetComputeRootSignature(&self.remap_root);
                     list4.SetPipelineState(&self.remap_pso);
                     list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);

@@ -137,6 +137,7 @@ DEFAULTS = {
     "fps": "60", "monitor": "HDMI-1", "windowed": False, "hud": True, "kbm": True,
     "prompts": "keyboard", "cheats": True, "skip_intro": True, "save": "",
     "lab_hud": False, "safe": False, "series_s": False, "radv": True, "build": "diag", "terminal": False,
+    "hwrt": False,
     "extra": "",
 }
 
@@ -296,6 +297,9 @@ def plan(st):
         settings.append("VICTORY_SKIP_BINK=0")
     if not st["radv"] and RADV.is_file():
         settings.append("VICTORY_RADV_KEEP_CHUNKS=0")
+    # The title's ray tracing on the card's ray-tracing hardware (issue #145), off by default.
+    if st["hwrt"]:
+        settings.append("VICTORY_HWRT=1")
     if st["save"]:
         env["VICTORY_DATA_DIR"] = st["save"]
     try:
@@ -434,6 +438,11 @@ class Launcher(Adw.ApplicationWindow):
                         "Activé par défaut. Garde les morceaux de flux de commandes : piscine "
                         "28.4 → 30.0 fps en 4K (23.7 → 29.1 avant VICTORY_LIST_BY_SIZE). "
                         "Désactivé : le pilote du système.")
+        self.switch(more, "hwrt", "Ray tracing matériel (à l'essai)",
+                    "La lumière indirecte et les reflets du jeu, tracés par le matériel de ray "
+                    "tracing de la carte (DXR 1.1) à la place des substituts. Coûte ~10 fps "
+                    "(parking 66 → 57, café 69 → 56) ; lumière indirecte un peu plus faible que "
+                    "la référence. Les shaders sont traduits à nouveau la première fois.")
         self.choice(more, "build", "Build", self.builds)
         self.switch(more, "terminal", "Sortie dans un terminal",
                     "Le texte du jeu dans une fenêtre de terminal, pas seulement dans le "

@@ -70,6 +70,23 @@ loss and no `amdgpu` kernel line in any of the 21 runs with the switch on):
 is indirect light, but far less than with the software builder or larp: the
 rooms of the boat save's interview stay dark, a character in open shade too.
 
+Carlos's eye, 2026-12-11 afternoon, larp then this on the boat save one after the
+other (rt-m1, rt-m2): not much darker, acceptable. So the picture is kept as it
+is; what is left is the frame rate (the car park is 9 fps under larp's) and what
+was not run: a night scene, town by hand, the release build. With the switch off
+the branch runs as `linux-wine` does (car park 66.1 fps, p90 low 61.4, rt-n1;
+66.4 / 61.6 there). The launcher has the switch under "Plus d'options"
+("Ray tracing matériel", off).
+
+Tried and set aside, not in the tree: the title's own builder kept beside the
+host's structures (`VICTORY_HWRT_BESIDE=1` with `VICTORY_BVH_BUILDER=1`, its
+build, copy and rehydrate calls made and recorded for the host too), so that one
+program at a time could take the card's rays in the software walk's picture. Its
+first run lost the card 16 s into the world (rt-k0: amdgpu page fault, a read by
+a shader at a host address no longer mapped, ring reset), with every program
+lifted (the run's "none" was every program by a mistake of the switch). Cause
+not found.
+
 Ruled out by runs (`~/Games/victory-logs/rt-sheets/`): geometries left out of
 the bottom levels (none of 1.2 million), vertex data read as zeroes, 64-lane
 waves, transforms read late (fixed, no visible change), invalid rays (guarded,
