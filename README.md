@@ -289,7 +289,8 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   Peychev): task queue termination that waits for running callbacks, a call's result taken once.
 - **[dankxylese/leotux](https://github.com/dankxylese/leotux)** (Yoshi-233, AscilCH, davuts,
   Fibrak): gfx10 decoder fixes, the compare of `s_min`/`s_max`, title memory compared by words
-  with AVX2, the wait for new card memory's mapping taken once.
+  with AVX2, the wait for new card memory's mapping taken once, host slots of released textures
+  made null (f8996895, be85cfb8).
 - **[ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy)**: a list's table
   constants written once, and fixes of descriptor heaps, task queues and XMem.
 - **[anoyarou/VIctory-RDNA4-linux](https://github.com/anoyarou/VIctory-RDNA4-linux)**

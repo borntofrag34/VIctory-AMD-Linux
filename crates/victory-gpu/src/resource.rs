@@ -3266,6 +3266,21 @@ impl Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
+            // Host slots the title never writes again keep showing it: those
+            // are made null a little later (`crate::descriptor::released`).
+            // Not a copy another texture still holds (an alias sharing it,
+            // `alias_share`; a reader that took it a moment ago).
+            if self.desc.dimension != BUFFER && crate::descriptor::released_slots_on() {
+                if std::sync::Arc::strong_count(&host) == 1 {
+                    crate::descriptor::released(&host.texture);
+                }
+                if let Some(twin) = &twin
+                    && std::sync::Arc::strong_count(twin) == 1
+                    && std::sync::Arc::strong_count(&twin.colour) == 1
+                {
+                    crate::descriptor::released(&twin.colour.texture);
+                }
+            }
             crate::host::retire(host);
             if let Some(twin) = twin {
                 crate::host::retire(twin);

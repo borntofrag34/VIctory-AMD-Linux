@@ -606,6 +606,10 @@ extern "C" fn ffxCreateContext(
         flags = format_args!("{:#x}", upscale.flags),
         "FidelityFX: upscaler context on the host"
     );
+    tracing::info!(
+        live_before = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        "FidelityFX: contexts alive before this one"
+    );
     CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).insert(
         unsafe { *context } as usize,
         Arc::new(Context {
@@ -644,6 +648,16 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     // may still be executing their lists, even after guest Execute returns.
     victory_gpu::external::finish_submitted();
     let code = unsafe { (host.destroy)(context, memory) };
+    {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+            tracing::info!(
+                code,
+                live = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                "FidelityFX: the title destroyed an upscaler context"
+            );
+        }
+    }
     if code == OK {
         *live = false;
         let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
