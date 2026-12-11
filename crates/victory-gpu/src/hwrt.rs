@@ -342,23 +342,22 @@ fn format_bytes(fmt: DXGI_FORMAT) -> u64 {
     crate::resource::element(fmt.0 as u32).map_or(12, |(b, _)| b)
 }
 
-/// `VICTORY_HWRT_PROBE` (on unless `0`): [`readable_len`] reads a byte of each page;
-/// `0`: it asks `VirtualQuery`, as before.
+/// `VICTORY_HWRT_PROBE=1` (off, not run yet): [`readable_len`] reads a byte of each page
+/// instead of asking `VirtualQuery`.
 fn probe_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_HWRT_PROBE").is_some_and(|v| v == "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_PROBE").is_some_and(|v| v == "1"))
 }
 
 /// Returns how many contiguous CPU-readable bytes exist starting at `addr`
 /// (capped at `max_bytes`), to the start of the first page that cannot be read.
 ///
-/// Each page of 4 KiB is read one byte of, with a copy that fails instead of
-/// faulting ([`crate::safecopy`]; the kernel's read with `VICTORY_SAFE_COPY=0`).
-/// It asked `VirtualQuery`, which takes the process's address-space lock and,
-/// under Wine, walks the views: the builder's calls ask it for every geometry's
-/// transform, on the title's threads, several hundred times a frame (from
-/// Darner 6dbe5ddc, MesoPlz, written for a stall on Windows; `VICTORY_HWRT_PROBE=0`:
-/// `VirtualQuery`).
+/// It asks `VirtualQuery`: 5 microseconds a call under Wine, nine calls a frame in the
+/// car park (issue #147). With `VICTORY_HWRT_PROBE=1` each page of 4 KiB is read one
+/// byte of instead, with a copy that fails instead of faulting ([`crate::safecopy`];
+/// the kernel's read with `VICTORY_SAFE_COPY=0`): from Darner 6dbe5ddc (MesoPlz),
+/// written for a stall on Windows where `VirtualQuery` held the address-space lock
+/// for milliseconds in the title's big pools. Off: not run here yet.
 fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     let started = std::time::Instant::now();
     let len = if probe_on() { readable_len_probe(addr, max_bytes) } else { readable_len_query(addr, max_bytes) };
@@ -1957,8 +1956,10 @@ impl HwRtManager {
                 prepared.clear();
                 return;
             };
-            list.keep(&buf);
-            // SAFETY: live upload buffer kept on `list`.
+            if upload_kept_twice() {
+                list.keep(&buf);
+            }
+            // SAFETY: live upload buffer, the list's until it is reset.
             unsafe { buf.GetGPUVirtualAddress() }
         } else {
             0
@@ -2721,7 +2722,9 @@ impl HwRtManager {
                 }) else {
                     return;
                 };
-                list.keep(&table_buf);
+                if upload_kept_twice() {
+                    list.keep(&table_buf);
+                }
 
                 let stats_buf = {
                     let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -3078,6 +3081,19 @@ impl HwRtManager {
 /// `fill` writes, given its address, when the list is submitted: by then every
 /// list of the submission has been translated, so what `fill` reads of the
 /// manager's tables holds their builds too. (The source's `plane_upload`.)
+/// `VICTORY_HWRT_UPLOAD_KEEP=1`: the list also keeps a reference of its own to each buffer of
+/// [`deferred_upload`], as before. The list holds such a buffer until it is reset anyway
+/// (`HostList::upload`), and gives it back to the pool of upload buffers then only if nothing
+/// else holds it: with the second reference every one was freed and made again (in the car
+/// park 13,958 made and 13,916 freed in a run, against 23 made without ray tracing), each a
+/// new buffer in the card's memory whose mapping a thread translating lists waits for.
+fn upload_kept_twice() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_UPLOAD_KEEP").is_some_and(|v| v == "1"))
+}
+
+/// A buffer of the list's upload memory, filled by `fill` when the list is sent; the list's
+/// until it is reset.
 fn deferred_upload(list: &HostList, size: u64, fill: impl Fn(usize) + Send + 'static) -> Option<ID3D12Resource> {
     let (buffer, data) = list.upload(host()?, size.max(1))?;
     let at = data as usize;

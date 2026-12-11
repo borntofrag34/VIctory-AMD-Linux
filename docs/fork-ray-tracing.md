@@ -128,6 +128,37 @@ after its memory is reused).
 "hardware DXR 1.1 RT manager initialized" once and a line of counts at the top
 level builds.
 
+### Its frame rate against larp's (issue #147, 2026-12-11)
+
+Measured at 1920x1080 from 1280x720, FSR 3.1.6 quality, two runs a setting by turns (mean fps):
+car park ours 65.7 without ray tracing and 58.8 with, larp (c726e0958f) 66.2 and 65.2; café 68.0
+and 56.0 against 79.6 and 70.5; pool 36.2 and 32.5 against 57.5 and 54.2.
+
+- larp builds what we build: its own report gives 0.96 builds, 28 updates and 5 top-level builds a
+  frame in the car park, ours 0.8, 19 to 20 and 5. Under RADV a top level is always a full PLOC
+  build (Mesa 26.3.1 updates bottom levels only).
+- Ray tracing costs larp's card about what it costs ours, 1.6 against 1.8 ms a frame in the car
+  park: the card's gfx engine works for larp 80 % of the time without rays and 90 % with, for us
+  97 % and 98 % (`/proc/<pid>/fdinfo`). larp's frame without rays takes about 11.6 ms of card time
+  and ours 14.5, so its rays fit in what its card has left and ours do not. The gap is the frame
+  before any ray; in the café and the pool larp is ahead without ray tracing too.
+- In the café our card is about 87 % busy with or without rays: the processor side holds the frame.
+- The card's time by command in a timing run (`VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1`,
+  `VICTORY_GPU_TIMING_LINES=<n>` for more than forty lines; the builds are noted as `hwrt ...`):
+  builds 0.9 ms (five top levels 0.62, bottom-level batches 0.22, the remap 0.05), the five
+  programs that trace about 2 ms, and about 470 indirect compute dispatches a frame that shade
+  what rays hit. The builder's calls on the title's threads cost 0.06 ms a frame (timers in the
+  `hwrt: built native DXR TLAS` line).
+- **The upload buffers go back to the pool** (`VICTORY_HWRT_UPLOAD_KEEP=1`: as before). The list
+  kept a second reference to each buffer it uploads for a build (the bottom levels' table at
+  every top level, the staged transforms), so the pool of upload buffers freed each one when the
+  list gave it back and made it again: 14,000 made in a car-park run and 24,700 in a boat run,
+  against 170 now, each a new buffer in the card's memory whose mapping a thread translating
+  lists waits for. Top-level preparation went from 1.2 to 0.07 ms a frame. Car park (the card is
+  the limit): 56.0 and 58.1 fps against 59.7 and 56.3, no change; café 56.9 and 56.8 (p90 low
+  44.1, 45.7) against 56.0 and 55.5 (43.6, 43.6); interview 85.2 and 84.3 against 84.1 and 84.8.
+  Picture as the reference films'. Not checked: town driven by hand.
+
 ## What the title does
 
 The title's indirect light (probes, bounce, reflections) and the
