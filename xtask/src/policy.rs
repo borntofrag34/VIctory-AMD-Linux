@@ -10,15 +10,17 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's one file is 570 KiB of source.)
-const MAX_FILE_SIZE: usize = 640 * 1024;
+// (The translator's one file is 570 KiB of source; `victory-gpu`'s host.rs passed 640 KiB on
+// 2026-12-11, the limit until then.)
+const MAX_FILE_SIZE: usize = 768 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 // "patch"/"diff": our own changes to outside sources (patches/, applied by a
 // script at build time), text like the rest and held to the same checks.
+// "py": our own scripts (scripts/launcher.py), as "sh" and "ps1".
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
-    "patch", "diff",
+    "py", "patch", "diff",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",

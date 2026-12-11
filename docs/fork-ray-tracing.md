@@ -88,7 +88,7 @@ the branch runs as `linux-wine` does (car park 66.1 fps, p90 low 61.4, rt-n1;
 ("Ray tracing matériel", off).
 
 Tried and set aside, not in the tree: the title's own builder kept beside the
-host's structures (`VICTORY_HWRT_BESIDE=1` with `VICTORY_BVH_BUILDER=1`, its
+host's structures (a switch of its own beside `VICTORY_BVH_BUILDER=1`, its
 build, copy and rehydrate calls made and recorded for the host too), so that one
 program at a time could take the card's rays in the software walk's picture. Its
 first run lost the card 16 s into the world (rt-k0: amdgpu page fault, a read by

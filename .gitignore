@@ -9,6 +9,9 @@
 
 # Build output
 /target/
+__pycache__/
+# (vkd3d-proton's shader cache, left by a run started from here)
+/vkd3d-proton.cache
 /tests/fixtures/*/target/
 
 # Local configuration (contains paths to YOUR files)
