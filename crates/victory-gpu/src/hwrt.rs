@@ -24,6 +24,158 @@ use windows::core::Interface;
 use crate::host::{HostList, host, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
+/// `VICTORY_HWRT_SKIN_HERE` (on; `=0`: as before): in a written-down list
+/// (`VICTORY_THIN`), the dispatches of the title's programs that make the
+/// vertices its bottom-level structures are built from (the skinning of
+/// characters and vehicles, and the steps before it) are translated at the
+/// title's call, not later by a thread of ours.
+///
+/// Why (issue #147): translated later, some of those dispatches read or wrote
+/// the wrong vertices in the frames where vehicles appear: the title had gone
+/// on and written again what its call pointed at. A structure the title builds
+/// once from those vertices kept wild triangles for as long as its vehicle
+/// lived: a shadow where nothing stands, and rays crossing it slowly (one
+/// car-park run in three at 35 to 56 fps instead of 59; the card's copy of the
+/// car's vertices, read back at its build, held zeros and values up to 1e38).
+/// Translated at the call: 0 such runs in 36, whereas every list's dispatches
+/// at the call cost 3 fps and whole lists at the call 13.
+///
+/// The programs are learnt as they run: a buffer that bottom-level builds read
+/// shader-written vertices from is a source ([`note_rt_source`]); a program
+/// whose dispatch writes a source is a skinning one ([`note_source_write`]),
+/// and what a skinning program reads of a shader-written buffer is a source too
+/// ([`note_source_read`]). Learnt only, a run could still lose one: the
+/// structures are built in the frame the vehicles appear, which is the frame
+/// many of their programs are first seen in (one filmed car-park run in six,
+/// the character and the car in shadow at 49 fps); those seen in five runs or
+/// more of 30 are known from the start ([`SKIN_PROGRAMS`]).
+pub(crate) fn skin_here() -> bool {
+    crate::toggled!("VICTORY_HWRT_SKIN_HERE")
+}
+
+/// [`skin_here`]: the host copies bottom-level builds read shader-written
+/// vertices from, directly or through skinning programs (0: none).
+static RT_SOURCES: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+
+/// [`skin_here`]: the skinning programs learnt in five car-park runs or more
+/// of 30 (issue #147, 2026-12-12; of 42 to 73 learnt a run), by the first 8
+/// bytes of their BLAKE3 as logged.
+const SKIN_PROGRAMS: &[&str] = &[
+    "010a50ce68d02c16", "068c90badc86f1fd", "0709e8356abd9082", "098fc28e44347a00", "0aa7934094794dbf",
+    "0e45e59e93b736e4", "13c8daa0bad76f2a", "1547305c505a7559", "164a8fa92a2c699f", "1ea7e2dbf731c8dc",
+    "21d27f785da6d2b1", "21e30428bed8410d", "25c5ee5063e1a41f", "2666062bd7f4c95d", "269b802f878c24e1",
+    "305809281f57812f", "31430354dd5c259c", "3cf39f4495b908d0", "3d65925d7cd4a39a", "4115dd63f99a09d7",
+    "4518151afe8c6c09", "4a05640ec16718ad", "5b6eed17c131f881", "5e5d98e4ff3a7cf9", "6a04b371a8e26853",
+    "6b176df5514d9a3f", "72f552f4553fb5f9", "77a7af30c430cd16", "7a38ed7f5205f384", "7de0f9db96ddd295",
+    "7dfd9a07e164f011", "8080af82aaac33df", "82a2ad6d07417d36", "889d32cc4e668148", "8f9eb68d0c6dd5cf",
+    "904e7a51e3fab26c", "918081d4df02c5bc", "959a530059731c41", "970c4fbb3b017c0e", "9b885ee6fdda77f5",
+    "9faf21803c0d8eea", "a06ef09446bd6e70", "aaf7da7a94dc72a9", "ae83305f523f4b1b", "b22a16a178976e1b",
+    "b2b782b5d732607d", "b3e7781d53ff8326", "c47e03e0e3946741", "ced45910ad577dcb", "d3d595d35a4ee7bb",
+    "d3e44e754b3eb6aa", "d4bc666022520dfd", "da1656ad2910e4c7", "dd24ff46af3ae6ee", "e06a21f3cea46973",
+    "e35b7de6a9d2bfd4", "e4576c6eca0f8ce3", "e4a7e088c7780ce8", "e4d850a7baf18270", "e8820cb254b5c681",
+    "eb109d093eb4ddbe", "f7c4f227a2a4c4b2", "f8425d3c03df62a0", "fe71a5c67edd3d84",
+];
+
+/// [`skin_here`]: the hashes of the skinning programs ([`SKIN_PROGRAMS`] and
+/// those learnt), and how many were learnt.
+static SKINS: RwLock<Option<HashSet<String>>> = RwLock::new(None);
+static SKIN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// [`SKINS`], [`SKIN_PROGRAMS`] in it.
+fn skin_set() -> std::sync::RwLockReadGuard<'static, Option<HashSet<String>>> {
+    static SEEDED: std::sync::Once = std::sync::Once::new();
+    SEEDED.call_once(|| {
+        let mut skins = SKINS.write().unwrap_or_else(|e| e.into_inner());
+        skins.get_or_insert_with(HashSet::new).extend(SKIN_PROGRAMS.iter().map(|h| (*h).to_owned()));
+    });
+    SKINS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+thread_local! {
+    /// [`skin_here`]: the title pipeline of the dispatch this thread
+    /// translates (0: none), and whether it is a skinning program's.
+    static DISPATCHING: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, false)) };
+}
+
+/// [`dispatching`]: until it is dropped.
+pub(crate) struct Dispatching(bool);
+
+impl Drop for Dispatching {
+    fn drop(&mut self) {
+        if self.0 {
+            DISPATCHING.set((0, false));
+        }
+    }
+}
+
+/// [`skin_here`]: whether host copy `id` is a source.
+fn is_rt_source(id: u64) -> bool {
+    RT_SOURCES.iter().any(|s| s.load(Ordering::Relaxed) == id)
+}
+
+/// [`skin_here`]: host copy `id` is a source.
+pub(crate) fn note_rt_source(id: u64) {
+    if is_rt_source(id) {
+        return;
+    }
+    for (i, slot) in RT_SOURCES.iter().enumerate() {
+        match slot.compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                tracing::info!(copy = id, n = i + 1, "hwrt: a host copy holds what structures' vertices are made from (VICTORY_HWRT_SKIN_HERE)");
+                return;
+            }
+            Err(was) if was == id => return,
+            Err(_) => {}
+        }
+    }
+    static FULL: std::sync::Once = std::sync::Once::new();
+    FULL.call_once(|| tracing::warn!("hwrt: more host copies hold what structures' vertices are made from than are kept (VICTORY_HWRT_SKIN_HERE)"));
+}
+
+/// [`skin_here`]: this thread translates a dispatch of title pipeline
+/// `pipeline`, until what is returned is dropped.
+pub(crate) fn dispatching(pipeline: usize) -> Dispatching {
+    if !skin_here() || pipeline == 0 {
+        return Dispatching(false);
+    }
+    DISPATCHING.set((pipeline, skins(pipeline as This)));
+    Dispatching(true)
+}
+
+/// [`skin_here`]: the dispatch this thread translates reads host copy `id`,
+/// which shaders write (`written`).
+#[inline]
+pub(crate) fn note_source_read(id: u64, written: bool) {
+    if written && DISPATCHING.get().1 {
+        note_rt_source(id);
+    }
+}
+
+/// [`skin_here`]: the dispatch this thread translates is declared to write host
+/// copy `id`: if it is a source, the dispatch's programs are skinning ones.
+pub(crate) fn note_source_write(id: u64) {
+    let (pipeline, skinning) = DISPATCHING.get();
+    if pipeline == 0 || skinning || !is_rt_source(id) {
+        return;
+    }
+    crate::pipeline::shaders_any(pipeline as This, |shader| {
+        let known = skin_set().as_ref().is_some_and(|s| s.contains(&shader.hash));
+        if !known && SKINS.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(shader.hash.clone()) {
+            let n = SKIN_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::info!(program = %shader.hash, n, "hwrt: a compute program makes vertices structures are built from: its dispatches are translated at the title's call (VICTORY_HWRT_SKIN_HERE)");
+        }
+        false
+    });
+}
+
+/// [`skin_here`]: whether title pipeline `pipeline` runs a skinning program.
+pub(crate) fn skins(pipeline: This) -> bool {
+    skin_here()
+        && crate::pipeline::shaders_any(pipeline, |shader| {
+            shader.stage == "compute" && skin_set().as_ref().is_some_and(|s| s.contains(&shader.hash))
+        })
+}
+
 /// Whether hardware RT-core raytracing is requested (`VICTORY_HWRT=1`; the app's launches set
 /// it when they do not say, see [`by_default`]).
 pub fn requested() -> bool {
@@ -2286,6 +2438,9 @@ impl HwRtManager {
                                     GEOM[1].fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 };
+                                if sh.written() && skin_here() {
+                                    note_rt_source(sh.id());
+                                }
                                 sh.refresh(list, vertex_buffer, vbytes);
                                 list.keep(&sh.buffer);
                                 let host_vb = sh.gpu(vertex_buffer);
