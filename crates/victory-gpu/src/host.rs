@@ -3485,6 +3485,11 @@ struct Deferred {
     /// `copies` / `refresh_spans` / `front_copies` with no-op `Step::Refresh` entries.
     kept_in_place: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     kept_in_place_set: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Host textures that aliasing and unordered access barriers name
+    /// ([`HostList::hold_textures`]), and their addresses: the title may
+    /// release its texture between the barrier and the submission.
+    barrier_held: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    barrier_held_set: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -3579,6 +3584,22 @@ impl Deferred {
         self.kept.clear();
         self.kept_in_place.clear();
         self.kept_in_place_set.clear();
+        #[cfg(feature = "diagnostics")]
+        {
+            // Held by the list alone: without `VICTORY_BARRIER_KEEP` these
+            // were freed while the list still named them.
+            let alone = self.barrier_held.iter().filter(|t| std::sync::Arc::strong_count(t) == 1).count() as u64;
+            if alone > 0 {
+                static ALONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let before = ALONE.fetch_add(alone, Ordering::Relaxed);
+                let n = before + alone;
+                if (before + 1..=n).any(u64::is_power_of_two) {
+                    tracing::info!(n, "host textures a barrier named that only their list still held at its reset (VICTORY_BARRIER_KEEP)");
+                }
+            }
+        }
+        self.barrier_held.clear();
+        self.barrier_held_set.clear();
         self.bound.clear();
         self.refreshed.clear();
         self.gpu_written.clear();
@@ -9888,6 +9909,23 @@ impl HostList {
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
+        }
+    }
+
+    /// Holds host textures until the list is reset: those a legacy
+    /// aliasing or unordered access barrier recorded in it names by their
+    /// raw pointer (`crate::list`), a title texture's host copy or a depth
+    /// texture's twin, which nothing else in the list may hold (larpcity/larp
+    /// #4011, lobomfz/VIctory-xmem 449b1e12). Each is held once.
+    pub(crate) fn hold_textures(&self, textures: Vec<std::sync::Arc<crate::resource::HostTexture>>) {
+        if textures.is_empty() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        for texture in textures {
+            if deferred.barrier_held_set.insert(std::sync::Arc::as_ptr(&texture) as usize) {
+                deferred.barrier_held.push(texture);
+            }
         }
     }
 
