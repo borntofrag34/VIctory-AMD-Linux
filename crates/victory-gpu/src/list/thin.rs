@@ -133,8 +133,36 @@ impl Front {
         self.here = false;
         self.count = 0;
         self.closing = false;
-        self.bound(bakes(pipeline));
+        self.bind(pipeline);
         self.put(RESET, &[pipeline as u64]);
+    }
+
+    /// Title pipeline `pipeline` is bound: [`Self::bound`], or from a skinning
+    /// program's on (`VICTORY_HWRT_SKIN_HERE`, [`crate::hwrt::skin_here`]) the
+    /// calls are translated at the call until another pipeline is bound.
+    fn bind(&mut self, pipeline: This) {
+        if !crate::hwrt::skins(pipeline) {
+            self.bound(bakes(pipeline));
+            return;
+        }
+        if self.here || self.closed {
+            return;
+        }
+        let Some(recording) = self.recording.clone() else { return };
+        self.hand_over();
+        let began = crate::clock::Instant::now();
+        recording.caught_up();
+        let waited = began.elapsed().as_micros() as u64;
+        self.here = true;
+        let n = SKIN_SPANS[0].fetch_add(1, Relaxed) + 1;
+        let all = SKIN_SPANS[1].fetch_add(waited, Relaxed) + waited;
+        if n <= 2 || (n >= 1024 && n.is_power_of_two()) {
+            tracing::info!(
+                spans_so = n,
+                waited_us = all,
+                "a written-down list binds a skinning program: its calls are translated at the call to the next pipeline (VICTORY_HWRT_SKIN_HERE)"
+            );
+        }
     }
 
     /// A pipeline is bound: whether one of the bake's ([`bakes`]). From one
@@ -268,6 +296,10 @@ static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
 /// Since the start: lists that went over to translating at the call
 /// ([`bakes`]).
 static BAKE_LISTS: AtomicU64 = AtomicU64::new(0);
+/// [`Front::bind`]: the spans translated at the call for a skinning program,
+/// and the microseconds the title waited for what was written before them.
+static SKIN_SPANS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle; draws of the bake translated at the
@@ -854,7 +886,7 @@ const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     // Before it is written down: the bind is the first call translated at
     // the call, or the first written down again ([`bakes`]).
-    front(this).bound(bakes(pipeline));
+    front(this).bind(pipeline);
     put_pipeline(this, pipeline);
 }
 extern "system" fn list_close(this: This) -> HRESULT {

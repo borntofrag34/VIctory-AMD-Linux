@@ -158,6 +158,26 @@ and 56.0 against 79.6 and 70.5; pool 36.2 and 32.5 against 57.5 and 54.2.
   the limit): 56.0 and 58.1 fps against 59.7 and 56.3, no change; café 56.9 and 56.8 (p90 low
   44.1, 45.7) against 56.0 and 55.5 (43.6, 43.6); interview 85.2 and 84.3 against 84.1 and 84.8.
   Picture as the reference films'. Not checked: town driven by hand.
+- **The slow mode: skinning translated late** (`VICTORY_HWRT_SKIN_HERE=0`: as before). About one
+  car-park run in three ran at 35 to 56 fps instead of 59 for its whole length, the character and
+  the car in a shadow that nothing casts. The title builds the structures of the character and of
+  the vehicles once, in the frame the vehicles appear, from vertices its compute programs write
+  into one 36 MB pool just before, in the same list. Read back from the card at the build (a
+  diagnostic kept outside the branch), the car's vertices were byte for byte the same in every
+  normal run and held zeros and values up to 1e38 in the slow ones: a structure with triangles
+  across the scene for as long as the vehicle lived. With written-down lists (`VICTORY_THIN`) a
+  thread of ours translated those dispatches 100 ms after the title's call, and the title had by
+  then written again what they read. Translating whole lists at the call cured it (10 runs of 10)
+  at 46 fps. Now the dispatches of the programs that make those vertices are translated at the
+  call, to the next pipeline bound: a buffer bottom-level builds read shader-written vertices from
+  is a source, a program writing a source is a skinning one and what it reads of shader-written
+  buffers is a source too; the 64 seen in five runs or more are known from the start (learnt only,
+  a run in six still lost the race in the frame the vehicles appear). Car park: 12 runs of 12
+  normal, 59.3 fps (p90 low 56.6); filmed by turns, six runs a side, 58.1 fps (p90 low 54.8) and
+  none slow against 57.2 (53.7) with one slow and one slow for its first 20 s (in an earlier
+  batch two of six), the character and the car lit in every film. Refuted on the way, 8 to 12 runs each: a private copy of the
+  processor-written vertices (5 slow of 12), our refresh of the pool, one translating thread, the
+  build's list sent before the title goes on (2 of 18, 2 fps lost), a submission line one deep.
 
 ## What the title does
 
