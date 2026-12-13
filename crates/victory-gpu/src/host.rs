@@ -10236,6 +10236,7 @@ fn split_line(frames: f64) {
     let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
+    let hs: Vec<f64> = crate::draw::HEAP_SLOTS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
     tracing::info!(
         "preparing per frame, the submitting thread: {:.1} ms asking the write watch ({:.1} of them finding what to ask), {:.1} putting the title's bytes under flights' \
@@ -10294,11 +10295,17 @@ fn split_line(frames: f64) {
     );
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
-         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close",
+         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close; slots a frame: {:.0} written \
+         since the last pass, {:.0} of the round, {:.0} looked at, {:.0} of them a draw's table's, {:.0} mirrored (issue #148)",
         h[0],
         h[1],
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
+        hs[0],
+        hs[1],
+        hs[2],
+        hs[3],
+        hs[4],
     );
     tracing::info!(
         "descriptor tables made ahead of a cut of their list and asked for behind it, per frame: {:.2} (VICTORY_CUT_TABLES=0: used, with \

@@ -884,9 +884,24 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// the spans and refreshes of their copies, the texture side.
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Of the buffer passes, slot counts since the last frame line (issue #148):
+/// written since the last pass, looked at again by the round for no write,
+/// looked at after dedup, skipped as a draw's table's, found showing a copy.
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_SLOTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Passes after which every buffer slot of the heap was looked at again.
 const HEAP_ROUND: u64 = 16;
+
+/// Passes from one part of the round to the next (`VICTORY_HEAP_ROUND_EVERY`,
+/// 1: a part at every pass, as before; 4: a slot written by nothing is looked
+/// at again every 64 passes instead of 16). Issue #148: at the pool of the boat
+/// save the round was 6,800-10,800 of the 8,000-11,000 slots a pass looked at,
+/// the slots written since the last pass 800-1,200.
+fn heap_round_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("VICTORY_HEAP_ROUND_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1u64).clamp(1, 64))
+}
 
 /// Whether the slots looked at again for no write are a part of them at
 /// every pass, each slot at every sixteenth (`VICTORY_HEAP_SPREAD=0`: all of
@@ -1249,19 +1264,33 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut slots = if all {
         ranges.clear();
         host.buffer_slots()
+    } else if heap_spread() && *passes % heap_round_every() != 0 {
+        // A pass without a part of the round (`VICTORY_HEAP_ROUND_EVERY`).
+        #[cfg(feature = "diagnostics")]
+        HEAP_SLOTS[0].fetch_add(changed.len() as u64, Ordering::Relaxed);
+        changed
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
+        let (part, parts) = (((*passes / heap_round_every()) % HEAP_ROUND) as u32, HEAP_ROUND as u32);
         ranges.forget_part(part, parts);
         let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
+        #[cfg(feature = "diagnostics")]
+        {
+            HEAP_SLOTS[0].fetch_add(changed.len() as u64, Ordering::Relaxed);
+            HEAP_SLOTS[1].fetch_add(slots.len() as u64, Ordering::Relaxed);
+        }
         slots.extend(changed);
         slots
     } else {
+        #[cfg(feature = "diagnostics")]
+        HEAP_SLOTS[0].fetch_add(changed.len() as u64, Ordering::Relaxed);
         changed
     };
     // A slot at most once a pass (maren-halv/VIctory-Fast `79a92c7`).
     slots.sort_unstable();
     slots.dedup();
+    #[cfg(feature = "diagnostics")]
+    HEAP_SLOTS[2].fetch_add(slots.len() as u64, Ordering::Relaxed);
     *passes += 1;
     // Whether the device was there before the pass: a view that removes
     // it is named below.
@@ -1284,9 +1313,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let look = |index: u32| {
         // A draw's table's: the draw brings what it reads up to date.
         if host.copied_tabled(index, frame) {
+            #[cfg(feature = "diagnostics")]
+            HEAP_SLOTS[3].fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let view = host.mirror_heap_pass(index, heap.handle(index)?)?;
+        #[cfg(feature = "diagnostics")]
+        HEAP_SLOTS[4].fetch_add(1, Ordering::Relaxed);
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
