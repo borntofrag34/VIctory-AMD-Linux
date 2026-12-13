@@ -894,13 +894,14 @@ pub(crate) static HEAP_SLOTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const HEAP_ROUND: u64 = 16;
 
 /// Passes from one part of the round to the next (`VICTORY_HEAP_ROUND_EVERY`,
-/// 1: a part at every pass, as before; 4: a slot written by nothing is looked
-/// at again every 64 passes instead of 16). Issue #148: at the pool of the boat
-/// save the round was 6,800-10,800 of the 8,000-11,000 slots a pass looked at,
-/// the slots written since the last pass 800-1,200.
+/// 4 by default: a slot written by nothing is looked at again every 64 passes
+/// instead of 16; 1: a part at every pass, as before). Issue #148: at the pool
+/// of the boat save the round was 6,800-10,800 of the 8,000-11,000 slots a pass
+/// looked at, the slots written since the last pass 800-1,200; at 4 the round
+/// is 2,700-4,400 and the pass lighter, with the same fps here (39.3 vs 39.4).
 fn heap_round_every() -> u64 {
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *EVERY.get_or_init(|| std::env::var("VICTORY_HEAP_ROUND_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1u64).clamp(1, 64))
+    *EVERY.get_or_init(|| std::env::var("VICTORY_HEAP_ROUND_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4u64).clamp(1, 64))
 }
 
 /// Whether the slots looked at again for no write are a part of them at
