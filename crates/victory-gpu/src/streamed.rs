@@ -42,6 +42,20 @@
 //! slots, a larger one 64 KiB pages (larp's `crates/larp-gpu/src/pager.rs`
 //! describes the title's pager so).
 //!
+//! **An experiment on those counts** (`VICTORY_ROOT_VIEW_CHUNK=1`,
+//! diagnostics builds, off by default; it places the hooks and keeps the
+//! chunks without the counts above). A root view has no length, so the copy
+//! it reads is refreshed from its address to the end of its 4 MiB window: at
+//! the pool of the boat save 10,035 such refreshes a frame start in a placed
+//! chunk and name 13.7 GB, where the chunks they start in hold 1.0 GB from
+//! those addresses on, and the rest is other chunks' memory, the CPU's side
+//! of resources among it, copied and guarded for nothing that names it.
+//! With the switch a view that starts in a placed chunk is refreshed to that
+//! chunk's end ([`view_len`]); one that starts in none is refreshed as
+//! before. It holds only if no view reads past the chunk it starts in: what
+//! lies past it in the copy is then as old as its last refresh by another
+//! view. The view itself keeps its extent.
+//!
 //! A map is `{virtual chunks: u8, physical chunks: u8, pages: u16, ..}` and,
 //! from +16, chunks of 24 bytes `{source, destination, size}`, the physical
 //! ones after the virtual ones. A physical chunk's destination is in the
@@ -177,6 +191,68 @@ fn before() -> &'static [std::sync::atomic::AtomicU32] {
     BEFORE.get_or_init(|| (0..WINDOWS[1].load(Relaxed).div_ceil(SMALL)).map(|_| std::sync::atomic::AtomicU32::new(0)).collect())
 }
 
+/// `VICTORY_ROOT_VIEW_CHUNK=1`: a view without a length that starts in a
+/// placed chunk is refreshed to that chunk's end (see the module).
+#[inline]
+pub fn cut_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ROOT_VIEW_CHUNK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether the hooks are wanted: the chunks are kept for the counts or for
+/// the experiment.
+pub fn tracking() -> bool {
+    on() || cut_on()
+}
+
+/// Views cut, the bytes left out of their refreshes, and views that start
+/// in no placed chunk (in the windows), since the last line.
+static CUT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The bytes to refresh for a view without a length at title address `at`
+/// whose copy has `left` bytes from there on: with the experiment on and the
+/// address in a placed chunk, to that chunk's end; `left` otherwise.
+pub(crate) fn view_len(at: u64, left: u64) -> u64 {
+    if !cut_on() {
+        return left;
+    }
+    let Some((_, start)) = place(at as usize) else { return left };
+    let placed = PLACED.read().unwrap_or_else(|e| e.into_inner());
+    match to_chunk_end(&placed, start) {
+        Some(in_chunk) => {
+            let len = left.min(in_chunk);
+            CUT[0].fetch_add(1, Relaxed);
+            CUT[1].fetch_add(left - len, Relaxed);
+            len
+        }
+        None => {
+            CUT[2].fetch_add(1, Relaxed);
+            left
+        }
+    }
+}
+
+/// The bytes from the windows' offset `at` to the end of the placed chunk
+/// it lies in; `None` if it lies in none.
+fn to_chunk_end(placed: &BTreeMap<usize, Chunk>, at: usize) -> Option<u64> {
+    placed.range(..=at).next_back().filter(|(_, chunk)| chunk.end > at).map(|(_, chunk)| (chunk.end - at) as u64)
+}
+
+/// With the frame lines: what the experiment did.
+pub(crate) fn cut_line(frames: f64) {
+    if !cut_on() {
+        return;
+    }
+    let [cut, bytes, whole] = [0, 1, 2].map(|i| CUT[i].swap(0, Relaxed) as f64 / frames.max(1.0));
+    let now = PLACED.read().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!(
+        "root views by their chunk (VICTORY_ROOT_VIEW_CHUNK=1, issue #138): per frame {cut:.0} views' refreshes end at their \
+         placed chunk's end, {:.0} MB of their windows left out; {whole:.0} views in the pager's windows start in no placed \
+         chunk and are refreshed as before; {now} chunks placed now",
+        bytes / 1e6
+    );
+}
+
 /// `VICTORY_STREAMED_COUNT=1`: the hooks are placed and the chunks counted.
 #[inline]
 pub fn on() -> bool {
@@ -279,6 +355,9 @@ fn take_back(handed: &mut BTreeMap<usize, (usize, bool)>, from: usize, to: usize
 /// (its allocation of a map returned true): from the hook after that
 /// function, on the thread that asked.
 pub fn handed_out(windows: Windows, map: usize) {
+    if !on() {
+        return;
+    }
     note(windows);
     let Some((virtuals, _, chunks)) = map_bytes(map).as_deref().and_then(map_chunks) else {
         told(Told::Unreadable, 1);
@@ -303,6 +382,9 @@ pub fn handed_out(windows: Windows, map: usize) {
 /// count, all of its last virtual chunk but its first slots, that many).
 /// From the hook at the entry of the pager's release of a map.
 pub fn taken_back(windows: Windows, map: usize) {
+    if !on() {
+        return;
+    }
     note(windows);
     let Some((virtuals, pages, chunks)) = map_bytes(map).as_deref().and_then(map_chunks) else {
         told(Told::Unreadable, 1);
@@ -351,6 +433,9 @@ pub fn placed(windows: Windows, map: usize) {
         placed.insert(start, Chunk { end, copied: AtomicU64::new(0) });
         told(Told::Chunks, 1);
         told(Told::ChunkBytes, size as u64);
+        if !on() {
+            continue;
+        }
         let before = before();
         for page in start / SMALL..end.div_ceil(SMALL).min(before.len()) {
             let copied = before[page].swap(EVER, Relaxed) & !EVER;
@@ -685,6 +770,20 @@ mod tests {
         // Shorter than its counts say: not read.
         assert_eq!(physical_chunks(&bytes[..bytes.len() - 1]), None);
         assert_eq!(physical_chunks(&[1]), None);
+    }
+
+    #[test]
+    fn a_view_s_bytes_end_with_the_placed_chunk_it_starts_in() {
+        let mut placed = BTreeMap::new();
+        for (start, end) in [(0x1000, 0x3000), (0x3000, 0x3800)] {
+            placed.insert(start, Chunk { end, copied: AtomicU64::new(0) });
+        }
+        assert_eq!(to_chunk_end(&placed, 0x1000), Some(0x2000));
+        assert_eq!(to_chunk_end(&placed, 0x2fff), Some(1));
+        // The next chunk's first byte is that chunk's, not the one before.
+        assert_eq!(to_chunk_end(&placed, 0x3000), Some(0x800));
+        assert_eq!(to_chunk_end(&placed, 0x3800), None);
+        assert_eq!(to_chunk_end(&placed, 0xfff), None);
     }
 
     #[test]

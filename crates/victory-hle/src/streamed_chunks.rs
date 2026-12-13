@@ -1,6 +1,8 @@
 //! The title's streamed chunks told to the layer's counts
 //! (`VICTORY_STREAMED_COUNT=1`, diagnostics builds; off by default: the
-//! title's code is left as it is). Issue #138, step 2.
+//! title's code is left as it is) and to the experiment that ends a root
+//! view's refresh at its chunk's end (`VICTORY_ROOT_VIEW_CHUNK=1`, off).
+//! Issue #138, step 2.
 //!
 //! Three functions of the title say when a streamed resource's chunks are
 //! final and when they stop being so (gamingwithhomie/larp, the detours of
@@ -150,7 +152,7 @@ unsafe extern "C" fn pager_freeing(regs: *mut Regs) {
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 pub unsafe fn install_asked(base: usize, size: usize, retail: bool) {
-    if !streamed::on() {
+    if !streamed::tracking() {
         return;
     }
     if !retail {
@@ -194,7 +196,8 @@ pub unsafe fn install_asked(base: usize, size: usize, retail: bool) {
         return;
     }
     tracing::info!(
-        "streamed chunks: counted (VICTORY_STREAMED_COUNT=1; nothing changes in what is copied): hooks at the place \
+        "streamed chunks: kept (VICTORY_STREAMED_COUNT=1 counts them and changes nothing in what is copied; \
+         VICTORY_ROOT_VIEW_CHUNK=1 ends a root view's refresh at its placed chunk's end): hooks at the place \
          functions' end +{PLACED:#x}, the release of one chunk +{RELEASE:#x}, the release of a map +{RELEASE_MAP:#x}, the \
          pager's allocation of a map +{PAGER_ALLOC:#x} and its release of one +{PAGER_FREE:#x}"
     );

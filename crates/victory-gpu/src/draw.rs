@@ -1210,6 +1210,17 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
+/// The bytes of `shadow` to bring up to date for a view without a length at
+/// `address`: all that is left of the copy, or in diagnostics builds with
+/// `VICTORY_ROOT_VIEW_CHUNK=1` what is left of the streamed chunk the title
+/// placed there (`crate::streamed::view_len`, issue #138).
+fn view_left(shadow: &crate::shadow::Shadow, address: u64) -> u64 {
+    let left = shadow.left(address);
+    #[cfg(feature = "diagnostics")]
+    let left = crate::streamed::view_len(address, left);
+    left
+}
+
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
@@ -1219,9 +1230,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .map_or(u64::MAX, |mb| mb << 20)
     });
     let shadow = crate::shadow::find_root(address)?;
-    let len = shadow
-        .left(address)
-        .min(if srv { limit } else { 1 << 16 });
+    let len = if srv { view_left(&shadow, address).min(limit) } else { shadow.left(address).min(1 << 16) };
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
@@ -2566,7 +2575,7 @@ impl State {
             // buffer is brought up to date. The first 1 MiB only left what lay
             // past it stale (most mesh vertex streams reach further).
             if let (Some(a), Some(s)) = (address, shadow.as_ref()) {
-                s.refresh(list, a, s.left(a));
+                s.refresh(list, a, view_left(s, a));
             }
             *index
         } else {
@@ -2598,7 +2607,7 @@ impl State {
                         );
                         host.null_raw_at_unkept(index);
                     }
-                    s.refresh(list, *a, s.left(*a));
+                    s.refresh(list, *a, view_left(s, *a));
                 }
                 None => host.null_raw_at_unkept(index),
             }
