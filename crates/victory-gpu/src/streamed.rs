@@ -164,8 +164,10 @@ const EVER: u32 = 1 << 31;
 /// The sizes the named refreshes are counted by: under each, and the rest.
 const SIZES: [usize; 5] = [64 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20];
 /// Refreshes named per window and size: how many, their bytes, their bytes
-/// in placed chunks.
-static NAMED: [[[AtomicU64; 3]; SIZES.len() + 1]; 2] = [const { [const { [const { AtomicU64::new(0) }; 3] }; SIZES.len() + 1] }; 2];
+/// in placed chunks, how many start in a placed chunk, and the bytes those
+/// would be if they ended where that chunk does (what a view of a placed
+/// resource can read, if no view reads past its resource's chunk).
+static NAMED: [[[AtomicU64; 5]; SIZES.len() + 1]; 2] = [const { [const { [const { AtomicU64::new(0) }; 5] }; SIZES.len() + 1] }; 2];
 
 /// Bytes copied outside placed chunks, by 4 KiB page of the windows (both
 /// windows show the same pages), since the page was last in a placement
@@ -426,7 +428,9 @@ pub(crate) fn count(what: What, at: usize, n: u64) {
         What::StepBytes => {
             let falls = within(start, n as usize);
             let size = SIZES.iter().position(|&s| (n as usize) < s).unwrap_or(SIZES.len());
-            for (count, more) in NAMED[window][size].iter().zip([1, n, falls]) {
+            let chunk_left = placed.range(..=start).next_back().filter(|(_, c)| c.end > start).map(|(_, c)| (c.end - start) as u64);
+            let cut = chunk_left.map_or(0, |left| left.min(n));
+            for (count, more) in NAMED[window][size].iter().zip([1, n, falls, u64::from(chunk_left.is_some()), cut]) {
                 count.fetch_add(more, Relaxed);
             }
             falls
@@ -545,8 +549,14 @@ pub(crate) fn lines(frames: f64) {
             .iter()
             .zip(["under 64 KiB", "under 256 KiB", "under 1 MB", "under 4 MB", "under 16 MB", "16 MB and more"])
             .map(|(n, size)| {
-                let [count, bytes, falls] = [0, 1, 2].map(|i| n[i].swap(0, Relaxed) as f64 / frames);
-                format!("{size} {count:.1} ({:.1} MB, {:.1} of them in placed chunks)", bytes / 1e6, falls / 1e6)
+                let [count, bytes, falls, starts, cut] = [0, 1, 2, 3, 4].map(|i| n[i].swap(0, Relaxed) as f64 / frames);
+                format!(
+                    "{size} {count:.1} ({:.1} MB, {:.1} of them in placed chunks; {starts:.1} start in a placed chunk and are {:.1} MB \
+                     to that chunk's end)",
+                    bytes / 1e6,
+                    falls / 1e6,
+                    cut / 1e6
+                )
             })
             .collect();
         if all.iter().chain(&copied).all(|&v| v == 0.0) {
