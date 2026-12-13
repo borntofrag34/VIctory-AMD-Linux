@@ -1211,14 +1211,11 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
 /// The bytes of `shadow` to bring up to date for a view without a length at
-/// `address`: all that is left of the copy, or in diagnostics builds with
-/// `VICTORY_ROOT_VIEW_CHUNK=1` what is left of the streamed chunk the title
-/// placed there (`crate::streamed::view_len`, issue #138).
+/// `address`: what is left of the streamed chunk the title placed there
+/// (`crate::streamed::view_len`, issue #138; `VICTORY_ROOT_VIEW_CHUNK=0`,
+/// or an address in no placed chunk: all that is left of the copy).
 fn view_left(shadow: &crate::shadow::Shadow, address: u64) -> u64 {
-    let left = shadow.left(address);
-    #[cfg(feature = "diagnostics")]
-    let left = crate::streamed::view_len(address, left);
-    left
+    crate::streamed::view_len(address, shadow.left(address))
 }
 
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
