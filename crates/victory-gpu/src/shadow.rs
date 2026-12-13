@@ -6834,8 +6834,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    // A copy, then. Made with the table let go if asked for
-    // ([`window_make_free`]; else under the table's lock): new card memory is waited
+    // A copy, then. Made with the table let go
+    // ([`window_make_free`]; `=0`: under the table's lock): new card memory is waited
     // for until the card has mapped it (`crate::host::mapped`), behind what
     // the card is doing, and for those milliseconds every thread that asked
     // for any window stood at the table (7 of 8 list threads, the views'
@@ -6870,7 +6870,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
         let n = WINDOW_MADE_FREE[0].fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() && n >= 64 {
             tracing::info!(
-                "windows outside buffers: {n} copies made with the table let go (VICTORY_WINDOW_MAKE_FREE=1), {} asks waited for one being made and took it",
+                "windows outside buffers: {n} copies made with the table let go (VICTORY_WINDOW_MAKE_FREE=0: under its lock), {} asks waited for one being made and took it",
                 WINDOW_MADE_FREE[1].load(Ordering::Relaxed)
             );
         }
@@ -6890,19 +6890,26 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
     Some(shadow)
 }
 
-/// `VICTORY_WINDOW_MAKE_FREE=1`: a window outside buffers is made with the
-/// windows' table let go, as a title buffer's copy is
-/// (`VICTORY_BUFFER_MAKE_FREE`). Off unless asked for: at the pool of the
-/// boat save it is worth a frame a second alone and nothing on top of the
-/// buffers' (runs 1158-1182), and the still car park lost 0.15 ms a frame
-/// with it in both orders (runs 1156 and 1173). `VICTORY_AB` can turn it.
+/// A window outside buffers is made with the windows' table let go, as a
+/// title buffer's copy is (`VICTORY_BUFFER_MAKE_FREE`). On unless
+/// `VICTORY_WINDOW_MAKE_FREE=0` (under the table's lock, as before). At the
+/// pool of the boat save the list threads stood 39 to 58 ms a frame at the
+/// table, all of them together, and the views' threads 5 to 15 ms, behind a
+/// thread that waited there for the card to map a new window's memory (360
+/// to 670 windows made per 5 s while the title loads): under 1 ms with it
+/// (timelines of 2026-12-13, issue #148). The frame is the same on the
+/// machine it was measured on (pool 40.1 -> 39.9 fps over 3 runs a side;
+/// runs 1158-1182: 32.0 -> 32.9), whose 24 threads wait there beside the
+/// frame's path; on by the owner's rule, for machines with fewer threads.
+/// The still car park read +0.14 ms a frame (se 0.11) with it in run 1156.
+/// `VICTORY_AB` can turn it.
 fn window_make_free() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_WINDOW_MAKE_FREE") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_WINDOW_MAKE_FREE"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_MAKE_FREE").is_none_or(|v| v != "0"))
 }
 
 /// Copies of windows made with the table let go ([`loose`]), and the asks

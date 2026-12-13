@@ -613,8 +613,11 @@ textures' refresh.
 Five switches, each measured alone at the boat save by whole runs by turns (three a side,
 200 s, the same windows of every run; `scene-stats.py --by-label`), after a first look at the
 still car park by turns of 10 s (`VICTORY_AB`). Three are kept on (`=0` turns each off):
-`VICTORY_LET_GO_LOOK`, `VICTORY_BUFFER_MAKE_FREE` and `VICTORY_UPLOAD_POOL`. One is in the tree
-and off (`VICTORY_WINDOW_MAKE_FREE=1` turns it on), one is not in the tree.
+`VICTORY_LET_GO_LOOK`, `VICTORY_BUFFER_MAKE_FREE` and `VICTORY_UPLOAD_POOL`. One was in the tree
+and off, `VICTORY_WINDOW_MAKE_FREE`, and is on since 2026-12-13 (`=0` turns it off; issue #148:
+the list threads' waits at the windows' table at the pool, 39 to 58 ms a frame together, go
+under 1 ms, the frame the same here, 40.1 -> 39.9 fps over 3 runs a side). One is not in the
+tree.
 
 - **`VICTORY_LET_GO_LOOK`**: the runtime's note of a range the title maps anew
   (`shadow::in_place_let_go`) looks first, both tables shared, whether anything is in place
