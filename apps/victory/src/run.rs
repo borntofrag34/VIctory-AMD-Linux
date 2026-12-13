@@ -333,6 +333,16 @@ pub fn run(
         // and every place's bytes only.
         // SAFETY: as above.
         unsafe { victory_hle::record_guard::install_asked(image.base(), size, retail) };
+        // The title's streamed chunks counted from their placement to their
+        // release (gamingwithhomie/larp's hooks of the same three functions,
+        // issue #138): diagnostics builds with VICTORY_STREAMED_COUNT=1 only
+        // (off by default: nothing is written); nothing changes in what is
+        // copied. The retail build and every entry's bytes only.
+        #[cfg(feature = "diagnostics")]
+        // SAFETY: as above.
+        unsafe {
+            victory_hle::streamed_chunks::install_asked(image.base(), size, retail)
+        };
         // The title's asynchronous compute off by its own switch
         // (VICTORY_TITLE_ASYNC_COMPUTE=0; an experiment, issue #111).
         // SAFETY: as above.

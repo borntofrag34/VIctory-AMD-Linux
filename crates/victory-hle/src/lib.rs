@@ -46,6 +46,11 @@ pub use modules::gameinput::prompts;
 /// place.
 #[cfg(windows)]
 pub mod record_guard;
+/// The title's streamed chunks told to the layer's counts
+/// (`VICTORY_STREAMED_COUNT=1`, diagnostics builds, off; from larp;
+/// issue #138), for the launcher to place.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod streamed_chunks;
 /// The title's render phases timed and its recording threads' job queue
 /// reordered (`VICTORY_PHASE_TIMES`, off; `VICTORY_PHASE_ORDER`, on;
 /// issue #143), for the launcher to place.
