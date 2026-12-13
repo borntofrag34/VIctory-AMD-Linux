@@ -901,3 +901,56 @@ the three that fail are those that failed before.
   (`userfaultfd` write protection in its asynchronous form with the `PAGEMAP_SCAN` ioctl, which
   Proton's ntdll uses for the write watch of private memory already); it tracks them by
   mapping, so every view of a page would have to be asked. Not tried.
+
+## The title's streamed chunks counted, and root views refreshed to their chunk's end (issue #138 with #148; 2026-12-13)
+
+gamingwithhomie/larp hooks the title's functions that say when streamed memory is final where we
+watch its writes. Two of its hooks were counted before anything was ported, at the boat save
+(1080p, ray tracing off), per frame and summed over all threads.
+
+**The write-combined heap** (`VICTORY_BY_RESERVATION=1`, diagnostics builds, off): 4.7 of the
+44 ms a frame of refreshes, kernel askings, guards and faults at the pool (11 %), with no guard
+and no fault; the physical pages' two windows hold 87 %. The hook on the title's unlock of that
+heap is not ported.
+
+**The streamed chunks** (`VICTORY_STREAMED_COUNT=1`, diagnostics builds, off): the place
+functions' end, the release of one chunk and the release of a map are hooked (and, for the
+counts, the pager's allocation and release of a map), and the chunks kept from their placement to
+their release. At the pool 10,400 chunks are placed (1.1 GB), 34 to 41 placements and 14 to 22
+releases a frame.
+
+| pool, per frame | in placed chunks | all |
+|---|---|---|
+| MB copied out of window B | 3 a chunk's first copy, 6 a chunk's again | 31-39 |
+| the title's write faults, window A | 4 | 157-179 |
+| guards' protection changes, window A | 220-255 | 387-430 |
+
+The title keeps its statement (4 faults a frame in placed chunks), but placed chunks are a
+quarter of what is copied: taking a placed chunk as final, as larp does, is some 6 of the 44 ms.
+Not ported. Outside placed chunks, by what the pager handed out (one run): 121 write faults a
+frame are in virtual chunks, the CPU's side of a resource, and 43 in physical chunks not placed
+yet; 9.2 MB a frame are copied out of virtual chunks where 5 named refreshes start.
+
+**What the counts gave: `VICTORY_ROOT_VIEW_CHUNK`, on (`=0`: as before).** 10,035 of the 10,062
+refreshes the lists name a frame in window B at the pool start in a placed chunk, and they name
+13.7 GB where the chunks they start in hold 1.0 GB from those addresses on (café 6.9 GB and
+0.73, interview 2.7 and 0.39): a root view has no length, so its copy was refreshed from the
+view's address to the end of its 4 MiB window. With the switch a root view that starts in a
+placed chunk is refreshed to that chunk's end; one that starts in none, as before (every view,
+when the hooks cannot be placed). 1,700 to 6,900 views a frame are cut at the pool and 5 to
+21 GB a frame of their windows left out.
+
+| boat save, fps (p90 low), slowest 8 s of the pool | `=0` | on |
+|---|---|---|
+| ray tracing off, 3 runs a side by turns | 41.2, 39.7, 38.6: 39.8 (28.6) | 41.0, 40.7, 40.9: 40.9 (28.9) |
+| ray tracing on, 4 runs a side by turns | 28.6, 36.1, 35.8, 35.4: 34.0 (24.6) | 35.7, 37.0, 35.6, 36.4: 36.2 (25.9) |
+
+Café and interview the same on both sides. The ray-traced mean of `=0` holds one low run (28.6);
+without it the two sides are 35.8 and 36.2. The picture of a filmed pair is alike at 23 moments
+and was judged good by the owner; no line from the card in 14 runs with the switch on.
+Counted with it on (one run): the refreshes named in window B at the pool go from 13.7 to 2.2 GB a
+frame, the bytes copied out of it from 31-39 to 21 MB, its spans from 21-27 to 18 ms on all
+threads; the title's write faults stay (138 a frame, 115 of them in virtual chunks), so those
+are not from the views' reach. It holds
+only if no root view reads past the chunk it starts in. Not checked: the town, the boat scene's
+end on film, a machine with fewer threads.

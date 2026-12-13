@@ -335,10 +335,12 @@ pub fn run(
         unsafe { victory_hle::record_guard::install_asked(image.base(), size, retail) };
         // The title's streamed chunks counted from their placement to their
         // release (gamingwithhomie/larp's hooks of the same three functions,
-        // issue #138): diagnostics builds with VICTORY_STREAMED_COUNT=1 only
-        // (off by default: nothing is written); nothing changes in what is
-        // copied. The retail build and every entry's bytes only.
-        #[cfg(feature = "diagnostics")]
+        // issue #138): a root view's refresh ends with the placed chunk it
+        // starts in (on by default; VICTORY_ROOT_VIEW_CHUNK=0: to its
+        // window's end as before, and no hook is placed), and diagnostics
+        // builds count with VICTORY_STREAMED_COUNT=1 (two more hooks, at the
+        // pager's own entry points). The retail build and every entry's
+        // bytes only.
         // SAFETY: as above.
         unsafe {
             victory_hle::streamed_chunks::install_asked(image.base(), size, retail)

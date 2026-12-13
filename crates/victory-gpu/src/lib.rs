@@ -31,10 +31,12 @@ mod compose;
 mod dxc;
 pub mod console;
 mod byheap;
-/// The title's streamed chunks from their placement to their release, for
-/// the counts of `VICTORY_STREAMED_COUNT=1` (issue #138; the hooks are
-/// `victory_hle::streamed_chunks`).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// The title's streamed chunks from their placement to their release: a
+/// root view's refresh ends with the chunk it starts in
+/// (`VICTORY_ROOT_VIEW_CHUNK`, on), and diagnostics builds count the write
+/// detection's work in them (`VICTORY_STREAMED_COUNT=1`); issue #138, the
+/// hooks are `victory_hle::streamed_chunks`.
+#[cfg(windows)]
 pub mod streamed;
 mod wc;
 #[cfg(windows)]

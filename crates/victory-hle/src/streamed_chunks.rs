@@ -1,6 +1,8 @@
-//! The title's streamed chunks told to the layer's counts
-//! (`VICTORY_STREAMED_COUNT=1`, diagnostics builds; off by default: the
-//! title's code is left as it is). Issue #138, step 2.
+//! The title's streamed chunks told to the layer, which ends a root view's
+//! refresh with the chunk it starts in (`VICTORY_ROOT_VIEW_CHUNK`, on by
+//! default; `=0`: the title's code is left as it is) and, in diagnostics
+//! builds, counts the write detection's work in them
+//! (`VICTORY_STREAMED_COUNT=1`, off). Issue #138, step 2.
 //!
 //! Three functions of the title say when a streamed resource's chunks are
 //! final and when they stop being so (gamingwithhomie/larp, the detours of
@@ -15,9 +17,9 @@
 //! - `fn(manager, map)` at +0x4f8ea40 releases a map, some of whose chunks
 //!   go back without the function above.
 //!
-//! And two of the pager's own entry points say what memory it has handed
-//! out (larp replaces them whole, `StreamPager` in the same table; here they
-//! run as they are): `fn(cmds, map) -> bool` at +0x14c640 gives a map's
+//! And for the counts only, two of the pager's own entry points say what
+//! memory it has handed out (larp replaces them whole, `StreamPager` in the
+//! same table; here they run as they are): `fn(cmds, map) -> bool` at +0x14c640 gives a map's
 //! chunks their memory, `fn(cmds, map)` at +0x4f8ed40 takes it back.
 //!
 //! Each gets an entry hook (`victory_loader::callhook`) that tells
@@ -25,8 +27,9 @@
 //! title sees the same registers, flags and stack. The place function's
 //! first instruction reads the window's base relative to itself, so its
 //! thunk runs the same read by the global's address instead. The retail
-//! build only, and nothing is written unless the five entries' bytes are
-//! as expected.
+//! build only, and nothing is written unless the entries' bytes are as
+//! expected: the root views are then refreshed to their windows' ends, as
+//! with the switch at 0.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -105,8 +108,10 @@ unsafe extern "C" fn map_releasing(regs: *mut Regs) {
 }
 
 /// The stub the pager's allocation of a map returns to.
+#[cfg(feature = "diagnostics")]
 static ALLOC_AFTER: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "diagnostics")]
 thread_local! {
     /// The pager's allocations under way on this thread: return address and
     /// map.
@@ -115,6 +120,7 @@ thread_local! {
 
 /// At the entry of the pager's `fn(cmds, map) -> bool`: its return goes
 /// through the after stub.
+#[cfg(feature = "diagnostics")]
 unsafe extern "C" fn pager_allocating(regs: *mut Regs) {
     // SAFETY: the thunk's saved registers.
     let regs = unsafe { &mut *regs };
@@ -123,6 +129,7 @@ unsafe extern "C" fn pager_allocating(regs: *mut Regs) {
 }
 
 /// The pager's allocation returned: a map it did not refuse has its memory.
+#[cfg(feature = "diagnostics")]
 unsafe extern "C" fn pager_allocated(rax: u64, slot: *mut u64) {
     let Some((ret, map)) = ALLOCATING.with(|a| a.borrow_mut().pop()) else {
         std::process::abort();
@@ -136,29 +143,35 @@ unsafe extern "C" fn pager_allocated(rax: u64, slot: *mut u64) {
 
 /// At the entry of the pager's `fn(cmds, map)`, before it takes anything
 /// back.
+#[cfg(feature = "diagnostics")]
 unsafe extern "C" fn pager_freeing(regs: *mut Regs) {
     // SAFETY: the thunk's saved registers.
     let map = unsafe { (*regs).rdx } as usize;
     streamed::taken_back(windows(), map);
 }
 
-/// Hooks the five functions if `VICTORY_STREAMED_COUNT=1`, on the retail
-/// build only and when every entry's bytes are as expected (nothing is
-/// written otherwise).
+/// Hooks the place functions' end and the two releases unless
+/// `VICTORY_ROOT_VIEW_CHUNK=0` (and, in diagnostics builds with
+/// `VICTORY_STREAMED_COUNT=1`, the pager's two entry points too), on the
+/// retail build only and when every entry's bytes are as expected (nothing
+/// is written otherwise).
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 pub unsafe fn install_asked(base: usize, size: usize, retail: bool) {
-    if !streamed::on() {
+    const WITHOUT: &str = "root views are refreshed to their windows' ends, as with VICTORY_ROOT_VIEW_CHUNK=0";
+    if !streamed::tracking() {
+        tracing::info!("streamed chunks: off, the title's code as it is (VICTORY_ROOT_VIEW_CHUNK=0); {WITHOUT}");
         return;
     }
     if !retail {
-        tracing::warn!("streamed chunks: not the build these places are for; nothing is counted");
+        tracing::warn!("streamed chunks: not the build these places are for; {WITHOUT}");
         return;
     }
+    let counting = streamed::counting();
     let mut bad = Vec::new();
-    for (what, rva, want) in PLACES {
+    for (what, rva, want) in PLACES.into_iter().take(if counting { 5 } else { 3 }) {
         if rva + want.len() > size {
             bad.push(format!("{what} at +{rva:#x}: past the image"));
             continue;
@@ -170,7 +183,7 @@ pub unsafe fn install_asked(base: usize, size: usize, retail: bool) {
         }
     }
     if !bad.is_empty() || WINDOW_GLOBALS[2] + 8 > size {
-        tracing::warn!(differs = bad.join("; "), "streamed chunks: no hook placed, the image differs; nothing is counted");
+        tracing::warn!(differs = bad.join("; "), "streamed chunks: no hook placed, the image differs; {WITHOUT}");
         return;
     }
     BASE.store(base, Relaxed);
@@ -182,21 +195,32 @@ pub unsafe fn install_asked(base: usize, size: usize, retail: bool) {
         callhook::hook_entry_as(base + PLACED, &PLACED_ENTRY, &load, placed)
             .and_then(|()| callhook::hook_entry(base + RELEASE, &RELEASE_ENTRY, releasing))
             .and_then(|()| callhook::hook_entry(base + RELEASE_MAP, &RELEASE_MAP_ENTRY, map_releasing))
-            .and_then(|()| callhook::after_stub(pager_allocated, base + PAGER_ALLOC))
-            .and_then(|stub| {
-                ALLOC_AFTER.store(stub, Relaxed);
-                callhook::hook_entry(base + PAGER_ALLOC, &PAGER_ALLOC_ENTRY, pager_allocating)
-            })
-            .and_then(|()| callhook::hook_entry(base + PAGER_FREE, &PAGER_FREE_ENTRY, pager_freeing))
     };
+    #[cfg(feature = "diagnostics")]
+    let hooked = hooked.and_then(|()| {
+        if !counting {
+            return Ok(());
+        }
+        let stub = callhook::after_stub(pager_allocated, base + PAGER_ALLOC)?;
+        ALLOC_AFTER.store(stub, Relaxed);
+        // SAFETY: as above, the pager's two entries.
+        unsafe {
+            callhook::hook_entry(base + PAGER_ALLOC, &PAGER_ALLOC_ENTRY, pager_allocating)?;
+            callhook::hook_entry(base + PAGER_FREE, &PAGER_FREE_ENTRY, pager_freeing)
+        }
+    });
     if let Err(e) = hooked {
-        tracing::warn!(error = %e, "streamed chunks: a hook was not placed; the counts of this run are not to be read");
+        // (A chunk whose release is not told would stay placed: with a hook
+        // missing the chunks told are not to be trusted, and none is kept.)
+        streamed::distrust();
+        tracing::warn!(error = %e, "streamed chunks: a hook was not placed; {WITHOUT}");
         return;
     }
     tracing::info!(
-        "streamed chunks: counted (VICTORY_STREAMED_COUNT=1; nothing changes in what is copied): hooks at the place \
-         functions' end +{PLACED:#x}, the release of one chunk +{RELEASE:#x}, the release of a map +{RELEASE_MAP:#x}, the \
-         pager's allocation of a map +{PAGER_ALLOC:#x} and its release of one +{PAGER_FREE:#x}"
+        "streamed chunks: kept from their placement to their release (hooks at the place functions' end +{PLACED:#x}, the \
+         release of one chunk +{RELEASE:#x} and the release of a map +{RELEASE_MAP:#x}): a root view's refresh ends with the \
+         placed chunk it starts in (VICTORY_ROOT_VIEW_CHUNK=0: to its window's end, as before){}",
+        if counting { "; counted too (VICTORY_STREAMED_COUNT=1), with the pager's allocation and release of a map hooked" } else { "" }
     );
 }
 

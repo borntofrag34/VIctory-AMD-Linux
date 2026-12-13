@@ -1,4 +1,4 @@
-//! Diagnostics (issue #138, step 2): the title's streamed chunks, kept from
+//! Issue #138, step 2: the title's streamed chunks, kept from
 //! their placement to their release, and how much of the write detection's
 //! and the refreshes' work in the physical pages' two windows falls in them.
 //!
@@ -11,9 +11,9 @@
 //! windows' globals are read from there, for this same executable): a
 //! placed chunk is copied once and neither watched nor asked about again.
 //!
-//! Here nothing changes in what is copied, asked or guarded. With
-//! `VICTORY_STREAMED_COUNT=1` (diagnostics builds; off by default: no hook
-//! is placed) the chunks are kept and the counts by reservation
+//! The counts change nothing in what is copied, asked or guarded. With
+//! `VICTORY_STREAMED_COUNT=1` (diagnostics builds; off by default) the
+//! chunks are kept and the counts by reservation
 //! (`crate::byheap`, which this switch turns on too) are counted a second
 //! time for the two windows: all of them, and those that fall in a chunk
 //! placed at that moment, which is what holding the title to its statement
@@ -42,6 +42,25 @@
 //! slots, a larger one 64 KiB pages (larp's `crates/larp-gpu/src/pager.rs`
 //! describes the title's pager so).
 //!
+//! **What those counts gave, in every build** (`VICTORY_ROOT_VIEW_CHUNK`, on
+//! by default; `=0`: as before, and then no hook is placed unless the
+//! counts are asked for). A root view has no length, so the copy
+//! it reads is refreshed from its address to the end of its 4 MiB window: at
+//! the pool of the boat save 10,035 such refreshes a frame start in a placed
+//! chunk and name 13.7 GB, where the chunks they start in hold 1.0 GB from
+//! those addresses on, and the rest is other chunks' memory, the CPU's side
+//! of resources among it, copied and guarded for nothing that names it.
+//! With the switch a view that starts in a placed chunk is refreshed to that
+//! chunk's end ([`view_len`]); one that starts in none is refreshed as
+//! before, which is every view when the hooks could not be placed. It holds
+//! only if no view reads past the chunk it starts in: what lies past it in
+//! the copy is then as old as its last refresh by another view. The view
+//! itself keeps its extent. Boat save, 1080p: the pool 39.8 -> 40.9 fps
+//! without ray tracing (3 runs a side by turns) and the same with it within
+//! the runs' spread, café and interview the same, the picture judged good
+//! by the owner; 1,700 to 6,900 views a frame are cut at the pool and 5 to
+//! 21 GB a frame of their windows left out.
+//!
 //! A map is `{virtual chunks: u8, physical chunks: u8, pages: u16, ..}` and,
 //! from +16, chunks of 24 bytes `{source, destination, size}`, the physical
 //! ones after the virtual ones. A physical chunk's destination is in the
@@ -50,11 +69,15 @@
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+#[cfg(feature = "diagnostics")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+#[cfg(feature = "diagnostics")]
 use crate::byheap::{WHATS, What};
 
 /// The blocks the guards protect.
+#[cfg(feature = "diagnostics")]
 const BLOCK: usize = 64 << 10;
 
 /// The pager's windows as the title's globals hold them: window A's base,
@@ -73,7 +96,18 @@ static WINDOWS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 /// host copies took since its placement.
 struct Chunk {
     end: usize,
+    #[cfg(feature = "diagnostics")]
     copied: AtomicU64,
+}
+
+impl Chunk {
+    fn new(end: usize) -> Self {
+        Chunk {
+            end,
+            #[cfg(feature = "diagnostics")]
+            copied: AtomicU64::new(0),
+        }
+    }
 }
 
 /// The placed chunks by the offset they start at; they lie apart.
@@ -81,18 +115,23 @@ static PLACED: RwLock<BTreeMap<usize, Chunk>> = RwLock::new(BTreeMap::new());
 
 /// The chunks the pager handed out and has not taken back, by the offset
 /// they start at: where they end, and whether physical.
+#[cfg(feature = "diagnostics")]
 static HANDED: RwLock<BTreeMap<usize, (usize, bool)>> = RwLock::new(BTreeMap::new());
 
 /// The owners of memory outside placed chunks.
+#[cfg(feature = "diagnostics")]
 const OWNERS: [&str; 3] =
     ["physical chunks handed out and not placed", "virtual chunks handed out", "memory the pager has handed to no one"];
 /// The counts by reservation of what starts outside placed chunks, per
 /// window and owner, and the bytes copied there.
+#[cfg(feature = "diagnostics")]
 static OWNED: [[[AtomicU64; WHATS]; 3]; 2] = [const { [const { [const { AtomicU64::new(0) }; WHATS] }; 3] }; 2];
+#[cfg(feature = "diagnostics")]
 static OWNED_COPIED: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
 
 /// The owner ([`OWNERS`]) of the windows' offset `at`, which is in no
 /// placed chunk.
+#[cfg(feature = "diagnostics")]
 fn owner(handed: &BTreeMap<usize, (usize, bool)>, at: usize) -> usize {
     match handed.range(..=at).next_back() {
         Some((_, &(end, physical))) if end > at => usize::from(!physical),
@@ -102,11 +141,13 @@ fn owner(handed: &BTreeMap<usize, (usize, bool)>, at: usize) -> usize {
 
 /// The bytes the pager hands a chunk of `size` bytes: 4 KiB slots under
 /// 61442 bytes (one at least), 64 KiB pages from there.
+#[cfg(feature = "diagnostics")]
 fn handed_bytes(size: usize) -> usize {
     if size < 61442 { size.max(1).next_multiple_of(SMALL) } else { size.next_multiple_of(BLOCK) }
 }
 
 /// What the hooks told, since the last line.
+#[cfg(feature = "diagnostics")]
 #[derive(Clone, Copy)]
 #[repr(usize)]
 enum Told {
@@ -138,46 +179,163 @@ enum Told {
     TakenBytes,
     TakenUnknown,
 }
+#[cfg(feature = "diagnostics")]
 const TOLD: usize = 18;
+#[cfg(feature = "diagnostics")]
 static TOLD_N: [AtomicU64; TOLD] = [const { AtomicU64::new(0) }; TOLD];
 
+#[cfg(feature = "diagnostics")]
 fn told(what: Told, n: u64) {
     TOLD_N[what as usize].fetch_add(n, Relaxed);
 }
 
+/// [`told`] where every build goes; nothing without the diagnostics.
+#[cfg(feature = "diagnostics")]
+macro_rules! told {
+    ($what:ident, $n:expr) => {
+        told(Told::$what, $n)
+    };
+}
+#[cfg(not(feature = "diagnostics"))]
+macro_rules! told {
+    ($what:ident, $n:expr) => {{
+        let _ = $n;
+    }};
+}
+
 /// The counts by reservation again, per window: all, and in placed chunks.
+#[cfg(feature = "diagnostics")]
 static ALL: [[AtomicU64; WHATS]; 2] = [const { [const { AtomicU64::new(0) }; WHATS] }; 2];
+#[cfg(feature = "diagnostics")]
 static IN: [[AtomicU64; WHATS]; 2] = [const { [const { AtomicU64::new(0) }; WHATS] }; 2];
 /// The same for what starts in no placed chunk, in a page that had one.
+#[cfg(feature = "diagnostics")]
 static GIVEN_BACK: [[AtomicU64; WHATS]; 2] = [const { [const { AtomicU64::new(0) }; WHATS] }; 2];
 /// Bytes copied per window: a placed chunk's first since its placement, a
 /// placed chunk's again, outside placed chunks, and of the last those from
 /// pages a chunk was placed in before.
+#[cfg(feature = "diagnostics")]
 static COPIED: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
 
 /// The 4 KiB pages of the count below.
+#[cfg(feature = "diagnostics")]
 const SMALL: usize = 4096;
 
 /// Set in a page's count below once a chunk was placed in it.
+#[cfg(feature = "diagnostics")]
 const EVER: u32 = 1 << 31;
 
 /// The sizes the named refreshes are counted by: under each, and the rest.
+#[cfg(feature = "diagnostics")]
 const SIZES: [usize; 5] = [64 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20];
 /// Refreshes named per window and size: how many, their bytes, their bytes
 /// in placed chunks, how many start in a placed chunk, and the bytes those
 /// would be if they ended where that chunk does (what a view of a placed
 /// resource can read, if no view reads past its resource's chunk).
+#[cfg(feature = "diagnostics")]
 static NAMED: [[[AtomicU64; 5]; SIZES.len() + 1]; 2] = [const { [const { [const { AtomicU64::new(0) }; 5] }; SIZES.len() + 1] }; 2];
 
 /// Bytes copied outside placed chunks, by 4 KiB page of the windows (both
 /// windows show the same pages), since the page was last in a placement
 /// (the low 31 bits; [`EVER`] above them).
+#[cfg(feature = "diagnostics")]
 fn before() -> &'static [std::sync::atomic::AtomicU32] {
     static BEFORE: std::sync::OnceLock<Vec<std::sync::atomic::AtomicU32>> = std::sync::OnceLock::new();
     BEFORE.get_or_init(|| (0..WINDOWS[1].load(Relaxed).div_ceil(SMALL)).map(|_| std::sync::atomic::AtomicU32::new(0)).collect())
 }
 
+/// `VICTORY_ROOT_VIEW_CHUNK` (on; `=0`: as before): a view without a length
+/// that starts in a placed chunk is refreshed to that chunk's end (see the
+/// module).
+#[inline]
+pub fn cut_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_VIEW_CHUNK").is_none_or(|v| v != "0"))
+}
+
+/// Whether the counts are on (diagnostics builds with
+/// `VICTORY_STREAMED_COUNT=1`): the pager's own two hooks are wanted too.
+pub fn counting() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if on() {
+        return true;
+    }
+    false
+}
+
+/// Set when a hook could not be placed: nothing told is kept or used.
+static DISTRUSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A hook is missing (the launcher's word): the chunks told by the others
+/// are dropped and every view is refreshed as before.
+pub fn distrust() {
+    DISTRUSTED.store(true, Relaxed);
+    WINDOWS[1].store(0, Relaxed);
+    PLACED.write().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Whether the hooks are wanted: the chunks are kept for the root views or
+/// for the counts.
+pub fn tracking() -> bool {
+    cut_on() || counting()
+}
+
+/// Views cut, the bytes left out of their refreshes, and views that start
+/// in no placed chunk (in the windows), since the last line.
+#[cfg(feature = "diagnostics")]
+static CUT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The bytes to refresh for a view without a length at title address `at`
+/// whose copy has `left` bytes from there on: with the experiment on and the
+/// address in a placed chunk, to that chunk's end; `left` otherwise.
+pub(crate) fn view_len(at: u64, left: u64) -> u64 {
+    if !cut_on() {
+        return left;
+    }
+    let Some((_, start)) = place(at as usize) else { return left };
+    let placed = PLACED.read().unwrap_or_else(|e| e.into_inner());
+    match to_chunk_end(&placed, start) {
+        Some(in_chunk) => {
+            let len = left.min(in_chunk);
+            #[cfg(feature = "diagnostics")]
+            {
+                CUT[0].fetch_add(1, Relaxed);
+                CUT[1].fetch_add(left - len, Relaxed);
+            }
+            len
+        }
+        None => {
+            #[cfg(feature = "diagnostics")]
+            CUT[2].fetch_add(1, Relaxed);
+            left
+        }
+    }
+}
+
+/// The bytes from the windows' offset `at` to the end of the placed chunk
+/// it lies in; `None` if it lies in none.
+fn to_chunk_end(placed: &BTreeMap<usize, Chunk>, at: usize) -> Option<u64> {
+    placed.range(..=at).next_back().filter(|(_, chunk)| chunk.end > at).map(|(_, chunk)| (chunk.end - at) as u64)
+}
+
+/// With the frame lines: what the experiment did.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn cut_line(frames: f64) {
+    if !cut_on() {
+        return;
+    }
+    let [cut, bytes, whole] = [0, 1, 2].map(|i| CUT[i].swap(0, Relaxed) as f64 / frames.max(1.0));
+    let now = PLACED.read().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!(
+        "root views by their chunk (VICTORY_ROOT_VIEW_CHUNK=1, issue #138): per frame {cut:.0} views' refreshes end at their \
+         placed chunk's end, {:.0} MB of their windows left out; {whole:.0} views in the pager's windows start in no placed \
+         chunk and are refreshed as before; {now} chunks placed now",
+        bytes / 1e6
+    );
+}
+
 /// `VICTORY_STREAMED_COUNT=1`: the hooks are placed and the chunks counted.
+#[cfg(feature = "diagnostics")]
 #[inline]
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -185,6 +343,9 @@ pub fn on() -> bool {
 }
 
 fn note(w: Windows) {
+    if DISTRUSTED.load(Relaxed) {
+        return;
+    }
     let mut changed = false;
     for (slot, v) in WINDOWS.iter().zip([w.cpu, w.size, w.gpu]) {
         changed |= slot.swap(v, Relaxed) != v;
@@ -263,6 +424,7 @@ fn read_map(map: usize) -> Option<(bool, Vec<(usize, usize)>)> {
 }
 
 /// The chunks of `handed` with bytes in `[from, to)` leave it; how many.
+#[cfg(feature = "diagnostics")]
 fn take_back(handed: &mut BTreeMap<usize, (usize, bool)>, from: usize, to: usize) -> (u64, u64) {
     let first = handed.range(..=from).next_back().filter(|(_, c)| c.0 > from).map_or(from, |(&start, _)| start);
     let gone: Vec<usize> = handed.range(first..to).map(|(&start, _)| start).collect();
@@ -278,7 +440,11 @@ fn take_back(handed: &mut BTreeMap<usize, (usize, bool)>, from: usize, to: usize
 /// The title's pager handed the chunks of the map at `map` their memory
 /// (its allocation of a map returned true): from the hook after that
 /// function, on the thread that asked.
+#[cfg(feature = "diagnostics")]
 pub fn handed_out(windows: Windows, map: usize) {
+    if !on() {
+        return;
+    }
     note(windows);
     let Some((virtuals, _, chunks)) = map_bytes(map).as_deref().and_then(map_chunks) else {
         told(Told::Unreadable, 1);
@@ -302,7 +468,11 @@ pub fn handed_out(windows: Windows, map: usize) {
 /// The title's pager takes the chunks of the map at `map` back (with a page
 /// count, all of its last virtual chunk but its first slots, that many).
 /// From the hook at the entry of the pager's release of a map.
+#[cfg(feature = "diagnostics")]
 pub fn taken_back(windows: Windows, map: usize) {
+    if !on() {
+        return;
+    }
     note(windows);
     let Some((virtuals, pages, chunks)) = map_bytes(map).as_deref().and_then(map_chunks) else {
         told(Told::Unreadable, 1);
@@ -328,17 +498,17 @@ pub fn placed(windows: Windows, map: usize) {
     // (Read before the table is held: nothing of the title's is touched
     // under its lock.)
     let Some((_, chunks)) = read_map(map) else {
-        told(Told::Unreadable, 1);
+        told!(Unreadable, 1);
         return;
     };
-    told(Told::Placements, 1);
+    told!(Placements, 1);
     let mut placed = PLACED.write().unwrap_or_else(|e| e.into_inner());
     for (at, size) in chunks {
         if at == 0 || size == 0 {
             continue;
         }
         let Some((_, start)) = place(at) else {
-            told(Told::Outside, 1);
+            told!(Outside, 1);
             continue;
         };
         let end = start.saturating_add(size);
@@ -346,17 +516,20 @@ pub fn placed(windows: Windows, map: usize) {
         inside(&placed, start, end, |at, _, _| over.push(at));
         for at in over {
             placed.remove(&at);
-            told(Told::Replaced, 1);
+            told!(Replaced, 1);
         }
-        placed.insert(start, Chunk { end, copied: AtomicU64::new(0) });
-        told(Told::Chunks, 1);
-        told(Told::ChunkBytes, size as u64);
-        let before = before();
-        for page in start / SMALL..end.div_ceil(SMALL).min(before.len()) {
-            let copied = before[page].swap(EVER, Relaxed) & !EVER;
-            if copied != 0 {
-                told(Told::CopiedBefore, u64::from(copied));
-                told(Told::PlacedCopiedBefore, (end.min((page + 1) * SMALL) - start.max(page * SMALL)) as u64);
+        placed.insert(start, Chunk::new(end));
+        told!(Chunks, 1);
+        told!(ChunkBytes, size as u64);
+        #[cfg(feature = "diagnostics")]
+        if on() {
+            let before = before();
+            for page in start / SMALL..end.div_ceil(SMALL).min(before.len()) {
+                let copied = before[page].swap(EVER, Relaxed) & !EVER;
+                if copied != 0 {
+                    told(Told::CopiedBefore, u64::from(copied));
+                    told(Told::PlacedCopiedBefore, (end.min((page + 1) * SMALL) - start.max(page * SMALL)) as u64);
+                }
             }
         }
     }
@@ -364,20 +537,20 @@ pub fn placed(windows: Windows, map: usize) {
 
 /// The chunks in `[at, at + size)` (title memory) are placed no more.
 fn release(at: usize, size: usize) {
-    told(Told::Releases, 1);
+    told!(Releases, 1);
     let Some((_, start)) = place(at) else {
-        told(Told::Unknown, 1);
+        told!(Unknown, 1);
         return;
     };
     let mut placed = PLACED.write().unwrap_or_else(|e| e.into_inner());
     let mut gone = Vec::new();
     inside(&placed, start, start.saturating_add(size.max(1)), |at, c, _| gone.push((at, c.end - at)));
     if gone.is_empty() {
-        told(Told::Unknown, 1);
+        told!(Unknown, 1);
     }
     for (at, bytes) in gone {
         placed.remove(&at);
-        told(Told::ReleasedBytes, bytes as u64);
+        told!(ReleasedBytes, bytes as u64);
     }
 }
 
@@ -396,7 +569,7 @@ pub fn released(windows: Windows, at: usize, size: usize) {
 pub fn map_released(windows: Windows, map: usize) {
     note(windows);
     let Some((whole, chunks)) = read_map(map) else {
-        told(Told::Unreadable, 1);
+        told!(Unreadable, 1);
         return;
     };
     for (at, size) in chunks {
@@ -410,6 +583,7 @@ pub fn map_released(windows: Windows, map: usize) {
 /// the windows, counted here too, and again if it falls in a placed chunk.
 /// Counts of bytes by the bytes that do; blocks one by one; the rest by
 /// their address.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn count(what: What, at: usize, n: u64) {
     if !on() {
         return;
@@ -453,6 +627,7 @@ pub(crate) fn count(what: What, at: usize, n: u64) {
 }
 
 /// A host copy took title memory `[from, to)`.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn copied(from: usize, to: usize) {
     if !on() || from >= to {
         return;
@@ -495,6 +670,7 @@ pub(crate) fn copied(from: usize, to: usize) {
 }
 
 /// With the frame lines: what the hooks told, and a line per window.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn lines(frames: f64) {
     if !on() {
         return;
@@ -660,7 +836,7 @@ pub(crate) fn lines(frames: f64) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "diagnostics"))]
 mod tests {
     use super::*;
 
@@ -688,6 +864,20 @@ mod tests {
     }
 
     #[test]
+    fn a_view_s_bytes_end_with_the_placed_chunk_it_starts_in() {
+        let mut placed = BTreeMap::new();
+        for (start, end) in [(0x1000, 0x3000), (0x3000, 0x3800)] {
+            placed.insert(start, Chunk::new(end));
+        }
+        assert_eq!(to_chunk_end(&placed, 0x1000), Some(0x2000));
+        assert_eq!(to_chunk_end(&placed, 0x2fff), Some(1));
+        // The next chunk's first byte is that chunk's, not the one before.
+        assert_eq!(to_chunk_end(&placed, 0x3000), Some(0x800));
+        assert_eq!(to_chunk_end(&placed, 0x3800), None);
+        assert_eq!(to_chunk_end(&placed, 0xfff), None);
+    }
+
+    #[test]
     fn memory_outside_placed_chunks_has_the_owner_the_pager_gave_it() {
         let mut handed = BTreeMap::new();
         handed.insert(0x1_0000, (0x1_0000 + handed_bytes(61442), true));
@@ -707,7 +897,7 @@ mod tests {
     fn the_bytes_of_a_range_in_placed_chunks_are_found_from_either_side() {
         let mut placed = BTreeMap::new();
         for (start, end) in [(0x1000, 0x3000), (0x3000, 0x3800), (0x8000, 0x9000)] {
-            placed.insert(start, Chunk { end, copied: AtomicU64::new(0) });
+            placed.insert(start, Chunk::new(end));
         }
         let bytes = |from, to| {
             let mut found = Vec::new();
