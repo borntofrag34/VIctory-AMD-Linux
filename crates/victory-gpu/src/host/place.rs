@@ -251,8 +251,8 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
 #[cfg(feature = "diagnostics")]
 pub(super) static READERS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-/// Which waits are narrowed (`VICTORY_NARROW_BARRIERS`, read here; off by
-/// default; `=0`: all as before; A/B-able as `VICTORY_AB=<s>,VICTORY_NARROW_BARRIERS`
+/// Which waits are narrowed (`VICTORY_NARROW_BARRIERS`, read here; on by
+/// default since 2026-12-13; `=0`: all as before; A/B-able as `VICTORY_AB=<s>,VICTORY_NARROW_BARRIERS`
 /// in diagnostics builds, between the parts asked for and none). After
 /// trustno1-coder/VIctory-NVIDIA #799 and 5cd5faff (issue #58).
 ///
@@ -283,9 +283,11 @@ const NARROW_ALL: u8 = NARROW_PLACE | NARROW_GROUPS | NARROW_BUFFERS;
 
 /// The parts `VICTORY_NARROW_BARRIERS` asks for ([`narrow`]).
 fn narrow_asked(raw: Option<&str>) -> u8 {
-    // Off by default (2026-12-04, issue #58): the card paces here.
+    // On by default since 2026-12-13 (off since 2026-12-04, issue #58): it
+    // acts (743 group calls narrowed a frame) and costs nothing measurable
+    // here, where the card paces; it may pay where the card waits less.
     let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
-        return 0;
+        return NARROW_ALL;
     };
     match raw.to_ascii_lowercase().as_str() {
         "0" | "off" | "false" | "none" => return 0,
@@ -623,8 +625,8 @@ mod tests {
     #[test]
     fn narrow_parts() {
         use super::{NARROW_ALL, NARROW_BUFFERS, NARROW_GROUPS, NARROW_PLACE, narrow_asked};
-        assert_eq!(narrow_asked(None), 0);
-        assert_eq!(narrow_asked(Some(" ")), 0);
+        assert_eq!(narrow_asked(None), NARROW_ALL);
+        assert_eq!(narrow_asked(Some(" ")), NARROW_ALL);
         assert_eq!(narrow_asked(Some("1")), NARROW_ALL);
         assert_eq!(narrow_asked(Some("0")), 0);
         assert_eq!(narrow_asked(Some("off")), 0);

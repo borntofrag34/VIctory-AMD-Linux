@@ -2521,7 +2521,7 @@ seen the others' verdicts) and judged by that:
 |---|---|---|
 | `VICTORY_LAND_ASIDE` (on; `=0` as before): the landed host lists are reset by the helper thread `victory-late-wait`, not by the submitting thread (TaynanGT/Vice-Tay d0766573, VIctory-NVIDIA #1298) | was `i58-held` | **merged** (`8faa78c8`). Acting: 1.7-2.3 ms a frame of resets on the helper, 0.02-0.05 on the submitting thread (runs 444, 445; 2.03 and 0.00 in runs 376-377). Frame -0.29 ± 0.22 ms (runs 376-377). Read: no list is reset while in use or left unreset (every flight put in the line pokes the helper under the line's lock; above 64 ready flights the submitting thread lands them itself), no lock added. Boat, by turns: wrong decorations in 1 run of 6, the branch 2 of 6. |
 | `VICTORY_MAPPED_BATCH` | merged off (2026-12-04) | held. A new buffer's view reaches the live heap before anything has waited for its mapping (`shared_buffer`, `mapped_card_buffer`, `uav_buffer` return unwaited; `mirror_inner` puts the view in at once; the hold-back covers texture views only): a list already on the card that reads the slot by index would fault and lose the device. Not seen in a run; the frame gave nothing to set against it (-0.23 ± 0.23 ms). |
-| `VICTORY_NARROW_BARRIERS` | merged off (2026-12-04) | held. No defect found by reading. But it is the card's work it would lighten, and where the card paces it read +0.06 ± 0.25 ms; and frames recorded with it lose some 743 waits a frame (the recorder does not record `Barrier`). |
+| `VICTORY_NARROW_BARRIERS` | merged off (2026-12-04), **on since 2026-12-13** (`=0` as before) | was held. No defect found by reading. But it is the card's work it would lighten, and where the card paces it read +0.06 ± 0.25 ms; and frames recorded with it lose some 743 waits a frame (the recorder does not record `Barrier`). |
 | `VICTORY_TEXTURE_IDLE_BACKOFF` | merged off (2026-12-04) | held. A texture changed behind its guard can stay stale for 512 frames where it was 64 (with `VICTORY_TEXTURE_HASH_EVERY=64`); the interval is not reset when the change is found on the no-wait path (`play.sh` sets `VICTORY_TEXTURE_NO_WAIT=1`). With decorations already baked wrong one run in four, not now. |
 | `VICTORY_SKIN_FILL` | merged off (2026-12-04) | held. It only adds work (a dispatch over the atlas every frame, a view, the state set again); its -0.65 ± 0.24 ms is not explained by the code; its A/B could not have shown a picture change (the atlas keeps the last fill while off). |
 | `VICTORY_FILL_PLACED_SOURCE`, `VICTORY_COPY_CLIP` | held | never fire here (0 a frame). |
@@ -3582,7 +3582,8 @@ lets an A/B in one run.
 was measured neutral here (the card paces) and judged in the table above; it is kept for a
 machine whose processors set the pace. Merged **off by default**, `=1` turns each on:
 `VICTORY_SKIN_FILL`, `VICTORY_TEXTURE_IDLE_BACKOFF`, `VICTORY_MAPPED_BATCH` (its view-before-mapping
-risk above stands: do not turn it on without a series), `VICTORY_NARROW_BARRIERS` (`1`, or
+risk above stands: do not turn it on without a series), `VICTORY_NARROW_BARRIERS` (on by default
+since 2026-12-13, `=0` turns it off; `1`, or
 `place`, `groups`, `buffers`). On by default as on the branch, since they never fire here (0 a
 frame): `VICTORY_COPY_CLIP`, `VICTORY_FILL_PLACED_SOURCE` (`=0` as before). Not taken:
 `VICTORY_PORT_LATE` (never run; its places in `card_steps.rs` and `watch.rs` were rewritten since).
@@ -4136,7 +4137,7 @@ The memory line now says where the windows outside buffers went since the start:
 - 59.6 fps without, 59.8 with; p90 low 54.2 against 54.3;
 - fitted on draws: -0.02 ms (se 0.09); 22 pairs: +0.01 ms (se 0.03).
 
-It is neutral now, where the card is the limit, as it was in runs 53/55 where the processor was. It stays off.
+It is neutral now, where the card is the limit, as it was in runs 53/55 where the processor was. It stayed off then; **on by default since 2026-12-13** at Carlos's word (it acts: 743 group calls narrowed a frame, no cost measured, no defect found by reading; it may pay on a card that waits less), `VICTORY_NARROW_BARRIERS=0` as before. Picture: Carlos judged it good, no new series. Frames recorded for replay lose those waits (the recorder does not record `Barrier`): record with `=0` when a replay must match.
 
 ### The ambient light's compute passes rewritten for the card (issue #96 point 6, runs 831-832, 2026-12-04)
 
