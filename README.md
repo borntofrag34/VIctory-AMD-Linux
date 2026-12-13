@@ -299,6 +299,10 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   reaching 4 KiB past their last element against squares in the sky (e9ff69c1, #5522, Ortomanic). Through
   **[oDEVU/larp-amd-linux](https://github.com/oDEVU/larp-amd-linux)** (Mert Bak, Antoan
   Peychev): task queue termination that waits for running callbacks, a call's result taken once.
+  From larp's `crates/larp-gpu/src/regions.rs`: the title's reservations told apart by their
+  `XMemVirtualAlloc` arguments (the write-combined heap, the alias pool, the physical pages' two
+  windows), which name the counts by reservation of diagnostics builds
+  (`VICTORY_BY_RESERVATION=1`, off; issue #138).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.

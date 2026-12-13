@@ -30,6 +30,7 @@ mod compose;
 #[cfg(windows)]
 mod dxc;
 pub mod console;
+mod byheap;
 mod wc;
 #[cfg(windows)]
 mod census;
@@ -176,6 +177,7 @@ pub fn world_seen() -> bool {
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_home, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use byheap::title_reservation;
 pub use wc::title_memory_protection;
 #[cfg(windows)]
 pub use watch::{

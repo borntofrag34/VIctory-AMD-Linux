@@ -3330,6 +3330,10 @@ struct DeferredSummary {
     refresh_count: u64,
     #[cfg(feature = "diagnostics")]
     refresh_bytes: u64,
+    /// Where each is and its bytes, for the counts by reservation
+    /// (`crate::byheap`).
+    #[cfg(feature = "diagnostics")]
+    refresh_at: Vec<(usize, u64)>,
     /// Per-shadow coalesced `(shadow, min_from, max_to)` across all `Step::Refresh` in `copies`.
     refresh_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Deduplicated `(shadow, from, to)` across all `Step::GpuWrite` in `copies`.
@@ -3354,6 +3358,7 @@ impl Deferred {
         {
             self.summary.refresh_count = 0;
             self.summary.refresh_bytes = 0;
+            self.summary.refresh_at.clear();
         }
         self.summary.refresh_spans.clear();
         self.summary.gpu_writes.clear();
@@ -3386,6 +3391,9 @@ impl Deferred {
                     {
                         self.summary.refresh_count += 1;
                         self.summary.refresh_bytes += *len as u64;
+                        if crate::byheap::on() {
+                            self.summary.refresh_at.push((*address, *len as u64));
+                        }
                     }
                     let key = std::sync::Arc::as_ptr(shadow) as usize;
                     let end = *address + *len;
@@ -9955,6 +9963,10 @@ impl HostList {
                 {
                     add(C::Refreshes, summary.refresh_count);
                     add(C::RefreshBytes, summary.refresh_bytes);
+                    for &(at, len) in &summary.refresh_at {
+                        crate::byheap::count(crate::byheap::What::Steps, at, 1);
+                        crate::byheap::count(crate::byheap::What::StepBytes, at, len);
+                    }
                 }
                 if !batch.front_clean {
                     for (shadow, from, to) in &summary.refresh_spans {
@@ -10045,6 +10057,8 @@ impl HostList {
                     {
                         refreshes += 1;
                         refreshed += *len as u64;
+                        crate::byheap::count(crate::byheap::What::Steps, *address, 1);
+                        crate::byheap::count(crate::byheap::What::StepBytes, *address, *len as u64);
                     }
                     if !batch.front_clean {
                         batch.add(shadow, *address, *len);
@@ -10231,6 +10245,7 @@ impl Split {
 /// The split of the preparing, per frame, for the frame-rate line.
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
+    crate::byheap::lines(frames);
     let ms: Vec<f64> = SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let f: Vec<f64> = FLUSHES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();
@@ -10944,7 +10959,14 @@ impl Batch {
         crate::wc::up(from, copied as u64);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
-        crate::copystat::range(from, to - from, us, 0);
+        {
+            use crate::byheap::{What, count};
+            crate::copystat::range(from, to - from, us, 0);
+            count(What::Spans, from, 1);
+            count(What::SpanBytes, from, (to - from) as u64);
+            count(What::Copied, from, copied as u64);
+            count(What::SpanNs, from, started.elapsed().as_nanos() as u64);
+        }
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
     }

@@ -1035,8 +1035,15 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         } != 0;
         #[cfg(feature = "diagnostics")]
         {
+            use crate::byheap::{What, count as by};
             tally(10, u64::from(failed));
             tally(11, started.elapsed().as_nanos() as u64);
+            by(What::Askings, first * PAGE, 1);
+            by(What::AskedKib, first * PAGE, ((last - first) * (PAGE >> 10)) as u64);
+            by(What::AskingNs, first * PAGE, started.elapsed().as_nanos() as u64);
+            if !failed {
+                by(What::Written, first * PAGE, count as u64);
+            }
         }
         if failed {
             if let Some(allocations) = allocations {
@@ -1958,6 +1965,8 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    #[cfg(feature = "diagnostics")]
+    crate::byheap::count(crate::byheap::What::Questions, start, 1);
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
     // notes are all in: a part at a time will do.)
@@ -2010,6 +2019,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             if !guarded {
                 return None;
             }
+            #[cfg(feature = "diagnostics")]
+            crate::byheap::count(crate::byheap::What::Guarded, start, 1);
             #[cfg(feature = "diagnostics")]
             let guarding = crate::clock::Instant::now();
             let mut written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
@@ -4766,7 +4777,11 @@ fn alias_run(g: &Guards, first: usize, last: usize) -> bool {
     let started = crate::clock::Instant::now();
     let got = set_protection(first, last, false);
     #[cfg(feature = "diagnostics")]
-    tally(8, started.elapsed().as_nanos() as u64);
+    {
+        tally(8, started.elapsed().as_nanos() as u64);
+        crate::byheap::count(crate::byheap::What::Protected, first * BLOCK, (last - first) as u64);
+        crate::byheap::count(crate::byheap::What::ProtectNs, first * BLOCK, started.elapsed().as_nanos() as u64);
+    }
     match got {
         Some(PAGE_READWRITE | PAGE_READONLY) => {
             #[cfg(feature = "diagnostics")]
@@ -4803,6 +4818,8 @@ fn alias_one(g: &Guards, block: usize) -> bool {
     {
         tally(5, 1);
         tally(8, started.elapsed().as_nanos() as u64);
+        crate::byheap::count(crate::byheap::What::Protected, block * BLOCK, 1);
+        crate::byheap::count(crate::byheap::What::ProtectNs, block * BLOCK, started.elapsed().as_nanos() as u64);
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
@@ -4877,6 +4894,8 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         {
             tally(5, (to - from) as u64);
             tally(8, started.elapsed().as_nanos() as u64);
+            crate::byheap::count(crate::byheap::What::Protected, from * BLOCK, (to - from) as u64);
+            crate::byheap::count(crate::byheap::What::ProtectNs, from * BLOCK, started.elapsed().as_nanos() as u64);
         }
         done
     };
@@ -5042,7 +5061,11 @@ fn unguard(g: &Guards, blocks: &[usize]) {
         i = j;
     }
     #[cfg(feature = "diagnostics")]
-    tally(8, started.elapsed().as_nanos() as u64);
+    {
+        tally(8, started.elapsed().as_nanos() as u64);
+        crate::byheap::count(crate::byheap::What::Protected, blocks[0] * BLOCK, blocks.len() as u64);
+        crate::byheap::count(crate::byheap::What::ProtectNs, blocks[0] * BLOCK, started.elapsed().as_nanos() as u64);
+    }
 }
 
 /// Opens guarded (and aliased) blocks in `[first, last)` while holding `GUARDS`
@@ -6016,6 +6039,8 @@ pub(crate) fn install() {
                 crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
                 #[cfg(feature = "diagnostics")]
                 {
+                    crate::byheap::count(crate::byheap::What::Faults, at, 1);
+                    crate::byheap::count(crate::byheap::What::FaultNs, at, began.elapsed().as_nanos() as u64);
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
                     let ns = waited.as_nanos().min(u128::from(u32::MAX)) as usize;
                     let held = began.elapsed().saturating_sub(waited).as_nanos() as u64;
