@@ -33,6 +33,15 @@
 //! 4 KiB page a chunk was placed in before: memory the title gave back and
 //! has not placed again, which is what its release says nothing reads.
 //!
+//! The pager's own hand-outs are kept too (its allocation of a map's chunks
+//! and its release of them, hooked likewise): what starts outside placed
+//! chunks is counted by its owner at that moment, a physical chunk handed
+//! out and not placed yet (the title is loading it), a virtual chunk (the
+//! CPU's side of a resource, which the title writes as it likes), or memory
+//! the pager has handed to no one. A chunk under 61442 bytes is handed 4 KiB
+//! slots, a larger one 64 KiB pages (larp's `crates/larp-gpu/src/pager.rs`
+//! describes the title's pager so).
+//!
 //! A map is `{virtual chunks: u8, physical chunks: u8, pages: u16, ..}` and,
 //! from +16, chunks of 24 bytes `{source, destination, size}`, the physical
 //! ones after the virtual ones. A physical chunk's destination is in the
@@ -70,6 +79,33 @@ struct Chunk {
 /// The placed chunks by the offset they start at; they lie apart.
 static PLACED: RwLock<BTreeMap<usize, Chunk>> = RwLock::new(BTreeMap::new());
 
+/// The chunks the pager handed out and has not taken back, by the offset
+/// they start at: where they end, and whether physical.
+static HANDED: RwLock<BTreeMap<usize, (usize, bool)>> = RwLock::new(BTreeMap::new());
+
+/// The owners of memory outside placed chunks.
+const OWNERS: [&str; 3] =
+    ["physical chunks handed out and not placed", "virtual chunks handed out", "memory the pager has handed to no one"];
+/// The counts by reservation of what starts outside placed chunks, per
+/// window and owner, and the bytes copied there.
+static OWNED: [[[AtomicU64; WHATS]; 3]; 2] = [const { [const { [const { AtomicU64::new(0) }; WHATS] }; 3] }; 2];
+static OWNED_COPIED: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+/// The owner ([`OWNERS`]) of the windows' offset `at`, which is in no
+/// placed chunk.
+fn owner(handed: &BTreeMap<usize, (usize, bool)>, at: usize) -> usize {
+    match handed.range(..=at).next_back() {
+        Some((_, &(end, physical))) if end > at => usize::from(!physical),
+        _ => 2,
+    }
+}
+
+/// The bytes the pager hands a chunk of `size` bytes: 4 KiB slots under
+/// 61442 bytes (one at least), 64 KiB pages from there.
+fn handed_bytes(size: usize) -> usize {
+    if size < 61442 { size.max(1).next_multiple_of(SMALL) } else { size.next_multiple_of(BLOCK) }
+}
+
 /// What the hooks told, since the last line.
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -91,8 +127,18 @@ enum Told {
     /// since, and the bytes of such chunks in pages that had any.
     CopiedBefore,
     PlacedCopiedBefore,
+    /// The pager's hand-outs: maps, chunks, bytes; chunks handed out over
+    /// one not taken back.
+    HandedMaps,
+    HandedChunks,
+    HandedBytes,
+    HandedOver,
+    /// What it took back: chunks, bytes, and chunks it had not handed out.
+    TakenChunks,
+    TakenBytes,
+    TakenUnknown,
 }
-const TOLD: usize = 11;
+const TOLD: usize = 18;
 static TOLD_N: [AtomicU64; TOLD] = [const { AtomicU64::new(0) }; TOLD];
 
 fn told(what: Told, n: u64) {
@@ -175,19 +221,28 @@ fn inside(placed: &BTreeMap<usize, Chunk>, from: usize, to: usize, mut each: imp
     }
 }
 
+/// A map whose first bytes are `bytes`: how many of its chunks are virtual,
+/// its page count, and every chunk's `(destination, size)`, the virtual ones
+/// first; `None` if `bytes` is shorter than the map says it is.
+fn map_chunks(bytes: &[u8]) -> Option<(usize, u16, Vec<(usize, usize)>)> {
+    let (virtuals, physicals) = (usize::from(*bytes.first()?), usize::from(*bytes.get(1)?));
+    let pages = u16::from_le_bytes(bytes.get(2..4)?.try_into().ok()?);
+    let word = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?) as usize);
+    let chunks = (0..virtuals + physicals).map(|i| Some((word(16 + 24 * i + 8)?, word(16 + 24 * i + 16)?))).collect::<Option<Vec<_>>>()?;
+    Some((virtuals, pages, chunks))
+}
+
 /// The physical chunks `(destination, size)` of a map whose first bytes are
 /// `bytes`, and whether its page count is not 0; `None` if `bytes` is
 /// shorter than the map says it is.
 fn physical_chunks(bytes: &[u8]) -> Option<(bool, Vec<(usize, usize)>)> {
-    let (virtuals, physicals) = (usize::from(*bytes.first()?), usize::from(*bytes.get(1)?));
-    let whole = u16::from_le_bytes(bytes.get(2..4)?.try_into().ok()?) != 0;
-    let word = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?) as usize);
-    let chunks = (virtuals..virtuals + physicals).map(|i| Some((word(16 + 24 * i + 8)?, word(16 + 24 * i + 16)?))).collect::<Option<Vec<_>>>()?;
-    Some((whole, chunks))
+    let (virtuals, pages, mut chunks) = map_chunks(bytes)?;
+    Some((pages != 0, chunks.split_off(virtuals)))
 }
 
-/// The map at `map` in title memory, read without faulting.
-fn read_map(map: usize) -> Option<(bool, Vec<(usize, usize)>)> {
+/// The first bytes of the map at `map` in title memory, as long as it says
+/// it is, read without faulting.
+fn map_bytes(map: usize) -> Option<Vec<u8>> {
     let mut bytes = vec![0u8; 16];
     if map == 0 || !crate::host::read_into(map as *const u8, &mut bytes) {
         return None;
@@ -197,7 +252,70 @@ fn read_map(map: usize) -> Option<(bool, Vec<(usize, usize)>)> {
     if chunks != 0 && !crate::host::read_into((map + 16) as *const u8, &mut bytes[16..]) {
         return None;
     }
-    physical_chunks(&bytes)
+    Some(bytes)
+}
+
+/// The physical chunks of the map at `map` in title memory.
+fn read_map(map: usize) -> Option<(bool, Vec<(usize, usize)>)> {
+    physical_chunks(&map_bytes(map)?)
+}
+
+/// The chunks of `handed` with bytes in `[from, to)` leave it; how many.
+fn take_back(handed: &mut BTreeMap<usize, (usize, bool)>, from: usize, to: usize) -> (u64, u64) {
+    let first = handed.range(..=from).next_back().filter(|(_, c)| c.0 > from).map_or(from, |(&start, _)| start);
+    let gone: Vec<usize> = handed.range(first..to).map(|(&start, _)| start).collect();
+    let mut bytes = 0;
+    for start in &gone {
+        if let Some((end, _)) = handed.remove(start) {
+            bytes += (end - start) as u64;
+        }
+    }
+    (gone.len() as u64, bytes)
+}
+
+/// The title's pager handed the chunks of the map at `map` their memory
+/// (its allocation of a map returned true): from the hook after that
+/// function, on the thread that asked.
+pub fn handed_out(windows: Windows, map: usize) {
+    note(windows);
+    let Some((virtuals, _, chunks)) = map_bytes(map).as_deref().and_then(map_chunks) else {
+        told(Told::Unreadable, 1);
+        return;
+    };
+    told(Told::HandedMaps, 1);
+    let mut handed = HANDED.write().unwrap_or_else(|e| e.into_inner());
+    for (i, (at, size)) in chunks.into_iter().enumerate() {
+        let Some((_, start)) = place(at) else {
+            told(Told::Outside, 1);
+            continue;
+        };
+        let end = start + handed_bytes(size);
+        told(Told::HandedOver, take_back(&mut handed, start, end).0);
+        handed.insert(start, (end, i >= virtuals));
+        told(Told::HandedChunks, 1);
+        told(Told::HandedBytes, (end - start) as u64);
+    }
+}
+
+/// The title's pager takes the chunks of the map at `map` back (with a page
+/// count, all of its last virtual chunk but its first slots, that many).
+/// From the hook at the entry of the pager's release of a map.
+pub fn taken_back(windows: Windows, map: usize) {
+    note(windows);
+    let Some((virtuals, pages, chunks)) = map_bytes(map).as_deref().and_then(map_chunks) else {
+        told(Told::Unreadable, 1);
+        return;
+    };
+    let mut handed = HANDED.write().unwrap_or_else(|e| e.into_inner());
+    for (i, (at, size)) in chunks.into_iter().enumerate() {
+        let Some((_, start)) = place(at) else { continue };
+        let (n, bytes) = take_back(&mut handed, start, start + handed_bytes(size));
+        told(if n == 0 { Told::TakenUnknown } else { Told::TakenChunks }, n.max(1));
+        told(Told::TakenBytes, bytes);
+        if pages != 0 && i + 1 == virtuals {
+            handed.insert(start, (start + usize::from(pages) * SMALL, false));
+        }
+    }
 }
 
 /// The title placed the resource whose map is at `map`: its physical chunks
@@ -320,9 +438,14 @@ pub(crate) fn count(what: What, at: usize, n: u64) {
         _ => 0,
     };
     IN[window][what as usize].fetch_add(falls, Relaxed);
-    if within(start, 1) == 0 && before().get(start / SMALL).is_some_and(|page| page.load(Relaxed) & EVER != 0) {
+    if within(start, 1) != 0 {
+        return;
+    }
+    if before().get(start / SMALL).is_some_and(|page| page.load(Relaxed) & EVER != 0) {
         GIVEN_BACK[window][what as usize].fetch_add(n, Relaxed);
     }
+    let handed = HANDED.read().unwrap_or_else(|e| e.into_inner());
+    OWNED[window][owner(&handed, start)][what as usize].fetch_add(n, Relaxed);
 }
 
 /// A host copy took title memory `[from, to)`.
@@ -348,11 +471,16 @@ pub(crate) fn copied(from: usize, to: usize) {
         return;
     }
     let (before, end) = (before(), start + (to - from));
+    let handed = HANDED.read().unwrap_or_else(|e| e.into_inner());
     let mut at = start;
     while at < end {
         let next = ((at / SMALL + 1) * SMALL).min(end);
         let mut within = 0;
         inside(&placed, at, next, |_, _, n| within += n);
+        if next - at > within {
+            // (By the page's first byte outside a placed chunk, nearly.)
+            OWNED_COPIED[window][owner(&handed, at)].fetch_add((next - at - within) as u64, Relaxed);
+        }
         if let Some(page) = before.get(at / SMALL).filter(|_| next - at > within)
             && page.fetch_add((next - at - within) as u32, Relaxed) & EVER != 0
         {
@@ -391,6 +519,23 @@ pub(crate) fn lines(frames: f64) {
         of(Told::Unreadable),
         of(Told::CopiedBefore) / 1e6,
         of(Told::PlacedCopiedBefore) / 1e6,
+    );
+    let (handed, handed_mb, physical_mb) = {
+        let handed = HANDED.read().unwrap_or_else(|e| e.into_inner());
+        let bytes = |physical: bool| handed.iter().filter(|(_, c)| c.1 == physical).map(|(&at, c)| (c.0 - at) as f64).sum::<f64>() / 1e6;
+        (handed.len(), bytes(false) + bytes(true), bytes(true))
+    };
+    tracing::info!(
+        "streamed chunks (issue #138), the pager: now {handed} chunks handed out, {handed_mb:.0} MB ({physical_mb:.0} MB of them \
+         physical chunks'); per frame {:.2} maps handed their {:.2} chunks ({:.2} MB), {:.2} chunks taken back ({:.2} MB); \
+         {:.2} chunks handed out over one not taken back, {:.2} taken back that were not handed out",
+        of(Told::HandedMaps),
+        of(Told::HandedChunks),
+        of(Told::HandedBytes) / 1e6,
+        of(Told::TakenChunks),
+        of(Told::TakenBytes) / 1e6,
+        of(Told::HandedOver),
+        of(Told::TakenUnknown),
     );
     for (window, name) in ["window A (the CPU's)", "window B (the GPU's)"].into_iter().enumerate() {
         let all: [f64; WHATS] = std::array::from_fn(|w| ALL[window][w].swap(0, Relaxed) as f64 / frames);
@@ -481,6 +626,27 @@ pub(crate) fn lines(frames: f64) {
             of(What::TextureNs, 1e6),
             of(What::TextureBytes, 1e6),
         );
+        for (owner, who) in OWNERS.into_iter().enumerate() {
+            let c: [f64; WHATS] = std::array::from_fn(|w| OWNED[window][owner][w].swap(0, Relaxed) as f64 / frames);
+            let copied = OWNED_COPIED[window][owner].swap(0, Relaxed) as f64 / frames / 1e6;
+            let of = |what: What, by: f64| c[what as usize] / by;
+            tracing::info!(
+                "streamed chunks per frame (issue #138), physical pages' {name}, outside placed chunks, in {who}: copied \
+                 {copied:.2} MB; refreshes named {:.0}; spans brought up to date {:.0} ({:.2} ms on all threads); guards: {:.0} \
+                 blocks' protection changed ({:.2} ms), {:.1} write faults ({:.2} ms); textures: {:.0} refreshes ({:.2} ms, {:.1} \
+                 MB read)",
+                of(What::Steps, 1.0),
+                of(What::Spans, 1.0),
+                of(What::SpanNs, 1e6),
+                of(What::Protected, 1.0),
+                of(What::ProtectNs, 1e6),
+                of(What::Faults, 1.0),
+                of(What::FaultNs, 1e6),
+                of(What::Textures, 1.0),
+                of(What::TextureNs, 1e6),
+                of(What::TextureBytes, 1e6),
+            );
+        }
     }
 }
 
@@ -509,6 +675,22 @@ mod tests {
         // Shorter than its counts say: not read.
         assert_eq!(physical_chunks(&bytes[..bytes.len() - 1]), None);
         assert_eq!(physical_chunks(&[1]), None);
+    }
+
+    #[test]
+    fn memory_outside_placed_chunks_has_the_owner_the_pager_gave_it() {
+        let mut handed = BTreeMap::new();
+        handed.insert(0x1_0000, (0x1_0000 + handed_bytes(61442), true));
+        handed.insert(0x4_0000, (0x4_0000 + handed_bytes(1), false));
+        handed.insert(0x4_1000, (0x4_1000 + handed_bytes(61441), false));
+        // A chunk of 61442 bytes has a 64 KiB page, a smaller one 4 KiB slots.
+        assert_eq!((owner(&handed, 0x1_0000), owner(&handed, 0x1_ffff), owner(&handed, 0x2_0000)), (0, 0, 2));
+        assert_eq!((owner(&handed, 0x4_0fff), owner(&handed, 0x4_1000), owner(&handed, 0x5_0000), owner(&handed, 0x5_1000)), (1, 1, 1, 2));
+        assert_eq!(owner(&handed, 0), 2);
+        // Taken back by any of its bytes.
+        assert_eq!(take_back(&mut handed, 0x4_0800, 0x4_1001), (2, 0x1000 + 0x1_0000));
+        assert_eq!(owner(&handed, 0x4_0000), 2);
+        assert_eq!(take_back(&mut handed, 0x2_0000, 0x4_0000), (0, 0));
     }
 
     #[test]

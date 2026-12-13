@@ -15,12 +15,17 @@
 //! - `fn(manager, map)` at +0x4f8ea40 releases a map, some of whose chunks
 //!   go back without the function above.
 //!
+//! And two of the pager's own entry points say what memory it has handed
+//! out (larp replaces them whole, `StreamPager` in the same table; here they
+//! run as they are): `fn(cmds, map) -> bool` at +0x14c640 gives a map's
+//! chunks their memory, `fn(cmds, map)` at +0x4f8ed40 takes it back.
+//!
 //! Each gets an entry hook (`victory_loader::callhook`) that tells
 //! `victory_gpu::streamed` and lets the title's function run as it is: the
 //! title sees the same registers, flags and stack. The place function's
 //! first instruction reads the window's base relative to itself, so its
 //! thunk runs the same read by the global's address instead. The retail
-//! build only, and nothing is written unless the three entries' bytes are
+//! build only, and nothing is written unless the five entries' bytes are
 //! as expected.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -41,10 +46,19 @@ const RELEASE_MAP_ENTRY: [u8; 7] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53];
 /// The title's globals: window A's base, the windows' size, window B's base.
 const WINDOW_GLOBALS: [usize; 3] = [0x9e1_dac0, 0x9e1_dac8, 0x9e1_dad0];
 
-const PLACES: [(&str, usize, &[u8]); 3] = [
+/// The pager's allocation of a map: `push r14; push rsi; push rdi; push rbx`.
+const PAGER_ALLOC: usize = 0x14_c640;
+const PAGER_ALLOC_ENTRY: [u8; 5] = [0x41, 0x56, 0x56, 0x57, 0x53];
+/// The pager's release of a map: `push r15; push r14; push r13`.
+const PAGER_FREE: usize = 0x4f8_ed40;
+const PAGER_FREE_ENTRY: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+
+const PLACES: [(&str, usize, &[u8]); 5] = [
     ("the place functions' end", PLACED, &PLACED_ENTRY),
     ("the release of one chunk", RELEASE, &RELEASE_ENTRY),
     ("the release of a map", RELEASE_MAP, &RELEASE_MAP_ENTRY),
+    ("the pager's allocation of a map", PAGER_ALLOC, &PAGER_ALLOC_ENTRY),
+    ("the pager's release of a map", PAGER_FREE, &PAGER_FREE_ENTRY),
 ];
 
 /// The image's base once the hooks are placed.
@@ -90,7 +104,45 @@ unsafe extern "C" fn map_releasing(regs: *mut Regs) {
     streamed::map_released(windows(), map);
 }
 
-/// Hooks the three functions if `VICTORY_STREAMED_COUNT=1`, on the retail
+/// The stub the pager's allocation of a map returns to.
+static ALLOC_AFTER: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// The pager's allocations under way on this thread: return address and
+    /// map.
+    static ALLOCATING: std::cell::RefCell<Vec<(u64, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// At the entry of the pager's `fn(cmds, map) -> bool`: its return goes
+/// through the after stub.
+unsafe extern "C" fn pager_allocating(regs: *mut Regs) {
+    // SAFETY: the thunk's saved registers.
+    let regs = unsafe { &mut *regs };
+    ALLOCATING.with(|a| a.borrow_mut().push((regs.ret, regs.rdx as usize)));
+    regs.ret = ALLOC_AFTER.load(Relaxed) as u64;
+}
+
+/// The pager's allocation returned: a map it did not refuse has its memory.
+unsafe extern "C" fn pager_allocated(rax: u64, slot: *mut u64) {
+    let Some((ret, map)) = ALLOCATING.with(|a| a.borrow_mut().pop()) else {
+        std::process::abort();
+    };
+    // SAFETY: the after stub's return-address slot.
+    unsafe { *slot = ret };
+    if rax & 0xff != 0 {
+        streamed::handed_out(windows(), map);
+    }
+}
+
+/// At the entry of the pager's `fn(cmds, map)`, before it takes anything
+/// back.
+unsafe extern "C" fn pager_freeing(regs: *mut Regs) {
+    // SAFETY: the thunk's saved registers.
+    let map = unsafe { (*regs).rdx } as usize;
+    streamed::taken_back(windows(), map);
+}
+
+/// Hooks the five functions if `VICTORY_STREAMED_COUNT=1`, on the retail
 /// build only and when every entry's bytes are as expected (nothing is
 /// written otherwise).
 ///
@@ -130,6 +182,12 @@ pub unsafe fn install_asked(base: usize, size: usize, retail: bool) {
         callhook::hook_entry_as(base + PLACED, &PLACED_ENTRY, &load, placed)
             .and_then(|()| callhook::hook_entry(base + RELEASE, &RELEASE_ENTRY, releasing))
             .and_then(|()| callhook::hook_entry(base + RELEASE_MAP, &RELEASE_MAP_ENTRY, map_releasing))
+            .and_then(|()| callhook::after_stub(pager_allocated, base + PAGER_ALLOC))
+            .and_then(|stub| {
+                ALLOC_AFTER.store(stub, Relaxed);
+                callhook::hook_entry(base + PAGER_ALLOC, &PAGER_ALLOC_ENTRY, pager_allocating)
+            })
+            .and_then(|()| callhook::hook_entry(base + PAGER_FREE, &PAGER_FREE_ENTRY, pager_freeing))
     };
     if let Err(e) = hooked {
         tracing::warn!(error = %e, "streamed chunks: a hook was not placed; the counts of this run are not to be read");
@@ -137,7 +195,8 @@ pub unsafe fn install_asked(base: usize, size: usize, retail: bool) {
     }
     tracing::info!(
         "streamed chunks: counted (VICTORY_STREAMED_COUNT=1; nothing changes in what is copied): hooks at the place \
-         functions' end +{PLACED:#x}, the release of one chunk +{RELEASE:#x} and the release of a map +{RELEASE_MAP:#x}"
+         functions' end +{PLACED:#x}, the release of one chunk +{RELEASE:#x}, the release of a map +{RELEASE_MAP:#x}, the \
+         pager's allocation of a map +{PAGER_ALLOC:#x} and its release of one +{PAGER_FREE:#x}"
     );
 }
 
