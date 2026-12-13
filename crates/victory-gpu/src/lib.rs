@@ -31,6 +31,11 @@ mod compose;
 mod dxc;
 pub mod console;
 mod byheap;
+/// The title's streamed chunks from their placement to their release, for
+/// the counts of `VICTORY_STREAMED_COUNT=1` (issue #138; the hooks are
+/// `victory_hle::streamed_chunks`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod streamed;
 mod wc;
 #[cfg(windows)]
 mod census;

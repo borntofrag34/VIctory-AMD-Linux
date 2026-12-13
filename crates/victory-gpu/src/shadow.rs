@@ -4777,7 +4777,10 @@ impl Shadow {
         let started = crate::clock::Instant::now();
         self.copy(from, to);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+        {
+            crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+            crate::streamed::copied(from, to);
+        }
         to - from
     }
 
@@ -4982,6 +4985,10 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        #[cfg(feature = "diagnostics")]
+        for &(from, to, _) in &runs {
+            crate::streamed::copied(from, to);
+        }
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);

@@ -172,6 +172,20 @@ fn rel32(from_end: usize, to: usize) -> Result<[u8; 4]> {
 /// `entry` is mapped title code that no thread runs yet, and no code jumps
 /// into the middle of the prologue.
 pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Result<()> {
+    // SAFETY: the caller's promise; a position-independent prologue stands
+    // for itself in the thunk.
+    unsafe { hook_entry_as(entry, prologue, prologue, before) }
+}
+
+/// [`hook_entry`] for a prologue that is not position independent: the
+/// thunk runs `instead` in its place, which must do the same from anywhere
+/// (a `mov rax, [rip+x]` given as `mov rax, [its absolute address]`) and
+/// leave the flags and every other register as the prologue does.
+///
+/// # Safety
+/// As [`hook_entry`]; `instead` is code that does what `prologue` does at
+/// `entry`.
+pub unsafe fn hook_entry_as(entry: usize, prologue: &[u8], instead: &[u8], before: Before) -> Result<()> {
     if prologue.len() < 5 {
         bail!(
             "a prologue of {} bytes has no room for a jump",
@@ -185,7 +199,7 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     }
     let thunk = place(
         entry,
-        &before_thunk(before as usize, prologue, entry + prologue.len()),
+        &before_thunk(before as usize, instead, entry + prologue.len()),
     )?;
     let mut jump = vec![0xE9];
     jump.extend(rel32(entry + 5, thunk)?);
@@ -355,6 +369,40 @@ mod tests {
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
         assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    static AS_SEEN: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn note_first(regs: *mut Regs) {
+        // SAFETY: the thunk's saved registers.
+        AS_SEEN.store(unsafe { (*regs).rcx } as usize, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_prologue_that_reads_relative_to_itself_is_hooked_with_the_read_made_absolute() {
+        // mov rax,[rip+9] | add rax,rcx; ret | padding to 16 | the qword read
+        let prologue = [0x48, 0x8B, 0x05, 0x09, 0, 0, 0];
+        let mut code = prologue.to_vec();
+        code.extend([0x48, 0x01, 0xC8, 0xC3]);
+        code.extend([0xCC; 5]);
+        code.extend(0x1122_3344_5566_7788u64.to_le_bytes());
+        let entry = code_page(note_first as *const () as usize, &code);
+        // mov rax, [entry + 16], from anywhere.
+        let mut instead = vec![0x48, 0xA1];
+        instead.extend(((entry + 16) as u64).to_le_bytes());
+        // Wrong bytes: refused, nothing changed.
+        // SAFETY: our page, not running.
+        assert!(unsafe { hook_entry_as(entry, &[0x48, 0x8B, 0x05, 0x0A, 0, 0, 0], &instead, note_first) }.is_err());
+        // SAFETY: as above: refused, so the bytes are as they were.
+        assert_eq!(unsafe { std::slice::from_raw_parts(entry as *const u8, 7) }, &prologue);
+        // SAFETY: our page, not running.
+        unsafe { hook_entry_as(entry, &prologue, &instead, note_first) }.unwrap();
+        // SAFETY: our executable page with that one-argument Win64 routine.
+        let f: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(entry) };
+        assert_eq!(f(5), 0x1122_3344_5566_778D);
+        assert_eq!(AS_SEEN.load(Ordering::Relaxed), 5);
+        assert_eq!(f(0x10), 0x1122_3344_5566_7798);
+        assert_eq!(AS_SEEN.load(Ordering::Relaxed), 0x10);
     }
 
     #[test]

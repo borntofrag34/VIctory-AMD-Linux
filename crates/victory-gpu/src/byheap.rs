@@ -11,7 +11,8 @@
 //! statements about that memory could take away at most.
 //!
 //! Diagnostics builds count with `VICTORY_BY_RESERVATION=1` (off by
-//! default: nothing is counted and no line is written). Nothing here changes
+//! default: nothing is counted and no line is written; the count of the
+//! streamed chunks, `crate::streamed`, turns it on too). Nothing here changes
 //! what is copied or asked; release builds keep only the table of
 //! reservations.
 
@@ -102,17 +103,25 @@ pub(crate) enum What {
 }
 
 #[cfg(feature = "diagnostics")]
-const WHATS: usize = 19;
+pub(crate) const WHATS: usize = 19;
 
 #[cfg(feature = "diagnostics")]
 static COUNT: [[AtomicU64; WHATS]; SLOTS] = [const { [const { AtomicU64::new(0) }; WHATS] }; SLOTS];
 
-/// `VICTORY_BY_RESERVATION`: `1` counts and writes the lines.
+/// `VICTORY_BY_RESERVATION`: `1` counts and writes the lines (as does the
+/// count of the streamed chunks, which is these counts for the physical
+/// pages' two windows told apart further).
 #[cfg(feature = "diagnostics")]
 #[inline]
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_BY_RESERVATION").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        #[cfg(windows)]
+        if crate::streamed::on() {
+            return true;
+        }
+        std::env::var("VICTORY_BY_RESERVATION").is_ok_and(|v| v.trim() == "1")
+    })
 }
 
 /// `n` more of `what`, for title memory at `at`.
@@ -123,6 +132,8 @@ pub(crate) fn count(what: What, at: usize, n: u64) {
         return;
     }
     COUNT[slot(at)][what as usize].fetch_add(n, Relaxed);
+    #[cfg(windows)]
+    crate::streamed::count(what, at, n);
 }
 
 /// With the frame lines: a line per reservation that had anything, per
@@ -132,6 +143,8 @@ pub(crate) fn lines(frames: f64) {
     if !on() {
         return;
     }
+    #[cfg(windows)]
+    crate::streamed::lines(frames);
     let used = (USED.load(Relaxed) as usize).min(SLOTS);
     for i in 0..used {
         let c: [f64; WHATS] = std::array::from_fn(|w| COUNT[i][w].swap(0, Relaxed) as f64 / frames.max(1.0));

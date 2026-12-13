@@ -302,7 +302,12 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   From larp's `crates/larp-gpu/src/regions.rs`: the title's reservations told apart by their
   `XMemVirtualAlloc` arguments (the write-combined heap, the alias pool, the physical pages' two
   windows), which name the counts by reservation of diagnostics builds
-  (`VICTORY_BY_RESERVATION=1`, off; issue #138).
+  (`VICTORY_BY_RESERVATION=1`, off; issue #138). From its `crates/larp-gpu/src/streamed.rs` and
+  the detours of `apps/larp/src/hooks.rs`: the three functions of the title that say when a
+  streamed resource's chunks are placed and released, the resource map's layout and the globals
+  of the pager's two windows, hooked here to count how much of the write detection's and the
+  refreshes' work falls in placed chunks (`VICTORY_STREAMED_COUNT=1`, diagnostics builds, off;
+  nothing changes in what is copied).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.
