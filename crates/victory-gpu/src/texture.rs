@@ -1654,6 +1654,13 @@ impl Staging {
         let started = crate::clock::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::byheap::{What, count};
+            count(What::Textures, self.memory as usize, 1);
+            count(What::TextureNs, self.memory as usize, started.elapsed().as_nanos() as u64);
+            count(What::TextureBytes, self.memory as usize, read as u64);
+        }
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);

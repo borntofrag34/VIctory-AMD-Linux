@@ -111,6 +111,7 @@ pub extern "system" fn XMemVirtualAlloc(
         },
     };
     let asked = protect;
+    let asked_kind = kind;
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
         p => p,
@@ -217,6 +218,10 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    // Diagnostics by reservation (issue #138): those at an address of ours.
+    if constrained && !at.is_null() {
+        victory_gpu::title_reservation(at as usize, size, asked_kind, flags, asked);
+    }
     at
 }
 
