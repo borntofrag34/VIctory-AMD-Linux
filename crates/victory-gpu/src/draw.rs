@@ -2404,7 +2404,11 @@ impl State {
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
                             Some(gpu) => self.set_root_srv(list, compute, param, gpu),
-                            None => once!("a shader picks buffers from a view heap that is not set"),
+                            None => {
+                                once!("a shader picks buffers from a view heap that is not set");
+                                #[cfg(feature = "diagnostics")]
+                                crate::rootgap::count(crate::rootgap::Gap::StridesNoHeap, slot, &stage.shader.hash);
+                            }
                         }
                         continue;
                     }
@@ -2431,6 +2435,10 @@ impl State {
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
+                        #[cfg(feature = "diagnostics")]
+                        if !srv {
+                            crate::rootgap::count(crate::rootgap::Gap::CbvUnset, slot, &stage.shader.hash);
+                        }
                         // A table left unset is undefined: a null view.
                         if tabled && !self.root_srv_table(list, None, param, compute, false) {
                             return false;
@@ -2450,6 +2458,10 @@ impl State {
                         continue;
                     }
                     let Some(mut gpu) = root_view(list, address, srv) else {
+                        #[cfg(feature = "diagnostics")]
+                        if !srv {
+                            crate::rootgap::count(crate::rootgap::Gap::CbvNoCopy, slot, &stage.shader.hash);
+                        }
                         continue;
                     };
                     if biased {

@@ -12442,6 +12442,8 @@ impl Meter {
                     );
                 }
                 crate::wc::log(wc_sample);
+                #[cfg(feature = "diagnostics")]
+                tracing::info!("{}", crate::rootgap::line());
                 crate::census::log();
                 tracing::info!(
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
