@@ -63,8 +63,16 @@ pub mod structure;
 /// table named (ReTerryDavis/ReVIctory PR #496; `VICTORY_RQ_GETTERS=0`: 187, in
 /// the shader cache's key when off): 6 of the 64 lifted programs change (216
 /// reads), nothing else, 195 refused as before (counted on 0x4c00_000d; 0x4c00_000f
-/// was this change without issue #68's, never merged).)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_0012;
+/// was this change without issue #68's, never merged);
+/// 0x4c00_0013 (issue #151):
+/// `VICTORY_MESH_EXACT` (Revive PR #138, from larp-amd 5414ec2a), on, in the
+/// shader cache's key when not: mesh programs give the host their own counts,
+/// all 8,765 of the archive (`verify`: 0 shape mismatches); they alone change,
+/// the 16,929 others and the 195 refusals stay; with `=0` all 25,694
+/// translations are as before (counted on 0x4c00_000d; 0x4c00_0010 was this change
+/// without issue #68's, never merged); 0x4c00_0014: the two together
+/// (0x4c00_0012 and 0x4c00_0013 each without the other, on their branches).)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_0014;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

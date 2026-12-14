@@ -37,6 +37,13 @@ mod rayquery;
 #[path = "halves.rs"]
 mod halves;
 
+/// A mesh program's own counts (`VICTORY_MESH_EXACT`, [`super::meshexact`]), a child module
+/// likewise.
+#[path = "meshcounts.rs"]
+mod meshcounts;
+pub(super) use meshcounts::settled as mesh_settled;
+use super::meshexact::MeshExact;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -75,6 +82,10 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// Mesh (`VICTORY_MESH_EXACT` not off): `exact`, or why the program keeps the maxima.
+    pub mesh_class: Option<&'static str>,
+    /// Mesh (`VICTORY_MESH_EXACT=verify`): what is compared with the exact form.
+    pub mesh_shape: Option<super::meshexact::Shape>,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -391,6 +402,20 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Mesh (`VICTORY_MESH_EXACT`): the mode of this lowering.
+    mesh_mode: MeshExact,
+    /// Mesh: where the program's own counts are ([`super::meshexact::plan`]), while it holds.
+    mesh_plan: Option<super::meshexact::Plan>,
+    /// Mesh: `exact`, or why no plan held, for the translation's tally.
+    mesh_class: Option<&'static str>,
+    /// Mesh: the counts given to `setMeshOutputCounts` at the plan's block exit (on).
+    mesh_counts_set: Option<(V, V)>,
+    /// Mesh: the DXIL block of the count call.
+    mesh_call: Option<usize>,
+    /// Mesh: the DXIL blocks of the output and index writes.
+    mesh_writes: Vec<usize>,
+    /// Mesh: the count calls and writes made, for verify.
+    mesh_shape: super::meshexact::Shape,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
     /// branch lies between the entry and the block, or the program has a
     /// loop a lane can be cut out of): the barrier there keeps its fences
@@ -2125,7 +2150,19 @@ impl<'a> Lower<'a> {
             HashSet::new()
         };
         let mut no_barrier = HashSet::new();
+        let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
         if let StageIo::Ms(ms) = &x.native.io {
+            mesh_mode = super::mesh_exact();
+            if mesh_mode != MeshExact::Off {
+                let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
+                match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
+                    Ok(plan) => {
+                        mesh_plan = Some(plan);
+                        mesh_class = Some("exact");
+                    }
+                    Err(why) => mesh_class = Some(why),
+                }
+            }
             s.prims = x.prims.clone();
             // The group in whole console waves: a wave64 program sets all
             // its lanes on (`s_mov_b64 exec, -1`) and newer compilers give
@@ -2272,6 +2309,13 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             no_barrier,
+            mesh_mode,
+            mesh_plan,
+            mesh_class,
+            mesh_counts_set: None,
+            mesh_call: None,
+            mesh_writes: Vec::new(),
+            mesh_shape: super::meshexact::Shape::default(),
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -3018,6 +3062,9 @@ impl<'a> Lower<'a> {
                 }
                 i += 1;
             }
+            if self.mesh_plan.is_some_and(|plan| plan.block == b) {
+                self.mesh_counts_at().map_err(|w| unsupported(0, w))?;
+            }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
@@ -3035,6 +3082,7 @@ impl<'a> Lower<'a> {
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        let mesh_shape = self.mesh_shape_now();
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -3050,6 +3098,8 @@ impl<'a> Lower<'a> {
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
+            mesh_class: self.mesh_class,
+            mesh_shape,
         })
     }
 
@@ -5584,8 +5634,10 @@ impl<'a> Lower<'a> {
     // shortcut: the counts are the declared maxima and each lane first culls
     // its primitive (all indices 0, zero area), so primitives past the
     // program's count are culled and vertices past it unused; this costs
-    // the host the unused vertex and primitive slots. Pass the program's own
-    // counts if that shows in frame time.
+    // the host the unused vertex and primitive slots. With
+    // `VICTORY_MESH_EXACT` on (`super::meshexact`), a program whose request
+    // has a plan gives the host its own counts instead, at the block that
+    // makes them (`Self::mesh_counts_at`).
     fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {
@@ -5615,6 +5667,11 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
+        // `VICTORY_MESH_EXACT` on with a plan: the call and the culls go at the
+        // plan's block exit, with the program's own counts (`mesh_counts_at`).
+        if self.mesh_exact_live() {
+            return Ok(());
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -5623,6 +5680,18 @@ impl<'a> Lower<'a> {
         );
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.mesh_counted(e);
+        self.mesh_pre_cull(mesh, p, false);
+        Ok(())
+    }
+
+    /// Mesh: the culls of every primitive of the declared count before any
+    /// lane exports its own, in the current block; under `index < p` where
+    /// lanes reach past `p` (with `always`, everywhere: `p` is then the
+    /// program's own count).
+    fn mesh_pre_cull(&mut self, mesh: super::shader::Mesh, p: V, always: bool) {
+        let threads = self.s.threads.expect("mesh")[0];
+        let void = self.s.t.void;
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -5638,7 +5707,7 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
+            let guard = (always || (pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             self.s.op(
@@ -5649,9 +5718,9 @@ impl<'a> Lower<'a> {
                 169,
                 &[index, z, z, z],
             );
+            self.mesh_wrote(2);
             self.end_guarded(at, &[]);
         }
-        Ok(())
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -14005,6 +14074,8 @@ impl<'a> Lower<'a> {
             } else {
                 guard
             };
+            // `VICTORY_MESH_EXACT` on: and below the program's own count.
+            let mesh_guard = self.mesh_within_count(mesh_guard, flat, primitive);
             self.begin_guarded(mesh_guard)
         } else {
             None
@@ -14069,6 +14140,9 @@ impl<'a> Lower<'a> {
                 opcode,
                 &args,
             );
+            if mesh {
+                self.mesh_wrote(u8::from(primitive));
+            }
         }
         self.end_guarded(at, &[]);
         Ok(())
@@ -14098,6 +14172,8 @@ impl<'a> Lower<'a> {
         } else {
             guard
         };
+        // `VICTORY_MESH_EXACT` on: and below the program's own primitive count.
+        let guard = self.mesh_within_count(guard, flat, true);
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -14121,6 +14197,8 @@ impl<'a> Lower<'a> {
             }
             *slot = i;
         }
+        // `VICTORY_MESH_EXACT` on: one naming a vertex at or past the program's own count too.
+        let culled = self.mesh_check_primitive(culled, indices);
         let mut args = vec![flat];
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
@@ -14128,6 +14206,7 @@ impl<'a> Lower<'a> {
         let void = self.s.t.void;
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        self.mesh_wrote(2);
         self.end_guarded(at, &[]);
         Ok(())
     }

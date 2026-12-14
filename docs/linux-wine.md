@@ -4006,6 +4006,65 @@ the frame after. Sums over frames are exact. Not measured in game yet: the serie
 "VICTORY_DRAW_COUNTS_PER_LIST=0" ""` (boat save, pool and cafe, ray tracing on), expected neutral
 or a small gain in the list threads' time per call.
 
+## Mesh programs' own output counts (`VICTORY_MESH_EXACT`, on; issue #151 point 1)
+
+A console mesh program asks for its outputs with one allocation request (`s_sendmsg` 9,
+`GS_ALLOC_REQ`, `m0 = vertices | primitives << 12`), sent by one lane in a branch of its own.
+DXIL wants one `setMeshOutputCounts` that dominates every output write, with the same values in
+every thread, so the translation gave the host the declared maxima at the entry and culled every
+primitive first (`mesh_prologue`): the host was promised every vertex and primitive slot of the
+declaration, used or not. Now `crates/victory-shader/src/emit/meshexact.rs` finds a plan for each
+mesh program: the one request, its `m0` an `s_or_b32` of the vertex count and of the primitive
+count shifted by 12 (through `s_mov_b32` copies), both made outside the request's block; the call
+goes at the exit of the request block's immediate dominator D, which must hold no export, stand
+between the entry and every export and every end of the program (every lane runs it), and not be
+in a loop. `emit/meshcounts.rs` makes there `setMeshOutputCounts(min(v, max v), min(p, max p))`
+(both 0 when either is 0), culls the primitives below that count first, and bounds the vertex,
+primitive and index writes by the same counts (a lane at or past them writes nothing; a primitive
+naming a vertex at or past the vertex count is culled). A program without a plan keeps the
+maxima, counted by reason.
+
+Ported by hand from VictoryX-dev/Revive PR #138 (`70b5a4b`, Szabolcs05, merged 2026-12-13), itself
+from iceboerg00/larp-amd 4.7 `5414ec2a` (`crates/larp-shader/src/emit/meshexact.rs` and
+`meshcounts.rs`, `LARP_MESH_EXACT`; the same files up to larp-amd 4.7.3, `3b762b79`). Revive's other
+half (`v_interp_p2_f16`'s high half) has been ours since b9c18b0685. Not taken: larp-amd's report
+buffer (per-group counts written by the card, its `report` mode and verify's card-side counters,
+which need a host buffer and a reader). Not taken either: larp's own form (`MeshAllocPlan`, larp
+`eba0bf25`, in the main #148 compares with). It hoists a cone of up to 16 operations to the
+earliest place every lane runs, broadcasts the counts through LDS when it cannot prove them
+uniform, leaves the first culls out when every primitive is proven written and returns early from
+empty groups. It is part of a 3,982-line change of larp's lowering and leans on other parts of it,
+while Revive's form sits on the same lowering as ours and finds a plan for every mesh program of
+the archive (below). Only its rule for empty groups (`(0, p)` or `(v, 0)` made `(0, 0)`) was taken.
+
+**Switch.** `VICTORY_MESH_EXACT`, read once, in the shader cache's key when not on: unset, `1` or
+`on`: the programs' own counts; `0` or `off`: the maxima, as before; `verify`: the maxima stay, and
+each mesh program is lowered a second time with its own counts and the two forms compared (the
+same outputs, maxima, wave size and numbers of vertex, primitive and index writes, one count call,
+and the exact form's call dominating every output write in the host's blocks), with one line a
+program on stderr (`MESH-EXACT-OK`, `MESH-EXACT-MISMATCH` and how, `MESH-EXACT-NOPLAN` and why).
+`victory shaders` and `victory translate` print the tally (`mesh exact (VICTORY_MESH_EXACT=...)`).
+
+**Archive** (`shaders.rpf`, `victory.exe shaders`, `VICTORY_HWRT=1`, test prefix, diag builds of
+the branch before the version bump, 2026-12-14): base 25,694 translated, 195 refused (all "a
+container without a vertex, pixel, compute or mesh program"), 405 traversal loops lifted. On: the
+same 25,694 and 195; 8,765 came out different, all of them mesh programs (every mesh program of
+the archive: 8,765 of 8,765 with a plan); the 16,929 others (12,056 pixel, 2,191 vertex, 2,682
+compute) are the same byte for byte. `verify`: 8,765 forms compared, 0 shape mismatches, 0
+programs without a plan, its translations the base's byte for byte. `=0`: all 25,694 translations
+the base's byte for byte. DXC's validator (`dxv`, Linux build) on the 8,765 mesh programs, both
+forms: 8,694 validate, and the same 71 fail the same way in both ("vertex plus primitive output
+size is greater than 32768", the maxima past D3D12's 32 KiB that `mesh_prologue` keeps emitting);
+no error new with the exact form. `TRANSLATOR_VERSION` is `0x4c00_0013` (`0x4c00_0010` before issue #68's change was merged under it); merged with issue #150's change under `0x4c00_0014`.
+
+Not measured in game yet. The series: `cd ~/.local/share/victory-watch && wc/turns.sh mex 3
+~/Code/VIctory-7900XTX-v151m "VICTORY_MESH_EXACT=0" ""` (boat save, pool and café, ray tracing
+on, filmed), with the film for the eye (foliage and anything mesh programs draw: a wrong count
+drops triangles) and the card's time on mesh pipeline `b7a81f5b96f4ca93` (0.29 ms a frame here
+against 0.16 in larp, #148). Not checked: whether the counts are the same in every wave of a group
+of several waves (the HLSL rule makes them so; in the program read, they come from a header the
+group id picks; larp-amd's card-side check, not taken, looked within one wave only).
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
@@ -5134,7 +5193,7 @@ swapped, the four matrix getters pinned by a test (`the_matrix_getters_have_dxil
 hit's object-to-world rows chosen in one place (`obj_to_world_op`, tested both ways). The whole table (35 ops) was
 checked against what the Linux `dxc` 1.9.2609 emits for a `cs_6_5` program that calls every getter it names: the
 other 33 numbers, and every op's name and signature, match. `VICTORY_RQ_GETTERS=0` reads the committed rows with 187
-as before (read once; in the shader cache's key when off, with `VICTORY_HWRT` on). `TRANSLATOR_VERSION` 0x4c00_0012 (0x4c00_000f before issue #68's change was merged under it).
+as before (read once; in the shader cache's key when off, with `VICTORY_HWRT` on). `TRANSLATOR_VERSION` 0x4c00_0012 (0x4c00_000f before issue #68's change was merged under it); merged with issue #151's exact mesh counts under 0x4c00_0014.
 
 **Count** (whole archive, `VICTORY_HWRT=1`, before the version was raised, over the base build's cache): 25,694
 translated and 195 refused (the same, all "a container without a vertex, pixel, compute or mesh program"), 405

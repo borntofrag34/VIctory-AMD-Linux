@@ -92,6 +92,7 @@ mod intersect_tests;
 pub mod host;
 pub mod leads;
 mod lower;
+mod meshexact;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -120,6 +121,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
+pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -1087,7 +1089,7 @@ fn emit_program(
         _ => 0,
     };
     let early_depth = early_depth_program(c, native, &outputs);
-    let l = lower::lower(&lower::Parts {
+    let parts = lower::Parts {
         native,
         p,
         st,
@@ -1098,7 +1100,10 @@ fn emit_program(
         prims,
         mesh_stride,
         early_depth,
-    })?;
+    };
+    let l = lower::lower(&parts)?;
+    // `VICTORY_MESH_EXACT`: a mesh program counted by class (and compared in verify).
+    lower::mesh_settled(&parts, &l, c.bytes);
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
