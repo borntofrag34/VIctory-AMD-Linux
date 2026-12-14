@@ -1123,3 +1123,28 @@ words (their bias stored in the shader cache) and do not go through this; their 
 bias (bits 14-19 of word 2) is still left out. To judge: the same save and settings with and
 without `VICTORY_SECONDARY_BIAS=1`, at the prison and on the shores, by eye (texture sharpness),
 with the log's bias pairs at hand.
+
+## Issue #68's translator leads counted over the archive (`VICTORY_SHADER_LEADS=1`, off; 2026-12-14)
+
+Six translator fixes from other trees waited in issue #68, each behind a count of the programs
+it would change. With `VICTORY_SHADER_LEADS=1` a translation notes which of the kept cases its
+program meets, once a program however often its stages run; nothing in what is translated
+changes. The switch is not part of the shader cache's key, so the count runs over an empty
+cache or one another build made (whose entries `victory shaders` translates again; a cache of
+the same build serves them untranslated). `victory shaders` prints after its own count one line
+a case, `  <programs>  programs #68.<tag> <case>  (e.g. <hash>)`, zeros included, and the first
+time a program meets a case `SHADER-LEAD <tag> <hash>` on stderr:
+
+| tag | case |
+|---|---|
+| 5a | a compute program without `s_barrier` where a numeric SGPR set by a straight-line arm under `s_cbranch_execz` is read by a vector instruction after EXEC is restored |
+| 6a | `norm_quotient` (UNORM and SNORM codes of 2 to 16 bits) |
+
+Counted over `shaders.rpf` (`count.sh`, `VICTORY_PORT_CBV=1`, 2026-12-14): 5a 1 program
+(`e6ac855a4cddb16d`), 6a 9,764 (`ec396a1835040cda`); 195 refusals with the counters as without,
+and no translation changed by them. Leads 1 to 4 were counted at 0 programs over the archive
+(1: `widen` taking a branch wave-wide around an `s_barrier` in a group of several console waves,
+larp #5980; 2: blocks the entry does not reach left by `ir::build`, `thread_edges` and the
+second forms, xmem bf0cb2a7; 3: inline floats in 64-bit operands and in 16-bit integer
+operations, xmem #1072 and #1088; 4: `image_sample_d` with A16 and `_g16` samples, xmem #1102),
+and were not ported, by #68's rule (a count of 0 is noted and the lead stops there).

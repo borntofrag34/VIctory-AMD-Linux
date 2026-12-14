@@ -90,6 +90,7 @@ mod diff_tests;
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
+pub mod leads;
 mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
@@ -522,6 +523,7 @@ pub struct UserData {
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let _program = leads::program(container);
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -623,6 +625,71 @@ pub fn emit_with_retries(
     }
 }
 
+/// Whether `p` has a group barrier (`s_barrier`).
+fn has_barrier(p: &ir::Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+}
+
+/// The blocks closed by an `s_cbranch_execz` over a straight-line arm that sets a numeric
+/// scalar (not a lane mask) which a vector instruction reads after the join restores EXEC.
+/// On the console that scalar code runs for the whole wave as soon as one lane enters; taken
+/// lane by lane, a lane that did not enter keeps the old value. (xmem PR #1115, from larp
+/// #4114: `scalar_execz_splits`; its leaving out programs with `s_barrier` is the caller's,
+/// [`has_barrier`].)
+fn scalar_execz_arms(p: &ir::Program, st: &structure::Structured) -> Vec<usize> {
+    use crate::gfx10::{Fields, Operand};
+    use crate::ir::{EXEC, Exit, Reg};
+    p.blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(guard, block)| {
+            let Exit::Branch { taken, not_taken } = block.exit else {
+                return None;
+            };
+            if !block.insts.last().is_some_and(|inst| inst.name() == "s_cbranch_execz")
+                || st.wave_any.get(guard).copied().flatten().is_none()
+            {
+                return None;
+            }
+            let arm = &p.blocks[not_taken];
+            if arm.preds != [guard] || arm.exit != Exit::Jump(taken) {
+                return None;
+            }
+            let join = &p.blocks[taken];
+            let edge = join.preds.iter().position(|&pred| pred == not_taken)?;
+            let restore = join.insts.first()?;
+            if !matches!(restore.name(), "s_mov_b32" | "s_mov_b64" | "s_or_b32" | "s_or_b64")
+                || restore.write(Reg::S(EXEC)).is_none()
+            {
+                return None;
+            }
+            join.phis
+                .iter()
+                .any(|phi| {
+                    let Reg::S(reg @ 0..=105) = phi.reg else {
+                        return false;
+                    };
+                    !st.masks.contains_key(&phi.value)
+                        && !st.highs.contains_key(&phi.value)
+                        && arm.insts.iter().any(|inst| {
+                            matches!(inst.fields, Fields::Sop { .. }) && inst.write(phi.reg) == Some(phi.args[edge])
+                        })
+                        && join.insts[1..].iter().any(|inst| {
+                            let Fields::Valu(valu) = &inst.fields else {
+                                return false;
+                            };
+                            inst.read(phi.reg) == Some(phi.value)
+                                && valu
+                                    .src
+                                    .iter()
+                                    .any(|operand| matches!(operand, Operand::Scalar { code, .. } if *code == reg))
+                        })
+                })
+                .then_some(guard)
+        })
+        .collect()
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -634,6 +701,9 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    if native.stage == HwStage::Cs && leads::enabled() && !has_barrier(p) && !scalar_execz_arms(p, st).is_empty() {
+        leads::hit(leads::Lead::ExeczScalar);
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
