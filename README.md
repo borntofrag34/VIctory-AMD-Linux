@@ -9,7 +9,28 @@ turns it off; about 10 fps on the card below, see "Known limits").
 **This repository contains no game files, code or assets.** You need your own copy of the
 game. It is not affiliated with or endorsed by the game's developer or publisher.
 
-## Performance (2026-12-09)
+## Performance with ray tracing on (2026-12-14)
+
+The same PC as below, as the script launches it today: ray tracing on, 1920x1080 drawn at
+1129x635 with FSR 3.1.6, the frame limit lifted, the patched RADV, the title's async compute
+off. Our boat save from the café cutscene to the pool, each run cut at 165 s (the boat's
+cutscene after it is not in these runs), filmed; the mean of six runs of `linux-wine` at
+1f46e28f04, on which the 0.3.2 release's last changes were measured (runs dpl1-on to dpl3-on,
+pgh1-on, fpr1-on, rcz1-on, 2026-12-14 evening):
+
+| Scene | Average | p90 low |
+|---|---|---|
+| Café and police cutscene | **62 fps** | 52 |
+| Lucia's interview (cutscene) | **88 fps** | 74 |
+| The pool (a crowded outdoor shot) | **41 fps** | 30 |
+| The slowest 8 s of the run (at the pool) | **40 fps** | 29 |
+
+With ray tracing on, the pool was at 32 fps on the morning of 2026-12-14 (before the pager's
+arena, 0.3.0) and the café at 56, the interview at 84 on 2026-12-11 (one run each). The changes
+of 0.3.2 measured against it by turns read within 1 fps either way (see the release's
+notes). 32 runs that evening: no crash, no card line.
+
+## Performance with ray tracing off (2026-12-09)
 
 One PC: Radeon RX 7900 GRE 16 GB, Ryzen 9 9900X, 46 GB RAM, CachyOS (kernel 7.3.7), Mesa
 26.3.1, Proton Experimental. Series X profile, ray tracing off (`VICTORY_HWRT=0` today), from `scripts/play-1080p.sh`
@@ -128,7 +149,8 @@ played through its opening on 2026-11-28 ([docs/playability.md](docs/playability
 
 Played from Lucia's prison prologue into Jason's first mission on the boat, and in free roam
 from a shared save (walking, driving). No crash and no card reset in the 69 measured runs of
-2026-12-07; one launch hung the card on 2026-11-26, cause not found.
+2026-12-07, nor in the 32 runs of the 2026-12-14 evening's series (ray tracing on); one launch
+hung the card on 2026-11-26, cause not found.
 
 Known to be wrong (the issues of this repository have the detail):
 
@@ -219,6 +241,10 @@ Windows: [docs/windows.md](docs/windows.md) (figures of 2026-11-26, not taken ag
 - Under Wine: the title's pages shown with the host's `mmap`, its graphics pages as one
   mapping for amdgpu, compute passes that wait for their pipeline.
 - A frame can be recorded and replayed with per-pass times.
+- The title's resource maps come from an arena of our own pages with larp's allocator, not from
+  page mappings (0.3.0), and its own async compute is off (0.3.2).
+- Mesh programs give the card their own vertex and primitive counts, read from their
+  allocation request, in place of the declared maxima (0.3.2).
 
 ## Credits
 
