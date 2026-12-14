@@ -4956,6 +4956,26 @@ barriers held their host textures until the list's reset (after larpcity/larp#40
 would free) never fired at the boat save (runs 1461 and 1464); cost about -0.7 fps (café 71.9 / 72.2 on,
 72.7 / 72.8 off; all scenes 78.0 / 78.3 on, 78.7 / 79.2 off). Not merged.
 
+### Root views left unbound, counted (issue #135, veille of 2026-12-14; diagnostics builds; not measured in game yet)
+
+gamingwithhomie/larp c0c3d19b (larp #6324) and ka1qux/clancy-larp 05231d08 bind a 64 KiB buffer of zeros
+to a root CBV the title did not set or that has no host copy behind it, and give a shader that picks buffers
+by index a stride table of zeros when no view heap is set. Ours leaves those root parameters as they were
+(undefined: old contents or a fault); the `once!` warnings for the first and third case never show in the
+recent logs, and the second case had no line at all. Before porting the zeros, diagnostics builds count the
+three cases (`crates/victory-gpu/src/rootgap.rs`, counted in `State::bind` in `draw.rs` only in the branches
+where a view is left unbound, relaxed atomics; root SRVs are not counted; the third case also counts a view
+heap whose host heap has no stride table, as `heap_buffers` does not tell them apart). Every 5 s the frame report prints:
+
+    root views left unbound, since the start: <n> root CBVs the title did not set (first: slot <s>, <program>), <n> root CBVs without a host copy, <n> stride tables without a view heap (issue #135)
+
+The series to read it: the boat save with ray tracing on,
+`cd ~/.local/share/victory-watch && wc/turns.sh rcz 1 ~/Code/VIctory-7900XTX-v135z "" ""` (the last such line of
+`~/Games/victory-logs/rcz1-off.log` and `rcz1-on.log`), then the car park of Gapfels' save,
+`cd ~/.local/share/victory-watch/hwrt && OURS=~/Code/VIctory-7900XTX-v135z ./turns-batch.sh rczp park 1 "on:ours:"`
+(`~/Games/victory-logs/rczp1-on.log`). If all three stay at 0 the zeros are not ported; if one moves, a later
+switch binds the zeros (on, `=0` as before).
+
 ### The title's render phases timed, and port-gellhorn's heavy-phase-first order (`VICTORY_PHASE_TIMES`, off; `VICTORY_PHASE_ORDER`, on; issue #143, runs 1465-1475, 2026-12-11)
 
 **`VICTORY_PHASE_TIMES=1` (diagnostic, off).** An entry hook on `frame_render_phase_invoke` (+0x43c3890, bytes

@@ -31,6 +31,8 @@ mod compose;
 mod dxc;
 pub mod console;
 mod byheap;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod rootgap;
 /// The title's streamed chunks from their placement to their release: a
 /// root view's refresh ends with the chunk it starts in
 /// (`VICTORY_ROOT_VIEW_CHUNK`, on), and diagnostics builds count the write
