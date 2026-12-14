@@ -376,6 +376,9 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    if let Some(line) = victory_shader::emit::mesh_exact_summary() {
+        println!("{line}");
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
@@ -488,6 +491,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
     for (what, n, hash) in emit::leads::counts() {
         let example = if hash.is_empty() { String::new() } else { format!("  (e.g. {hash})") };
         println!("  {n:>5}  programs {what}{example}");
+    }
+    if let Some(line) = victory_shader::emit::mesh_exact_summary() {
+        println!("{line}");
     }
     println!("{scan}");
     Ok(())

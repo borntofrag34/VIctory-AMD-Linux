@@ -57,8 +57,14 @@ pub mod structure;
 /// guard; nothing changes without the switch; 0x4c00_000e (issue #68): skips over a
 /// numeric scalar read after their join taken wave-wide in programs without a group barrier
 /// (xmem #1115, 1 program), normalized codes' quotient by `fma(f, hi, f * lo)`
-/// (`VICTORY_NORM_SPLIT`, larp #5515, 9,764 programs).)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_000e;
+/// (`VICTORY_NORM_SPLIT`, larp #5515, 9,764 programs); 0x4c00_0013 (issue #151):
+/// `VICTORY_MESH_EXACT` (Revive PR #138, from larp-amd 5414ec2a), on, in the
+/// shader cache's key when not: mesh programs give the host their own counts,
+/// all 8,765 of the archive (`verify`: 0 shape mismatches); they alone change,
+/// the 16,929 others and the 195 refusals stay; with `=0` all 25,694
+/// translations are as before (counted on 0x4c00_000d; 0x4c00_0010 was this change
+/// without issue #68's, never merged).)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_0013;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

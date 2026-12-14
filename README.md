@@ -355,6 +355,13 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   objects with arrays by thread made longer, async compute off
   (`VICTORY_RECORDING_THREADS`, the title's five unless set; issue #148); the `auto` count by logical processors after
   [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) 5f7d73b9.
+  From larp-amd 4.7's `crates/larp-shader/src/emit/meshexact.rs` and `meshcounts.rs` (5414ec2a,
+  `LARP_MESH_EXACT`), through VictoryX-dev/Revive's port of them: a mesh program's own vertex and
+  primitive counts, read from its allocation request, given to the host in place of the declared
+  maxima (`VICTORY_MESH_EXACT`, on; `=0`: the maxima; issue #151).
+- **[VictoryX-dev/Revive](https://github.com/VictoryX-dev/Revive)** (Szabolcs05): the port of
+  larp-amd's exact mesh output counts ours follows, without larp-amd's report buffer (PR #138,
+  70b5a4b).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.

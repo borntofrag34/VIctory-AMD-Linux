@@ -504,6 +504,11 @@ impl Module {
         self.blocks[block].term = Some(t);
     }
 
+    /// Each block's successors so far (`VICTORY_MESH_EXACT=verify`'s test of dominance).
+    pub fn block_successors(&self) -> Vec<Vec<usize>> {
+        self.blocks.iter().map(|b| successors(b.term).to_vec()).collect()
+    }
+
     /// Whether the module declares a read of another lane's value
     /// (`WaveReadLaneAt`, `QuadReadLaneAt`).
     pub fn reads_lanes(&self) -> bool {

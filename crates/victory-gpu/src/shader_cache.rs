@@ -162,6 +162,13 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::kill_continue() {
             bytes.extend_from_slice(b"VICTORY_KILL_CONTINUE=1\0");
         }
+        // Mesh programs' own counts (`VICTORY_MESH_EXACT`, on): only when not on, so
+        // that `=0` and `verify` are sets of their own.
+        let mesh_exact = victory_shader::emit::mesh_exact_setting().0;
+        if mesh_exact != victory_shader::emit::MeshExact::Live {
+            let set = format!("VICTORY_MESH_EXACT={}\0", mesh_exact.name());
+            bytes.extend_from_slice(set.as_bytes());
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
