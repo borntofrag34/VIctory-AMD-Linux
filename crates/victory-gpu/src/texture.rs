@@ -115,6 +115,11 @@ struct Last {
     /// Frames between a guarded texture's turns once its turns found
     /// nothing ([`idle_backoff`]); 0: the period ([`hash_every`]).
     idle_every: u64,
+    /// With `crate::streamed::finals_on`: the generation of the final placed
+    /// chunk that holds the whole texture, when the staging was last made
+    /// from all of its bytes; until the chunk is final no more or placed
+    /// again, the texture is passed over with nothing asked or hashed.
+    final_generation: Option<u64>,
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -1684,6 +1689,14 @@ impl Staging {
         if alone && last.hash.is_some() {
             return 0;
         }
+        // A texture in a final placed chunk (`VICTORY_FINAL_CHUNKS`): its
+        // bytes are the chunk's, which the title said it will not write and
+        // no write of ours went into; read once per generation.
+        let fin = crate::streamed::final_generation(start, size);
+        if fin.is_some() && last.final_generation == fin {
+            crate::streamed::texture_passed(size);
+            return 0;
+        }
         if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
@@ -1699,6 +1712,7 @@ impl Staging {
             });
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
+            last.final_generation = fin;
             return size;
         }
         // View memory has no write-watch, and a texture there was hashed
@@ -1822,6 +1836,7 @@ impl Staging {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                last.final_generation = fin;
                 if last.hash == Some(hash) {
                     return size;
                 }
@@ -1841,6 +1856,7 @@ impl Staging {
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+        last.final_generation = fin;
         if last.hash == Some(hash) {
             return size;
         }

@@ -96,6 +96,9 @@ static WINDOWS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 /// host copies took since its placement.
 struct Chunk {
     end: usize,
+    /// With [`finals_on`]: the chunk's generation while its bytes are final
+    /// (no other chunk has had it), 0 once a write of ours went into it.
+    generation: std::sync::atomic::AtomicU64,
     #[cfg(feature = "diagnostics")]
     copied: AtomicU64,
 }
@@ -104,11 +107,15 @@ impl Chunk {
     fn new(end: usize) -> Self {
         Chunk {
             end,
+            generation: std::sync::atomic::AtomicU64::new(GENERATION.fetch_add(1, Relaxed)),
             #[cfg(feature = "diagnostics")]
             copied: AtomicU64::new(0),
         }
     }
 }
+
+/// The next placed chunk's generation (never 0).
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The placed chunks by the offset they start at; they lie apart.
 static PLACED: RwLock<BTreeMap<usize, Chunk>> = RwLock::new(BTreeMap::new());
@@ -274,10 +281,247 @@ pub fn distrust() {
     PLACED.write().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-/// Whether the hooks are wanted: the chunks are kept for the root views or
-/// for the counts.
+/// Whether the hooks are wanted: the chunks are kept for the root views, for
+/// the final chunks or for the counts.
 pub fn tracking() -> bool {
-    cut_on() || counting()
+    cut_on() || finals_on() || counting()
+}
+
+/// `VICTORY_FINAL_CHUNKS=1` (off by default: it cost the boat save's pool
+/// 0.8 fps, `docs/series-x-s.md`): a placed chunk's bytes are
+/// final, as the title says (gamingwithhomie/larp's `finals.rs`, the class of
+/// its streamed chunks): a host copy takes them from title memory once per
+/// generation of the chunk, and from then on neither asks the write watch or
+/// the guards about them nor copies them again ([`refresh`]). The rest of a
+/// refresh is brought up to date as before.
+///
+/// The title's statement is about its CPU. A write of ours into a chunk (a
+/// storage or file read, a title copy carried out in title memory, what
+/// shaders wrote put back) and any mapping anew over it (the arena's
+/// hand-out of its memory to another resource among them) end the chunk's
+/// final state before it lands ([`ours_written`]); the write watch and the
+/// guards then cover it as before, until it is placed again. Its release
+/// ends it too. Nothing is final when a hook could not be placed.
+#[inline]
+pub fn finals_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FINAL_CHUNKS").is_some_and(|v| v == "1"))
+}
+
+/// Whether a chunk is placed now (a quick look before the table's lock).
+static ANY_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the final chunks did since the last line: bytes taken once, bytes
+/// passed over (held at their generation), chunks whose final state a write
+/// of ours or a mapping anew ended, refreshes that met a final chunk,
+/// textures passed over and their bytes.
+static FINAL_COUNTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// With [`finals_on`]: the generation of the final placed chunk that holds
+/// all of title memory `[at, at + len)`; `None` if none does.
+pub(crate) fn final_generation(at: usize, len: usize) -> Option<u64> {
+    if len == 0 || !finals_on() || !ANY_PLACED.load(Relaxed) {
+        return None;
+    }
+    let (_, start) = place(at)?;
+    let placed = PLACED.read().unwrap_or_else(|e| e.into_inner());
+    let (_, chunk) = placed.range(..=start).next_back()?;
+    (chunk.end >= start.saturating_add(len)).then(|| chunk.generation.load(Relaxed)).filter(|&g| g != 0)
+}
+
+/// A texture of `len` bytes in a final chunk was passed over: its staging
+/// holds the chunk's bytes at this generation.
+pub(crate) fn texture_passed(len: usize) {
+    FINAL_COUNTS[4].fetch_add(1, Relaxed);
+    FINAL_COUNTS[5].fetch_add(len as u64, Relaxed);
+}
+
+/// A write of ours into title memory `[at, at + len)` is about to be made, or
+/// the memory is mapped anew: the placed chunks there are final no more
+/// ([`finals_on`]); the write watch and the guards see the write, as
+/// everywhere else.
+pub fn ours_written(at: usize, len: usize) {
+    if len == 0 || !finals_on() || !ANY_PLACED.load(Relaxed) {
+        return;
+    }
+    let Some((_, start)) = place(at) else { return };
+    let placed = PLACED.read().unwrap_or_else(|e| e.into_inner());
+    inside(&placed, start, start.saturating_add(len), |_, chunk, _| {
+        if chunk.generation.swap(0, Relaxed) != 0 {
+            FINAL_COUNTS[2].fetch_add(1, Relaxed);
+        }
+    });
+}
+
+/// What a host copy holds of final chunks: per chunk (by the offset it
+/// starts at in the windows), its generation and the parts of it (title
+/// addresses) copied at that generation, in order and apart.
+#[derive(Default)]
+pub(crate) struct Held(std::sync::Mutex<BTreeMap<usize, (u64, Vec<(usize, usize)>)>>);
+
+/// Inserts `[a, b)` into sorted, disjoint `parts`, joining what meets.
+fn merge_part(parts: &mut Vec<(usize, usize)>, a: usize, b: usize) {
+    if let Some(last) = parts.last_mut()
+        && a >= last.0
+    {
+        if a <= last.1 {
+            last.1 = last.1.max(b);
+        } else {
+            parts.push((a, b));
+        }
+        return;
+    }
+    parts.push((a, b));
+    parts.sort_unstable();
+    let mut write = 0;
+    for read in 1..parts.len() {
+        let (x, y) = parts[read];
+        if x <= parts[write].1 {
+            parts[write].1 = parts[write].1.max(y);
+        } else {
+            write += 1;
+            parts[write] = (x, y);
+        }
+    }
+    parts.truncate(write + 1);
+}
+
+/// Calls `emit(x, y)` for each part of `[a, b)` that sorted, disjoint `parts`
+/// leave out.
+fn each_missing(parts: &[(usize, usize)], a: usize, b: usize, mut emit: impl FnMut(usize, usize)) {
+    let mut at = a;
+    for &(x, y) in parts {
+        if y <= at {
+            continue;
+        }
+        if x >= b {
+            break;
+        }
+        if x > at {
+            emit(at, x);
+        }
+        at = at.max(y);
+        if at >= b {
+            return;
+        }
+    }
+    if at < b {
+        emit(at, b);
+    }
+}
+
+/// Brings title memory `[from, to)` of a host copy up to date as far as
+/// final chunks go ([`finals_on`]): the parts of final chunks the copy does
+/// not hold at their generation are brought up to date with `copy`
+/// (returning the bytes it copied) and noted in `held`; the
+/// parts it holds are left alone, nothing asked. Returns the parts outside
+/// final chunks, in order, for the caller to bring up to date as before, and
+/// what `copy` returned in all. `None` if no final chunk meets `[from, to)`:
+/// nothing was done.
+pub(crate) fn refresh(
+    held: &Held,
+    from: usize,
+    to: usize,
+    mut copy: impl FnMut(usize, usize) -> usize,
+) -> Option<(Vec<(usize, usize)>, usize)> {
+    if from >= to || !finals_on() || !ANY_PLACED.load(Relaxed) {
+        return None;
+    }
+    let (_, off) = place(from)?;
+    let base = from - off;
+    // A refresh lies in one window; what passes its end is left as it is.
+    let end = to.min(base + WINDOWS[1].load(Relaxed));
+    let finals: Vec<(usize, usize, usize, u64)> = {
+        let placed = PLACED.read().unwrap_or_else(|e| e.into_inner());
+        let mut v = Vec::new();
+        inside(&placed, off, end - base, |start, chunk, _| {
+            let generation = chunk.generation.load(Relaxed);
+            if generation != 0 {
+                v.push((start, base + start, base + chunk.end, generation));
+            }
+        });
+        v
+    };
+    if finals.is_empty() {
+        return None;
+    }
+    FINAL_COUNTS[3].fetch_add(1, Relaxed);
+    let mut plain = Vec::new();
+    let mut upload: Vec<(usize, usize, usize, u64)> = Vec::new();
+    let mut passed = 0usize;
+    {
+        let mut h = held.0.lock().unwrap_or_else(|e| e.into_inner());
+        // What the copy noted of chunks inside the refresh that are final no
+        // more, or again at another generation: gone.
+        let (lo, hi) = (off, end - base);
+        let stale: Vec<usize> = h
+            .range(lo..hi)
+            .filter(|(start, entry)| finals.binary_search_by_key(*start, |f| f.0).map_or(true, |i| finals[i].3 != entry.0))
+            .map(|(start, _)| *start)
+            .collect();
+        for start in stale {
+            h.remove(&start);
+        }
+        let mut at = from;
+        for &(key, start, stop, generation) in &finals {
+            let (a, b) = (start.max(from), stop.min(end));
+            if at < a {
+                plain.push((at, a));
+            }
+            let entry = h.entry(key).or_insert_with(|| (generation, Vec::new()));
+            if entry.0 != generation {
+                *entry = (generation, Vec::new());
+            }
+            let mut taking = 0;
+            each_missing(&entry.1, a, b, |x, y| {
+                taking += y - x;
+                upload.push((x, y, key, generation));
+            });
+            passed += (b - a) - taking;
+            at = b;
+        }
+        if at < to {
+            plain.push((at, to));
+        }
+    }
+    let mut copied = 0;
+    for &(a, b, _, _) in &upload {
+        copied += copy(a, b);
+    }
+    if !upload.is_empty() {
+        let mut h = held.0.lock().unwrap_or_else(|e| e.into_inner());
+        for &(a, b, key, generation) in &upload {
+            // A chunk placed again meanwhile: what was copied is not its bytes.
+            if let Some(entry) = h.get_mut(&key)
+                && entry.0 == generation
+            {
+                merge_part(&mut entry.1, a, b);
+            }
+        }
+    }
+    FINAL_COUNTS[0].fetch_add(upload.iter().map(|u| (u.1 - u.0) as u64).sum(), Relaxed);
+    FINAL_COUNTS[1].fetch_add(passed as u64, Relaxed);
+    Some((plain, copied))
+}
+
+/// With the frame lines: what the final chunks did.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn finals_line(frames: f64) {
+    if !finals_on() {
+        return;
+    }
+    let [once, passed, ended, met, textures, texture_bytes] =
+        [0, 1, 2, 3, 4, 5].map(|i| FINAL_COUNTS[i].swap(0, Relaxed) as f64 / frames.max(1.0));
+    let now = PLACED.read().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!(
+        "final chunks (VICTORY_FINAL_CHUNKS=1, issue #148): per frame {met:.0} refreshes met a final placed chunk; {:.2} MB \
+         of them brought up to date once, {:.1} MB held and passed over with nothing asked; {ended:.1} chunks final no more after a write of ours \
+         or a mapping anew; {textures:.0} textures in final chunks passed over with nothing asked or hashed ({:.1} MB); \
+         {now} chunks placed now",
+        once / 1e6,
+        passed / 1e6,
+        texture_bytes / 1e6
+    );
 }
 
 /// Views cut, the bytes left out of their refreshes, and views that start
@@ -519,6 +763,7 @@ pub fn placed(windows: Windows, map: usize) {
             told!(Replaced, 1);
         }
         placed.insert(start, Chunk::new(end));
+        ANY_PLACED.store(true, Relaxed);
         told!(Chunks, 1);
         told!(ChunkBytes, size as u64);
         #[cfg(feature = "diagnostics")]

@@ -1858,6 +1858,8 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    // A write of ours, or a mapping anew: final chunks there are no more.
+    crate::streamed::ours_written(at, len);
     if len == 0 || !ASK_ONCE_KEPT.load(std::sync::atomic::Ordering::Acquire) {
         if port_journal() {
             port7_count(P7_SKIPPED, 1);
@@ -2891,6 +2893,8 @@ fn tell_beside(views: impl Iterator<Item = usize> + Clone) -> u64 {
 /// is changing a mapping, or it is very long): the caller writes them as
 /// before ([`kernel_writing`], then [`writing`]).
 pub fn put_in_beside(at: usize, bytes: &[u8]) -> bool {
+    // A write of ours, or a mapping anew: final chunks there are no more.
+    crate::streamed::ours_written(at, bytes.len());
     let len = bytes.len();
     if len == 0 || len > BESIDE_MOST || !stream_beside() {
         return false;
@@ -2931,6 +2935,8 @@ pub fn put_in_beside(at: usize, bytes: &[u8]) -> bool {
 /// ([`tell_beside`]). With the switch off they are opened, as by [`writing`].
 /// The runtime calls it for every view the title sees the pages at.
 pub fn came_beside(at: usize, len: usize) {
+    // A write of ours, or a mapping anew: final chunks there are no more.
+    crate::streamed::ours_written(at, len);
     if len == 0 || !stream_beside() {
         writing(at, len);
         return;
@@ -3842,6 +3848,8 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    // A write of ours, or a mapping anew: final chunks there are no more.
+    crate::streamed::ours_written(at, len);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -5110,6 +5118,8 @@ fn open_range_shared(g: &Guards, first: usize, last: usize) -> usize {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // A write of ours, or a mapping anew: final chunks there are no more.
+    crate::streamed::ours_written(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let end = at.saturating_add(len);
     let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
@@ -5143,6 +5153,8 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    // A write of ours, or a mapping anew: final chunks there are no more.
+    crate::streamed::ours_written(at, len);
     let end = at.saturating_add(len);
     let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
     if len != 0 {
@@ -5274,6 +5286,8 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// takes the guards' lock, then, alone, the lock of the ranges kept for
 /// the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
+    // A write of ours, or a mapping anew: final chunks there are no more.
+    crate::streamed::ours_written(at, len);
     use std::sync::atomic::Ordering::Relaxed;
     if len == 0 {
         return;
@@ -5626,6 +5640,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // A write of ours, or a mapping anew: final chunks there are no more.
+    crate::streamed::ours_written(at, len);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Mapped, at / BLOCK, at.saturating_add(len).div_ceil(BLOCK), 0);
     forget_directly(at, len);
@@ -5680,6 +5696,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::streamed::ours_written(at, len);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Unmapped, at / BLOCK, at.saturating_add(len).div_ceil(BLOCK), 0);
     forget_directly(at, len);

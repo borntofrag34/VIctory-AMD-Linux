@@ -982,3 +982,43 @@ Boat save, ray tracing on: 58-61 hash passes over 75-78 pieces a frame at the ca
 No fps either way: one-group passes were not what holds the pool's card. The films of both sides are
 alike at 16 moments from the prison to the boat; no line from the card in 6 runs. On by default as a
 change that acts at no cost. Not checked: ray tracing off, the town.
+
+## Placed chunks taken once (`VICTORY_FINAL_CHUNKS=1`, off, branch `finals`; issue #148 with #138; 2026-12-14)
+
+gamingwithhomie/larp holds the title to what three of its functions say (`crates/larp-gpu/src/finals.rs`,
+the class of its streamed chunks): between a streamed resource's placement and the release of its
+chunks, the chunks' bytes are final. Here the same three hooks keep the placed chunks
+(`crate::streamed`, as `VICTORY_ROOT_VIEW_CHUNK` already does), and each chunk gets a generation no
+other chunk has had. A host copy's refresh takes the parts of final chunks it does not hold at their
+generation from title memory once, notes them, and then passes over them with nothing asked of the
+write watch or the guards; the rest of the refresh is brought up to date as before, the parts of a gap
+whose 64 KiB pages meet in one asking (larp groups them so). A texture whose memory lies whole in one
+final chunk is read and hashed once per generation and then passed over.
+
+The title's statement is about its CPU. A write of ours ends a chunk's final state before it lands:
+storage and file reads, bytes put beside the guards, title copies carried out in title memory,
+landings of what shaders wrote; so do a mapping anew or an unmapping over it (the pager arena's
+hand-outs among them), and its release. The write watch and the guards then cover it as before. Nothing
+is final when a hook could not be placed. Off by default: every refresh as before.
+
+**Measured: not merged, the switch stays off on its branch.** Boat save, ray tracing on, 3 runs a side by
+turns, filmed (runs fq1-fq3), fps (p90 low):
+
+| | `=0` | on |
+|---|---|---|
+| café | 60.7 (51.8) | 60.9 (52.4) |
+| interview | 85.4 (69.0) | 85.3 (68.4) |
+| pool | 39.3, 38.6, 38.6: 38.8 (28.4) | 38.6, 37.8, 37.7: 38.0 (28.2) |
+| pool, slowest 8 s | 37.7 | 37.4 |
+| boat | 51.9 (47.7) | 51.5 (47.4) |
+
+The pool loses 0.7 to 0.9 fps in each of the three pairs. It acts: at the pool 470 to 2,400 refreshes a
+frame meet a final chunk, 0.8 to 2.8 GB a frame are passed over with nothing asked (the write watch's
+checked bytes go from 6.2 to 5.1 GB a frame), 230 to 430 textures a frame are passed over, and the
+textures hashed go from 9.5-12.9 to 6.6-8.2 MB a frame. But the bytes copied go up, 26.4-29.3 -> 29.4-34.0
+MB a frame (copies 5.3-6.0 -> 6.5-7.0 ms), and the askings from 356 to 386: a refresh cut around final
+chunks is several askings, and their parts' end pages are copied whole. What is copied is what was
+written: memory outside placed chunks, which the final state does not reach. A first form copied a
+final part whole at its first refresh, where the copy mostly held it already from the storage read: 37
+to 39 MB a frame instead of 28 to 31 (runs fn1, fm1). No line from the card in 10 runs with it; the
+films were not looked at.

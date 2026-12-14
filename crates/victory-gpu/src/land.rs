@@ -584,6 +584,8 @@ unsafe fn piece_at(
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
+    // What shaders wrote goes back: final chunks there are no more.
+    crate::streamed::ours_written(title, end);
     // From here until the piece is put the runtime changes no mapping: our
     // view's address stays where the title sees `title`. Not waited for: if
     // a change is under way, what the record of the views says now does

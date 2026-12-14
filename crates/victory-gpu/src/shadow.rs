@@ -230,6 +230,9 @@ mod whole_tests {
 /// A title buffer's host copy.
 #[repr(C)]
 pub(crate) struct Shadow {
+    /// What this copy holds of the title's final placed chunks
+    /// (`crate::streamed::finals_on`).
+    held: crate::streamed::Held,
     /// Hot lock-free submit-time fields packed into the first 72 bytes so
     /// `asked_ahead`, `writes_pending`, and `nothing_new_with` hit 1–2 cache lines.
     /// Where the title buffer starts and how long it is.
@@ -3827,6 +3830,7 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
+            held: Default::default(),
             landings: Mutex::default(),
             landing: Default::default(),
             width: Default::default(),
@@ -4652,6 +4656,25 @@ impl Shadow {
                 }
             }
         }
+        // Final placed chunks there (`crate::streamed::finals_on`): taken
+        // once per generation, never asked about; the rest as below.
+        if crate::streamed::finals_on() {
+            busy.sort_unstable();
+            let mut gaps = Vec::new();
+            let mut at = from;
+            for &(a, e) in &busy {
+                if a > at {
+                    gaps.push((at, a));
+                }
+                at = at.max(e);
+            }
+            if at < to {
+                gaps.push((at, to));
+            }
+            if let Some(bytes) = self.update_final(&gaps) {
+                return bytes;
+            }
+        }
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -4670,6 +4693,58 @@ impl Shadow {
             return bytes;
         }
         self.update_free(from, to)
+    }
+
+    /// [`Shadow::update`] of `gaps` (in order, apart; where no shader
+    /// writes) when final placed chunks lie there
+    /// (`crate::streamed::refresh`): their parts the copy does not hold at
+    /// their generation are copied, the others left alone with nothing
+    /// asked, and the rest of each gap is brought up to date as
+    /// [`Shadow::update_free`] does. The parts of a gap whose 64 KiB pages
+    /// meet are one asking; a final chunk that covers a whole page between
+    /// two parts splits them, and its pages are not asked about. `None`
+    /// (nothing done) if no final chunk meets a gap.
+    fn update_final(&self, gaps: &[(usize, usize)]) -> Option<usize> {
+        let mut any = false;
+        let mut bytes = 0;
+        let mut rest: Vec<(usize, usize)> = Vec::new();
+        for &(from, to) in gaps {
+            // A final part the copy does not hold at its chunk's generation
+            // is brought up to date as before, once: what the copy took when
+            // the storage read wrote it is not taken again.
+            let (plain, copied, done_final) = match crate::streamed::refresh(&self.held, from, to, |a, b| self.update_free(a, b)) {
+                Some((plain, copied)) => {
+                    any = true;
+                    (plain, copied, true)
+                }
+                None => (vec![(from, to)], 0, false),
+            };
+            bytes += copied;
+            // Within this gap only: between two gaps shaders write. Each
+            // group reaches its pages' ends inside the gap: the final bytes
+            // there were just taken, and a page the refresh holds whole is
+            // noted copied, where one held in part was copied again at every
+            // refresh, written or not (`copy_stale`).
+            let mut i = 0;
+            while i < plain.len() {
+                let (first, mut last) = plain[i];
+                let mut k = i + 1;
+                while k < plain.len() && plain[k].0 / PAGE <= (last - 1) / PAGE + 1 {
+                    last = plain[k].1;
+                    k += 1;
+                }
+                let (first, last) = if done_final { ((first / PAGE * PAGE).max(from), last.next_multiple_of(PAGE).min(to)) } else { (first, last) };
+                match rest.last_mut() {
+                    Some(prev) if prev.1 >= first => prev.1 = prev.1.max(last),
+                    _ => rest.push((first, last)),
+                }
+                i = k;
+            }
+        }
+        if !any {
+            return None;
+        }
+        Some(bytes + rest.into_iter().map(|(a, b)| self.update_free(a, b)).sum::<usize>())
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
