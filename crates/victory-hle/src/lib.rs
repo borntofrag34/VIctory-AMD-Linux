@@ -52,6 +52,11 @@ pub mod record_guard;
 /// larp; issue #138; for the launcher to place.
 #[cfg(windows)]
 pub mod streamed_chunks;
+/// The streaming pager's two windows made one (`VICTORY_PAGER_ONE_WINDOW=1`,
+/// off; after larp's arena published as both; issue #138), for the launcher
+/// to place.
+#[cfg(windows)]
+pub mod one_window;
 /// The title's render phases timed and its recording threads' job queue
 /// reordered (`VICTORY_PHASE_TIMES`, off; `VICTORY_PHASE_ORDER`, on;
 /// issue #143), for the launcher to place.

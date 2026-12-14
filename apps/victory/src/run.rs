@@ -345,6 +345,12 @@ pub fn run(
         unsafe {
             victory_hle::streamed_chunks::install_asked(image.base(), size, retail)
         };
+        // The streaming pager's two windows made one, as larp publishes its
+        // arena as both (issue #138): window B is window A, and a page the
+        // pager maps into both is mapped once (VICTORY_PAGER_ONE_WINDOW=1,
+        // off). The retail build and every place's bytes only.
+        // SAFETY: as above.
+        unsafe { victory_hle::one_window::install_asked(image.base(), size, retail) };
         // The title's asynchronous compute off by its own switch
         // (VICTORY_TITLE_ASYNC_COMPUTE=0; an experiment, issue #111).
         // SAFETY: as above.

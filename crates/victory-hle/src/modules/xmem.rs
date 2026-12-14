@@ -1348,12 +1348,14 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
 /// streaming log, counted only while that log is on: calls, pages,
 /// milliseconds in all, the longest one's and waiting for the lock; the same
 /// of the GPU's page-mapping copies ([`map_alias`]; calls and milliseconds);
-/// and by system call (unmap, split, map, commit) how many and their
-/// milliseconds.
-static MAPPING: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+/// by system call (unmap, split, map, commit) how many and their
+/// milliseconds; and the pages a page-mapping copy left as they were, as
+/// they showed what it asked for already (the pager's windows made one,
+/// `crate::one_window`).
+static MAPPING: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 pub(crate) fn map_costs() -> Option<String> {
-    let n: [u64; 15] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
+    let n: [u64; 16] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
     let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14);
     (n[0] + n[5] > 0).then(|| {
         let all: Vec<String> = n
@@ -1690,6 +1692,12 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         };
         slices
     };
+    // The pager's windows made one: the scatter call has just mapped what
+    // the copy asks for (`crate::one_window`).
+    if crate::one_window::joined() && shown_already(&physical, to, len, &sources) {
+        left_shown(len.div_ceil(PAGE));
+        return true;
+    }
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
     unmap(&mut physical, to, len);
@@ -1710,6 +1718,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }
+    let one = crate::one_window::joined();
     let mut ranges = ranges
         .iter()
         .copied()
@@ -1735,6 +1744,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
                 break;
             }
             let first = ops.len();
+            let mut shown = 0;
             for k in offsets() {
                 let slice = if from == 0 {
                     None
@@ -1744,7 +1754,16 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
                     valid = false;
                     break;
                 };
+                // The pager's windows made one: left as it is if it shows
+                // that already (`crate::one_window`).
+                if one && same(physical.slice_at(to + k).as_ref(), slice.as_ref()) {
+                    shown += 1;
+                    continue;
+                }
                 ops.push(Op::new(to + k, slice));
+            }
+            if valid {
+                left_shown(shown);
             }
             if !valid {
                 ops.truncate(first);
@@ -1777,6 +1796,33 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         }
     }
     true
+}
+
+/// Whether the page that shows `now` shows `want` (`None`: nothing).
+fn same(now: Option<&Slice>, want: Option<&Slice>) -> bool {
+    match (now, want) {
+        (Some(a), Some(b)) => Arc::ptr_eq(&a.section, &b.section) && a.index == b.index,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Whether every page of `[to, to + len)` shows already what `sources`
+/// names, a slice a page (nothing at all where `sources` is empty: an
+/// unmap).
+fn shown_already(physical: &Physical, to: usize, len: usize, sources: &[Slice]) -> bool {
+    (0..len.div_ceil(PAGE)).all(|k| {
+        let want = sources.get(k);
+        (want.is_some() || sources.is_empty()) && same(physical.slice_at(to + k * PAGE).as_ref(), want)
+    })
+}
+
+/// `pages` a page-mapping copy left as they were, counted while the
+/// streaming log is on ([`MAPPING`]).
+fn left_shown(pages: usize) {
+    if pages != 0 && super::dstorage::stream_log::on() {
+        MAPPING[15].fetch_add(pages as u64, Ordering::Relaxed);
+    }
 }
 
 /// Maps (page number not 0) or unmaps each address; false if a page is not
@@ -2871,6 +2917,31 @@ mod tests {
         assert!(!map_alias(b as u64, at(a, 1) as u64, PAGE as u64));
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
         assert_eq!(XMemIsToolsMemAvailable(), 0);
+    }
+
+    #[test]
+    fn a_page_that_shows_what_a_copy_asks_for_is_seen_so() {
+        let mut pages = [0usize; 2];
+        let mut n = 2;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        let base = a as usize;
+        {
+            let physical = physical();
+            let (first, second) = (physical.slice_at(base).unwrap(), physical.slice_at(base + PAGE).unwrap());
+            assert!(shown_already(&physical, base, PAGE, std::slice::from_ref(&first)));
+            assert!(shown_already(&physical, base, 2 * PAGE, &[first.clone(), second.clone()]));
+            assert!(!shown_already(&physical, base, PAGE, std::slice::from_ref(&second)));
+            assert!(!shown_already(&physical, base, 2 * PAGE, std::slice::from_ref(&first)));
+            // An unmap: nothing is shown past the two pages, something at them.
+            assert!(shown_already(&physical, base + 2 * PAGE, PAGE, &[]));
+            assert!(!shown_already(&physical, base, PAGE, &[]));
+            assert!(!shown_already(&physical, base + 2 * PAGE, PAGE, &[first]));
+        }
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
     #[test]

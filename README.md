@@ -308,7 +308,10 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   of the pager's two windows, hooked here to count how much of the write detection's and the
   refreshes' work falls in placed chunks (`VICTORY_STREAMED_COUNT=1`, diagnostics builds, off;
   nothing changes in what is copied), and, from those counts, to end a root view's refresh with
-  the placed chunk it starts in (`VICTORY_ROOT_VIEW_CHUNK`, on).
+  the placed chunk it starts in (`VICTORY_ROOT_VIEW_CHUNK`, on). From its
+  `crates/larp-gpu/src/pager.rs` and `pager_init`, which publish one arena as both of the streaming
+  pager's windows: the title's window B made its window A, a page mapped into both mapped once, and
+  the readback's test of the windows dropped (`VICTORY_PAGER_ONE_WINDOW=1`, off; issue #138).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.
