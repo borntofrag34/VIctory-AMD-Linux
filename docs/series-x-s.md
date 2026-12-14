@@ -1101,3 +1101,25 @@ a computer of a one-byte element (`R8_UNORM`) and one mip, its mode kept, said o
 any other description is as before (a unit test: the probe tiles in one 64 KiB tile; width 2,
 format 0xFFFFFFFF or one mip are still refused). `=0`: refused, as before. Preventive: never seen
 here.
+
+## The console sampler's secondary level bias (`VICTORY_SECONDARY_BIAS=1`, off; issue #66 point 2; 2026-12-14)
+
+The console's sampler description (`CreateSamplerX`, 27 words) has two level biases: word 11
+(`LOD_BIAS`) and word 12 (`LOD_BIAS_SEC`, -2 to 1.9375), both added to the computed level on the
+console. We took word 11 alone. iceboerg00/larp-amd 4.7 (5414ec2a, `LARP_SECONDARY_BIAS`, on there;
+from SousaTrashBin/larp 6827d49) reads the title's upscaler bias in word 12 (about -1.58 at two
+thirds of the output, -2 at half): without it textures are sampled for the render size, not the
+output's, so they come out softer. With the switch the host sampler's bias is word 11 plus word
+12 (the second held to its field's range, a word that is no number taken as 0, the sum to the
+host's -16 to 15.99). Off by default: it changes the picture, to be judged by eye. Each new pair
+of the two words (the first 16) is said in the log, with the switch off too ("samplers: the
+title's level biases", `first`, `second`, `host`), which says whether the title writes word 12 at
+all.
+
+No cache keeps a sampler made the other way: a view keeps the title's 27 words (the view table
+and its lock-free copy store words), the host sampler is made from them when the view is, and the
+switch is read once a run. The static samplers of shader code are decoded from the shader's own
+words (their bias stored in the shader cache) and do not go through this; their own secondary
+bias (bits 14-19 of word 2) is still left out. To judge: the same save and settings with and
+without `VICTORY_SECONDARY_BIAS=1`, at the prison and on the shores, by eye (texture sharpness),
+with the log's bias pairs at hand.

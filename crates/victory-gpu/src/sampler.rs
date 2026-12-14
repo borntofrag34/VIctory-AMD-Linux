@@ -3,6 +3,8 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
+use std::sync::{Mutex, OnceLock};
+
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The fields both forms share.
@@ -105,12 +107,91 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// The host's level bias for the console description's two, its LOD bias
+/// (word 11) and its secondary LOD bias (word 12): their sum, within what
+/// the host takes.
+///
+/// The console's sampler has both, `LOD_BIAS` (signed 5.8) and
+/// `LOD_BIAS_SEC` (signed 1.4), each added to the computed level; the
+/// second holds no more than -2 to 1.9375, so a larger one stops there as
+/// the hardware's field does. A word that is no number is no bias. The
+/// title puts its upscaler's bias in the second (larp-amd: -1.58 at two
+/// thirds, -2 at half); left out, textures are sampled as the render size
+/// would sample them, not the output's. From iceboerg00/larp-amd 4.7
+/// (5414ec2a, `crates/larp-gpu/src/sampler.rs`, `LARP_SECONDARY_BIAS`),
+/// itself from SousaTrashBin/larp 6827d49.
+fn level_bias(first: f32, second: f32) -> f32 {
+    /// `LOD_BIAS_SEC`'s range: six bits, four of them fraction.
+    const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
+    let number = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let sum = number(first) + number(second).clamp(SECOND.0, SECOND.1);
+    sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
+/// `VICTORY_SECONDARY_BIAS=1`: the title's secondary LOD bias (word 12)
+/// added to its LOD bias (word 11), [`level_bias`]; off by default: word
+/// 11 alone, as before (it changes the picture: to be judged by eye). Read
+/// once: host samplers are made from the title's words when their views
+/// are, so turning it while the title runs would leave the samplers made
+/// before as they were.
+fn secondary_bias_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_SECONDARY_BIAS");
+        if on {
+            tracing::info!(
+                "samplers: the title's secondary level bias (word 12) added to its level bias \
+                 (VICTORY_SECONDARY_BIAS=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Says each new pair of the title's two level biases (the first 16) with
+/// what the host takes for them: the upscaler's is the second. Said with
+/// the switch off too, where the host takes the first alone.
+fn note_bias(first: f32, second: f32, host: f32) {
+    static SEEN: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    let key = (first.to_bits(), second.to_bits());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 16 && !seen.contains(&key) {
+        seen.push(key);
+        tracing::info!(
+            first,
+            second,
+            host,
+            secondary = secondary_bias_on(),
+            "samplers: the title's level biases (its upscaler's is the second; VICTORY_SECONDARY_BIAS=1 adds it)"
+        );
+    }
+}
+
+/// The level bias of a console description as [`Fields`] takes it: words
+/// 11 and 12 summed with `VICTORY_SECONDARY_BIAS=1`, else word 11 (the
+/// host bounds applied in [`Fields::host`]).
+fn title_bias(words: &[u32; 27], secondary: bool) -> f32 {
+    let (first, second) = (f32::from_bits(words[11]), f32::from_bits(words[12]));
+    if secondary {
+        level_bias(first, second)
+    } else {
+        first
+    }
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
 /// `aniso_point_mip`: as `Host::aniso_point_mip` says.
 pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+    let desc = described(words, aniso_point_mip, secondary_bias_on());
+    note_bias(f32::from_bits(words[11]), f32::from_bits(words[12]), desc.MipLODBias);
+    desc
+}
+
+/// [`console`], the secondary bias added if `secondary`.
+fn described(words: &[u32; 27], aniso_point_mip: bool, secondary: bool) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -120,7 +201,7 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: title_bias(words, secondary),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -259,6 +340,54 @@ mod tests {
             (d.MinLOD, d.MaxLOD),
             (-D3D12_FLOAT32_MAX, -D3D12_FLOAT32_MAX)
         );
+    }
+
+    /// A console description with these two bias words, linear mips and a
+    /// level range.
+    fn biased(first: f32, second: f32) -> [u32; 27] {
+        let mut w = [0u32; 27];
+        (w[1], w[2], w[3]) = (1, 1, 2);
+        w[10] = 1000.0f32.to_bits();
+        w[11] = first.to_bits();
+        w[12] = second.to_bits();
+        w
+    }
+
+    /// With `VICTORY_SECONDARY_BIAS=1` the second word reaches the host
+    /// sampler, added to the first (larp-amd's cases); off, the first
+    /// alone, as before.
+    #[test]
+    fn the_secondary_bias_reaches_the_host_sampler_when_asked() {
+        let bias = |first, second, on| described(&biased(first, second), true, on).MipLODBias;
+        // As the title writes its upscaler's bias: the second word alone.
+        assert_eq!(bias(0.0, -2.0, true), -2.0);
+        assert_eq!(bias(0.0, -1.585, true), -1.585);
+        // None, the first alone, and the two together.
+        assert_eq!(bias(0.0, 0.0, true), 0.0);
+        assert_eq!(bias(0.5, 0.0, true), 0.5);
+        assert_eq!(bias(0.5, -1.5, true), -1.0);
+        // Off: the first alone, whatever the second.
+        assert_eq!(bias(0.5, -1.5, false), 0.5);
+        assert_eq!(bias(0.0, -2.0, false), 0.0);
+        assert_eq!(bias(24.0, -2.0, false), D3D12_MIP_LOD_BIAS_MAX);
+        // Nothing else of the sampler changes.
+        let w = biased(0.5, -1.5);
+        let (on, off) = (described(&w, true, true), described(&w, true, false));
+        assert_eq!((on.Filter, on.MinLOD, on.MaxLOD), (off.Filter, off.MinLOD, off.MaxLOD));
+    }
+
+    #[test]
+    fn a_bias_stays_within_what_the_hardware_and_the_host_take() {
+        // The second stops at its field's ends.
+        assert_eq!(level_bias(0.0, -2.585), -2.0);
+        assert_eq!(level_bias(0.0, 3.0), 1.9375);
+        // The sum stops at the host's.
+        assert_eq!(level_bias(-15.0, -2.0), D3D12_MIP_LOD_BIAS_MIN);
+        assert_eq!(level_bias(15.0, 1.0), D3D12_MIP_LOD_BIAS_MAX);
+        // A word that is no number is none.
+        assert_eq!(level_bias(f32::NAN, -2.0), -2.0);
+        assert_eq!(level_bias(0.5, f32::INFINITY), 0.5);
+        assert_eq!(title_bias(&biased(0.5, f32::NAN), true), 0.5);
     }
 
     #[test]
