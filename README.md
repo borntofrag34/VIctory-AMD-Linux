@@ -317,6 +317,10 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   the `StreamPager` table of `crates/larp-game/src/hooks.rs`: the pager's resource maps served
   from an arena of its windows that is mapped once, its hand-out, release and span encoding
   replaced whole and the title's pager kept for the mip levels (`VICTORY_PAGER_ARENA`, on; issue #138).
+  From `record_jobs` in its `crates/larp-gpu/src/rt.rs`: the top-level structures of one title
+  call built back to back, every instance pass first into its own part of the buffers, one
+  barrier, then every build with its own part of the scratch buffer (`VICTORY_HWRT_TLAS_BATCH`,
+  on; issue #148).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.
