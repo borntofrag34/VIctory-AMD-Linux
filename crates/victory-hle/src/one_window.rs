@@ -18,10 +18,13 @@
 //! title moves from one window to the other is the arena address itself.
 //! Here that part alone: the title's pager stays, with its pool, its pool
 //! view and its copy queue, and window B's base is made window A's in the
-//! pager's init, once both are reserved and before anything reads them (a
-//! hook at title+0x1e6c1e2, where the init's two ways of setting them
-//! meet). The title's window B stays reserved and unused, as larp leaves
-//! it. Then:
+//! pager's init, once both are set and before anything reads them: at its
+//! call of title+0x555b0f0 (+0x1e6c1e9), the first call after the init's
+//! two ways of setting them meet. A call site and not the instruction
+//! where they meet, as the hook's thunk keeps the stack aligned for a
+//! function's entry only (a first try hooked +0x1e6c1e2, inside the
+//! function, and the routine faulted on a misaligned stack). The title's
+//! window B stays reserved and unused, as larp leaves it. Then:
 //!
 //! - a page the pager maps into both windows (its map operation 0) is
 //!   mapped by the scatter call, and the page-mapping copy that follows
@@ -61,10 +64,10 @@ const WINDOW_B: usize = 0x9e1_dad0;
 
 /// In the pager's init, once both windows are set by either of its ways
 /// (its own reservations, or the windows the boot reserved) and before
-/// they are read: `mov rcx, rdi; shr rcx, 0x10`, which no jump lands
-/// inside.
-const JOINED: usize = 0x1e6_c1e2;
-const JOINED_BYTES: [u8; 7] = [0x48, 0x89, 0xF9, 0x48, 0xC1, 0xE9, 0x10];
+/// they are read: its `call` of title+0x555b0f0 (with the window's pages,
+/// `rcx`), the first after the two ways meet.
+const JOINED: usize = 0x1e6_c1e9;
+const JOINED_TARGET: usize = 0x555_b0f0;
 
 /// The readback's destination: `cmp rcx, rax` (window A, window B) and
 /// `je` past the question whether the texture is to be copied out.
@@ -100,7 +103,8 @@ pub(crate) fn joined() -> bool {
     JOINED_DONE.load(Relaxed)
 }
 
-/// In the pager's init, before its windows are read.
+/// In the pager's init, before its windows are read (the call's thunk:
+/// every volatile register kept, the stack aligned).
 unsafe extern "C" fn joining(_: *mut Regs) {
     let base = BASE.load(Relaxed);
     let (a, b) = ((base + WINDOW_A) as *mut usize, (base + WINDOW_B) as *mut usize);
@@ -135,9 +139,11 @@ pub unsafe fn install_asked(base: usize, size: usize, retail: bool) {
         tracing::warn!("pager's windows: not the build these places are for; {WITHOUT}");
         return;
     }
-    // SAFETY: the caller's mapped image; each read is inside it.
-    let joined_there = JOINED + JOINED_BYTES.len() <= size
-        && unsafe { std::slice::from_raw_parts((base + JOINED) as *const u8, JOINED_BYTES.len()) } == JOINED_BYTES;
+    let joined_there = JOINED + 5 <= size && {
+        // SAFETY: the caller's mapped image; the read is inside it (above).
+        let found = unsafe { std::slice::from_raw_parts((base + JOINED) as *const u8, 5) };
+        callhook::is_call_to(found, base + JOINED, base + JOINED_TARGET)
+    };
     // SAFETY: as above.
     let (readback, placed) = unsafe { (resolution::matches(base, size, &READBACK), resolution::matches(base, size, &PLACED_END)) };
     if !joined_there || readback != Patched::Done || placed != Patched::Done || WINDOW_B + 8 > size {
@@ -164,14 +170,13 @@ pub unsafe fn install_asked(base: usize, size: usize, retail: bool) {
         tracing::warn!(?failed, "pager's windows: a place was not written; {WITHOUT}");
         return;
     }
-    // SAFETY: the caller's promise; the bytes were compared above, whole
-    // instructions, position independent.
-    if let Err(e) = unsafe { callhook::hook_entry(base + JOINED, &JOINED_BYTES, joining) } {
+    // SAFETY: the caller's promise; the call's bytes were compared above.
+    if let Err(e) = unsafe { callhook::redirect_call(base + JOINED, base + JOINED_TARGET, joining) } {
         tracing::warn!(error = %e, "pager's windows: the init's hook was not placed; {WITHOUT}");
         return;
     }
     tracing::info!(
-        "pager's windows: window B will be window A (VICTORY_PAGER_ONE_WINDOW=1; hook in the pager's init +{JOINED:#x}, the \
+        "pager's windows: window B will be window A (VICTORY_PAGER_ONE_WINDOW=1; hook at a call in the pager's init +{JOINED:#x}, the \
          readback's destination +{:#x} and the place functions' end +{:#x} kept on their two-window way)",
         READBACK.at,
         PLACED_END.at
@@ -188,6 +193,15 @@ mod tests {
         // its displacement.
         let disp = i32::from_le_bytes(PLACED_END.bytes[3..7].try_into().unwrap());
         assert_eq!(PLACED_END.at + 7 + disp as usize, WINDOW_B);
+    }
+
+    #[test]
+    fn the_init_s_call_is_the_one_hooked() {
+        // `call rel32` at +0x1e6c1e9 as the image holds it: e8 02 ef 6e 03.
+        let rel = i32::from_le_bytes([0x02, 0xEF, 0x6E, 0x03]);
+        assert_eq!((JOINED as i64 + 5 + i64::from(rel)) as usize, JOINED_TARGET);
+        let base = 0x1_4000_0000;
+        assert!(callhook::is_call_to(&[0xE8, 0x02, 0xEF, 0x6E, 0x03], base + JOINED, base + JOINED_TARGET));
     }
 
     #[test]
