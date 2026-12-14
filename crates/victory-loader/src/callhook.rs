@@ -208,12 +208,74 @@ pub unsafe fn hook_entry_as(entry: usize, prologue: &[u8], instead: &[u8], befor
     unsafe { write_code(entry, &jump) }
 }
 
+/// `jmp [rip+0]` followed by the absolute address `to`: a jump from
+/// anywhere, 14 bytes.
+fn absolute_jump(to: usize) -> Vec<u8> {
+    let mut c = vec![0xFF, 0x25, 0, 0, 0, 0];
+    c.extend((to as u64).to_le_bytes());
+    c
+}
+
+/// Replaces the function at `entry` whole (after gamingwithhomie/larp's
+/// `larp_loader::replace`, which this does with a trampoline back kept):
+/// its first bytes, which must be `prologue` (whole instructions, position
+/// independent, at least 5 bytes), become a jump to `to`, a function of
+/// ours with the same calling convention, which returns to the title's
+/// caller. Returns the address of the function as it was (the prologue,
+/// then a jump to `entry + prologue.len()`), callable with the same
+/// convention. Refuses (and changes nothing) if the bytes differ.
+///
+/// # Safety
+/// `entry` is mapped title code that no thread runs yet, no code jumps into
+/// the middle of the prologue, and `to` does what the title's callers of
+/// `entry` may rely on.
+pub unsafe fn replace(entry: usize, prologue: &[u8], to: usize) -> Result<usize> {
+    if prologue.len() < 5 {
+        bail!("a prologue of {} bytes has no room for a jump", prologue.len());
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) };
+    if found != prologue {
+        bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
+    }
+    let mut original = prologue.to_vec();
+    original.extend(absolute_jump(entry + prologue.len()));
+    let original = place(entry, &original)?;
+    let stub = place(entry, &absolute_jump(to))?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(entry + 5, stub)?);
+    jump.resize(prologue.len(), 0x90);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(entry, &jump)? };
+    Ok(original)
+}
+
 /// Whether `found` are the five bytes of `call target` at `site`.
 pub fn is_call_to(found: &[u8], site: usize, target: usize) -> bool {
     match rel32(site + 5, target) {
         Ok(rel) => found.len() == 5 && found[0] == 0xE8 && found[1..] == rel,
         Err(_) => false,
     }
+}
+
+/// Turns the `call target` at `site` into a call of `to`, a function of
+/// ours with the same calling convention, through a jump placed within
+/// reach. Refuses (and changes nothing) if the bytes are not that call.
+///
+/// # Safety
+/// `site` is mapped title code that no thread runs yet, and `to` does what
+/// the caller at `site` relies on `target` for.
+pub unsafe fn retarget_call(site: usize, target: usize, to: usize) -> Result<()> {
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    if !is_call_to(found, site, target) {
+        bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
+    }
+    let stub = place(site, &absolute_jump(to))?;
+    let mut call = vec![0xE8];
+    call.extend(rel32(site + 5, stub)?);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(site, &call) }
 }
 
 /// Redirects the `call target` at `site` to a thunk that runs `before`,
@@ -499,6 +561,36 @@ mod tests {
             assert_eq!(f(5, 6, 7, 8), 107);
             assert_eq!(RETURNING_SEEN.load(Ordering::Relaxed) - seen, if counted { 2 } else { 0 });
         }
+    }
+
+    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn one_more(x: u64) -> u64 {
+        // SAFETY: the trampoline `replace` returned, of the routine below.
+        let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Relaxed)) };
+        original(x) + 1
+    }
+
+    #[test]
+    fn a_replaced_function_runs_ours_which_can_call_it_as_it_was() {
+        // push rbx; push rsi; push rdi; push r12 (5 bytes); pop r12; pop rdi;
+        // pop rsi; pop rbx; mov rax, rcx; shl rax, 1; ret: twice its argument.
+        let code = [
+            0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0x48, 0x89, 0xC8, 0x48, 0xD1, 0xE0, 0xC3,
+        ];
+        let page = code_page(0x1_4000_0000, &code);
+        // SAFETY: our executable page with that one-argument Win64 routine.
+        let f: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(page) };
+        assert_eq!(f(21), 42);
+        // Other bytes: refused, nothing changed.
+        // SAFETY: our page, not running.
+        assert!(unsafe { replace(page, &[0x53, 0x56, 0x57, 0x41, 0x55], one_more as *const () as usize) }.is_err());
+        assert_eq!(f(21), 42);
+        // SAFETY: our page, not running; `one_more` has its convention.
+        let original = unsafe { replace(page, &code[..5], one_more as *const () as usize) }.unwrap();
+        ORIGINAL.store(original, Ordering::Relaxed);
+        assert_eq!(f(21), 43);
+        assert_eq!(f(5), 11);
     }
 
     #[test]

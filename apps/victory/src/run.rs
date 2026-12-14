@@ -351,6 +351,18 @@ pub fn run(
         // off). The retail build and every place's bytes only.
         // SAFETY: as above.
         unsafe { victory_hle::one_window::install_asked(image.base(), size, retail) };
+        // Who asks the pager for its mappings (VICTORY_MAP_SOURCES=1, diagnostics builds).
+        #[cfg(feature = "diagnostics")]
+        // SAFETY: as above.
+        unsafe { victory_hle::map_sources::install_asked(image.base(), size, retail) };
+        // The pager's resource maps served from an arena by larp's allocator,
+        // mapped once, the title's pager kept for the mip levels
+        // (VICTORY_PAGER_ARENA, =0: the title's pager as it is; issue #138).
+        // After the streamed chunks' hooks, whose counting ones (diagnostics,
+        // VICTORY_STREAMED_COUNT=1) leave it out. The retail build and every
+        // entry's bytes only.
+        // SAFETY: as above.
+        unsafe { victory_hle::pager_arena::install_asked(image.base(), size, retail) };
         // The title's asynchronous compute off by its own switch
         // (VICTORY_TITLE_ASYNC_COMPUTE=0; an experiment, issue #111).
         // SAFETY: as above.

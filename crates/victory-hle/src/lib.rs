@@ -57,6 +57,15 @@ pub mod streamed_chunks;
 /// to place.
 #[cfg(windows)]
 pub mod one_window;
+/// The streaming pager's resource maps served from an arena by larp's
+/// allocator (`VICTORY_PAGER_ARENA`), issue #138.
+#[cfg(windows)]
+pub mod pager_arena;
+/// Who asks the streaming pager for its page mappings, counted by call
+/// site (`VICTORY_MAP_SOURCES=1`, diagnostics builds; issue #138), for the
+/// launcher to place.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod map_sources;
 /// The title's render phases timed and its recording threads' job queue
 /// reordered (`VICTORY_PHASE_TIMES`, off; `VICTORY_PHASE_ORDER`, on;
 /// issue #143), for the launcher to place.

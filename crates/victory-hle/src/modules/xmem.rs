@@ -2186,6 +2186,16 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     true
 }
 
+/// The section handle of physical page `page` and the byte offset of the
+/// page in it, for the pager's arena (`crate::pager_arena`), which maps its
+/// pages once for good and tells the GPU side its views again at each
+/// hand-out.
+pub fn section_of(page: usize) -> Option<(usize, u64)> {
+    let table = page_table();
+    let slice = table.pages.get(&page)?;
+    Some((slice.section.handle as usize, (slice.index * PAGE) as u64))
+}
+
 /// Cuts `[base, base + len)` out of the placeholder it is in (which fails
 /// harmlessly when the range is the whole placeholder).
 fn split(base: usize, len: usize) {
