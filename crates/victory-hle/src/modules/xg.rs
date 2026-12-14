@@ -11,7 +11,8 @@
 // Title code passes pointers the real library would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use victory_formats::texture::{Dimension, Error, Layout, Swizzle, Texture, TextureDesc};
 
@@ -109,6 +110,19 @@ pub extern "system" fn XGCreateTextureComputer(
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
     };
+    let desc = match probe(&desc) {
+        Some(probe) if probe_on() => {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    "texture computer: the title's 1x1 1D tiling probe (no format, no mips) given R8_UNORM and \
+                     one mip (VICTORY_XG_1D_PROBE=0: refused)"
+                );
+            }
+            probe
+        }
+        _ => desc,
+    };
     let Some(texture) = texture(&desc) else {
         tracing::warn!(?desc, "no texture layout");
         return E_INVALIDARG;
@@ -132,6 +146,45 @@ pub extern "system" fn XGCreateTextureComputer(
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(computer)) };
     S_OK
+}
+
+/// The title's 1D tiling probe (gamingwithhomie/larp #6242): a 1x1 1D
+/// description with no format and no mips in the 64 KiB display mode,
+/// flags 0x300000. The title calls the 64 KiB tiling (slot 0x50) of the
+/// computer it asked for without looking at the result, so refused it
+/// calls through the pointer it never got (larp: a crash at +0x344283
+/// about 19 s in). That description alone gets a one-byte element
+/// (`R8_UNORM`) and one mip, its mode kept. From larp 342140d2 (#6248).
+fn probe(desc: &ResourceDesc) -> Option<ResourceDesc> {
+    const R8_UNORM: u32 = 61;
+    let probe = matches!(
+        *desc,
+        ResourceDesc {
+            dimension: TEXTURE_1D,
+            alignment: 0,
+            width: 1,
+            height: 1,
+            depth_or_array: 1,
+            mips: 0,
+            format: 0,
+            samples: 1,
+            quality: 0,
+            layout,
+            flags: 0x30_0000,
+        } if layout == SWIZZLED | Swizzle::SW_64KB_D.0
+    );
+    probe.then_some(ResourceDesc {
+        format: R8_UNORM,
+        mips: 1,
+        ..*desc
+    })
+}
+
+/// `VICTORY_XG_1D_PROBE`, on: [`probe`] gets a computer; `=0` refuses it
+/// (`E_INVALIDARG`, nothing written), as before. Read once.
+fn probe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XG_1D_PROBE").is_none_or(|v| v != "0"))
 }
 
 fn texture(desc: &ResourceDesc) -> Option<Texture> {
@@ -790,6 +843,42 @@ mod tests {
             E_FAIL
         );
         assert_eq!(release(c), 0);
+    }
+
+    /// The title's 1D tiling probe (the description of larp #6248) gets a
+    /// computer whose 64 KiB tiling answers, one tile; a description one
+    /// field away is still refused, nothing written.
+    #[test]
+    fn the_1d_tiling_probe_gets_a_computer() {
+        let probe_desc = ResourceDesc {
+            dimension: TEXTURE_1D,
+            flags: 0x30_0000,
+            ..desc(1, 1, 0, 0, 0x10a)
+        };
+        let given = probe(&probe_desc).unwrap();
+        assert_eq!((given.format, given.mips, given.layout), (61, 1, 0x10a));
+        let c = create(&probe_desc);
+        let null = std::ptr::null_mut::<u8>();
+        let mut tiles = 0;
+        assert_eq!(
+            tiling(c, &mut tiles, null.cast(), null.cast(), null.cast(), 0, null.cast()),
+            S_OK
+        );
+        assert_eq!(tiles, 1);
+        assert_eq!(release(c), 0);
+
+        for other in [
+            ResourceDesc { width: 2, ..probe_desc },
+            ResourceDesc { format: u32::MAX, ..probe_desc },
+            ResourceDesc { mips: 1, ..probe_desc },
+            ResourceDesc { flags: 0, ..probe_desc },
+            ResourceDesc { layout: 0x105, ..probe_desc },
+        ] {
+            assert!(probe(&other).is_none());
+            let mut out = std::ptr::null_mut();
+            assert_eq!(XGCreateTextureComputer(&other, &mut out), E_INVALIDARG);
+            assert!(out.is_null());
+        }
     }
 
     #[test]

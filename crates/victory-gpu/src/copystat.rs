@@ -135,6 +135,15 @@ pub(crate) enum C {
     /// again that every range noted as taken whole would have kept
     /// (`Shadow::copy_stale`, issue #106).
     WholeWouldKeep,
+    /// Views of physical pages let go (`inplace::views_gone`): calls, their
+    /// nanoseconds with the wait for the views' lock and holding it, the
+    /// pages whose lists of views were searched and the entries of those
+    /// lists (`VICTORY_VIEWS_COUNT`).
+    ViewsGone,
+    ViewsGoneNs,
+    ViewsGoneHeldNs,
+    ViewsGonePages,
+    ViewsGoneScanned,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1374,6 +1383,20 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "guards over several views of a page, since the start: {together} blocks guarded with their other views, \
          {written} views opened by a write through another, {mapped} blocks opened, or left read-only to be looked at again (VICTORY_MAP_KEEP_GUARDS), because a view of their pages was mapped"
+    );
+    let [longest, longest_ever] = [
+        crate::inplace::LONGEST_SHOWN[0].swap(0, Relaxed),
+        crate::inplace::LONGEST_SHOWN[1].load(Relaxed),
+    ];
+    tracing::info!(
+        "views of physical pages let go per frame (VICTORY_VIEWS_COUNT): {:.0} calls {:.3} ms ({:.3} ms holding the views' lock), \
+         {:.0} pages' lists of views searched, {:.0} entries in them; the longest list of views of one page {longest} since the last line, \
+         {longest_ever} since the start",
+        c[C::ViewsGone as usize],
+        c[C::ViewsGoneNs as usize] / 1e6,
+        c[C::ViewsGoneHeldNs as usize] / 1e6,
+        c[C::ViewsGonePages as usize],
+        c[C::ViewsGoneScanned as usize],
     );
     tracing::info!(
         "waits for the write trackers' locks per frame, all threads (number, time): {}",

@@ -3984,6 +3984,28 @@ ReTerryDavis/ReVIctory PR #297 (Zalthor, `e02d950a`) with the `watch.rs` half of
 - **Measured here** (boat save by turns, `i111-batch.sh boat`, 3+3 whole runs, runs 1253-1258, 2026-12-08, RX 7900 GRE): café 63.4 -> 63.3 fps (p90 low 46.2 -> 46.3), pool 31.5 -> 32.1 (sd 1.9 off, the pool's usual spread; p90 low 23.3 -> 23.6), interview 91.6 -> 92.2, boat 51.5 -> 51.5: neutral. **The mechanism does not act here**: view ranges asked block by block a frame (medians) café 84-92 off / 81-95 on, pool 194-208 off / 193-208 on; answered by their bits unchanged (~280 / ~480); guards' wait unchanged. Why: `published()` answers by the bits only when *every* block of the range is published, and no range asked at the boat is ever clean whole (0 "by the guards whole" on both sides): each keeps an open or absent block, so publishing its other blocks changes no answer. In ReVIctory the gain went through their software table (`nothing_new_soft`, block by block), which we do not have.
 - **Verdict**: on by default (`VICTORY_PUBLISH_RANGE=0`: as before), at Carlos's word: idle at the boat save here and costs nothing measurable there, it may answer where a range asked does end clean whole (another scene, another machine). Car park with it on (runs 1268-1271): no error, the frame within the noise.
 
+## Draw counters per host list (`VICTORY_DRAW_COUNTS_PER_LIST`, issue #151)
+
+The totals of draws, dispatches and drops run on the host (`crate::draw::drawn`, `dispatched`,
+`take_dropped`) were bumped with a locked add at every draw, dispatch and drop: one cache line
+that every recording thread pulls back and forth, with `VICTORY_THIN=1` the eight
+`victory-list-N` threads (53,400 list calls a frame at the pool, 2.65 us each). Each host list
+now keeps its own counts on a 64-byte line of its own (a load and a store: one thread records a
+list at a time) and adds them into the totals when it closes, and at its reset or drop if it was
+not closed (`crates/victory-gpu/src/drawcount.rs`). Ported by hand from larp PR #6453
+(larpcity/larp `0761c8d9`, `crates/larp-gpu/src/draw.rs` and `host.rs`; their figure is a
+synthetic bench only). `VICTORY_DRAW_COUNTS_PER_LIST` is on; `=0`: every draw bumps the totals,
+as before. Read once, kept in each list when it is made: no draw reads it.
+
+What the readers see: the same totals, a list's counts from its close on. The present's readers
+(`frame_drew` for `VICTORY_JOIN_PARTS_DRAWS` and `VICTORY_FRAME_INTERVAL_DRAWS`, the capture's
+first world frame, `VICTORY_AB`'s draws, the frame line, the panel) already counted a list still
+being translated at the present into the frame after in part; now all of such a list goes into
+the frame after. Sums over frames are exact. Not measured in game yet: the series is
+`cd ~/.local/share/victory-watch && wc/turns.sh dpl 3 ~/Code/VIctory-7900XTX-v151d
+"VICTORY_DRAW_COUNTS_PER_LIST=0" ""` (boat save, pool and cafe, ray tracing on), expected neutral
+or a small gain in the list threads' time per call.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
@@ -4956,6 +4978,26 @@ barriers held their host textures until the list's reset (after larpcity/larp#40
 would free) never fired at the boat save (runs 1461 and 1464); cost about -0.7 fps (café 71.9 / 72.2 on,
 72.7 / 72.8 off; all scenes 78.0 / 78.3 on, 78.7 / 79.2 off). Not merged.
 
+### Root views left unbound, counted (issue #135, veille of 2026-12-14; diagnostics builds; not measured in game yet)
+
+gamingwithhomie/larp c0c3d19b (larp #6324) and ka1qux/clancy-larp 05231d08 bind a 64 KiB buffer of zeros
+to a root CBV the title did not set or that has no host copy behind it, and give a shader that picks buffers
+by index a stride table of zeros when no view heap is set. Ours leaves those root parameters as they were
+(undefined: old contents or a fault); the `once!` warnings for the first and third case never show in the
+recent logs, and the second case had no line at all. Before porting the zeros, diagnostics builds count the
+three cases (`crates/victory-gpu/src/rootgap.rs`, counted in `State::bind` in `draw.rs` only in the branches
+where a view is left unbound, relaxed atomics; root SRVs are not counted; the third case also counts a view
+heap whose host heap has no stride table, as `heap_buffers` does not tell them apart). Every 5 s the frame report prints:
+
+    root views left unbound, since the start: <n> root CBVs the title did not set (first: slot <s>, <program>), <n> root CBVs without a host copy, <n> stride tables without a view heap (issue #135)
+
+The series to read it: the boat save with ray tracing on,
+`cd ~/.local/share/victory-watch && wc/turns.sh rcz 1 ~/Code/VIctory-7900XTX-v135z "" ""` (the last such line of
+`~/Games/victory-logs/rcz1-off.log` and `rcz1-on.log`), then the car park of Gapfels' save,
+`cd ~/.local/share/victory-watch/hwrt && OURS=~/Code/VIctory-7900XTX-v135z ./turns-batch.sh rczp park 1 "on:ours:"`
+(`~/Games/victory-logs/rczp1-on.log`). If all three stay at 0 the zeros are not ported; if one moves, a later
+switch binds the zeros (on, `=0` as before).
+
 ### The title's render phases timed, and port-gellhorn's heavy-phase-first order (`VICTORY_PHASE_TIMES`, off; `VICTORY_PHASE_ORDER`, on; issue #143, runs 1465-1475, 2026-12-11)
 
 **`VICTORY_PHASE_TIMES=1` (diagnostic, off).** An entry hook on `frame_render_phase_invoke` (+0x43c3890, bytes
@@ -5009,3 +5051,69 @@ loss, no amdgpu timeout. **Not checked:** the cost in fps (not measured; the cha
 view write, no extra card work beyond the wider ranges), an off run the same day (the squares were seen on the build
 before it), whether the fog's own list was among the widened views (no per-program counter), larp #2998 (the same
 fault fixed in the program itself, padding lanes kept from taking a list slot; not needed with the margin).
+
+### Upload footprints aligned from the range's start, not from a rounded base (`VICTORY_FOOTPRINT_RELATIVE`, on; issue #121 point 4, not measured in game yet, 2026-12-14)
+
+**What changes.** `copyable_footprints` (`crates/victory-gpu/src/resource.rs`, the device's
+`GetCopyableFootprints`) laid the subresources out from the caller's `BaseOffset` rounded up to 512: with a base of
+17, a 32x8 RGBA8 texture with 2 mips got offsets 512 and 2560. The host's D3D12 aligns each subresource to 512
+*relative to* the start of the range and adds the base after: offsets 17 and 2065, total 2880 (the size of the
+relative layout). Ours now does the same. A base that is a multiple of 512 gives the same layout as before; only an
+unaligned base changes anything. No caller of ours inside the crate uses it (the vtable entry and the tests only;
+`texback.rs` places its read-backs itself). Ported by hand from lobomfz/VIctory-xmem PR #1143 (delacor, open; no
+common history with xmem). `VICTORY_FOOTPRINT_RELATIVE=0`: the base rounded up, as before (read once; one of the
+switches `VICTORY_AB` can turn by phases in a diagnostics build).
+
+**The count.** A diagnostics build says `footprint base: GetCopyableFootprints called with a base not a multiple of
+512` at the first four such calls of the title and then at each power of two (`n`, the base, the first subresource,
+how many, the description). No line in a run: the title never asks with an unaligned base there, and the change is
+preventive.
+
+**Not checked yet.** Whether the title ever passes such a base (the count has not run), and the picture where it
+does. The series (diagnostics build of this tree, the boat save, then the sea shore):
+`cd ~/.local/share/victory-watch && wc/turns.sh fpr 1 ~/Code/VIctory-7900XTX-v121 "VICTORY_FOOTPRINT_RELATIVE=0" ""`
+and `grep -h "footprint base" ~/Games/victory-logs/fpr1-*.log`. If the count is 0: merged as neutral. Otherwise the
+picture by turns at the places it counts.
+
+### The title's limit on the camera's turn between frames taken out (`VICTORY_TURN_LIMIT`, off: the limit taken out; issue #121 point 5, not measured in game yet, 2026-12-14)
+
+**What changes.** At title+0x8752d4 (`game_scarlett_master.exe` 1.0.2.1) a `ja +326h` (`0F 87 26 03 00 00`) jumps to
+code that turns the last frame's camera towards the current one when the turn between them is above about 330
+degrees a second times the frame's time. The motion vectors are made from that last camera, so a fast turn's are far
+too short (105 pixels reported where the picture moved 530, at 30 degrees a frame, as SASKOMANDO measured it on
+Windows), and the upscaler draws what the camera follows twice or tears it. Since `play-1080p.sh` plays with the
+mouse camera (`VICTORY_MOUSE_CAMERA=direct`, 7e047ff47b), a turn past 330 degrees a second is common. The jump
+becomes six `nop`s, the path of a slow turn (`crates/victory-loader/src/turn_limit.rs`, applied in `run.rs` before
+the title runs), after its six bytes are compared; another build, or other bytes there, are left alone and said so.
+The executable checked: our retail build's BLAKE3 (`fsr_4k::RETAIL_BUILD`, b99f876b74d4a77f...) is the one Darner's
+entry names, and the file's bytes at that address (`.text`, file offset 0x8746d4) are the stock jump. Ported from
+tyr0nsur/Darner 8d7b3f74 (trustno1-coder, on by default there; the same idea as larp PR #3362). `VICTORY_TURN_LIMIT=1`
+keeps the title's limit. A line at load: `turn limit: taken out, ...` or why not.
+
+**Not checked yet.** The picture in game (nothing has run). The test: Gapfels' shared save in town, Carlos drives and
+turns fast with the mouse, short filmed runs with one setting each (the picture A/B leaks from a phase to the next),
+the default and then `VICTORY_TURN_LIMIT=1`; what to look at is the character or the car doubled or torn during the
+turn. No cost expected (one jump less); merged as neutral if it acts.
+
+### The pager arena's arithmetic hardened (issue #138, not measured in game yet, 2026-12-14)
+
+The arena that serves the title's resource maps (`VICTORY_PAGER_ARENA`, `crates/victory-hle/src/pager_arena.rs`) took
+the title's chunk sizes in wrapping arithmetic: a corrupt size could wrap the map's estimate under the budget test,
+and the title's used count could wrap below zero at a release. Ported by hand from gamingwithhomie/larp 308ebaca
+(PR #6541, "Harden streamed pager bounds and counter arithmetic"; no common history): the estimate, the 64 KiB
+rounding and the block order are checked (`order_for` bounded, the buddy refuses an order past its largest), a map
+whose estimate overflows is refused and said as a broken invariant with nothing counted, the used count saturates
+both ways, and a trim's address is checked. No switch: the results are the same for every size that does not
+overflow. larp's memory-order part is not taken (our arena is published through a `OnceLock`), nor its commit and
+`VirtualAlloc` code (larp only). Unit tests only so far (`cargo xwin test -p victory-hle pager`, under Wine).
+
+**The small-page budget.** Then from larp 252bb4ff (PR #6584, pending blocks counted in the small-page budget): a
+map's estimate can put its CPU and GPU small chunks in one 64 KiB page, which real pages cannot share, and our check
+for a new small page refused it only with the used count at the budget exactly, so the count could pass the budget
+and, once past it, no new page was ever refused. Now a new small page is handed out only if the used count, the map's
+blocks not yet counted (they are counted when the whole map is handed out) and the page fit the budget; a map refused
+there gives back what it was handed, as before. `VICTORY_PAGER_PENDING_BUDGET`, on; `=0`: refused only at the budget
+exactly, as before (read once; the arena's opening line says which). Not measured in game yet. Run to do, one boat-save
+run each way to the pool: `wc/turns.sh pgh 1 ~/Code/VIctory-7900XTX-v138p "VICTORY_PAGER_PENDING_BUDGET=0" ""`; the
+"pager arena (since the start)" lines must keep 0 broken invariants and about the same counts (more refused for the
+budget with the rule on would mean it acts). No fps expected.

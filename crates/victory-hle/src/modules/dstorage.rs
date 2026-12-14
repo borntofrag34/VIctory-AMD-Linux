@@ -21,6 +21,9 @@
 //! `VICTORY_DSTORAGE_PRIORITY=-1` runs the workers below normal priority so
 //! they yield CPU time to the game's runnable threads during streaming bursts.
 //! The default is normal, and the accepted range is -2 through 2.
+//! `VICTORY_DSTORAGE_WORKERS=<n>` starts that many workers (1 to 64; unset:
+//! 4, or one per logical processor when fewer; `=0`: one per logical
+//! processor, as before).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -325,11 +328,10 @@ struct Files {
 
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
-            Io::Handles | Io::Direct => workers,
+            Io::Handles | Io::Direct => workers(),
         };
         Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
     }
@@ -636,7 +638,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = workers();
         let priority = std::env::var("VICTORY_DSTORAGE_PRIORITY")
             .ok()
             .and_then(|value| value.trim().parse::<i32>().ok())
@@ -671,10 +673,43 @@ fn scheduler() -> Option<&'static Scheduler> {
                 "fair between queues"
             },
             wake = if wake_one() { "one per read" } else { "all" },
-            "dstorage: workers (VICTORY_DSTORAGE_ORDER, VICTORY_DSTORAGE_WAKE)"
+            "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_ORDER, VICTORY_DSTORAGE_WAKE)"
         );
     });
     Some(scheduler)
+}
+
+/// How many workers run the requests (`VICTORY_DSTORAGE_WORKERS=<n>`, 1 to
+/// 64; unset: 4, or one per logical processor when fewer; `=0`: one per
+/// logical processor, as before).
+///
+/// While the title plays, its own threads and the list translators keep most
+/// processors busy, and each worker a burst of reads wakes takes from them:
+/// at the pool the list threads take 142 ms of processor time a frame (issue
+/// #148).
+/// iceboerg00/larp-amd `5414ec2a` (`LARP_DSTORAGE_WORKERS`) starts at most 4
+/// by default (a Ryzen 7 5800X3D: 30.6 -> 31.6 fps with 4 in place of 12).
+/// Here, boat save by turns, ray tracing on, 3 runs a side, filmed, 4 in
+/// place of 24: pool 38.7 -> 39.4 fps (its slowest 8 s 36.6 -> 37.9), café
+/// 59.4 -> 59.8, the interview's p90 low 65.2 -> 69.8 (each round), films
+/// alike.
+fn workers() -> usize {
+    static WORKERS: OnceLock<usize> = OnceLock::new();
+    *WORKERS.get_or_init(|| {
+        workers_from(
+            std::env::var("VICTORY_DSTORAGE_WORKERS").ok().as_deref(),
+            std::thread::available_parallelism().map_or(4, |n| n.get()),
+        )
+    })
+}
+
+/// [`workers`] from the switch's value and the logical processors.
+fn workers_from(asked: Option<&str>, processors: usize) -> usize {
+    match asked.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => processors,
+        Some(n) => n.clamp(1, 64),
+        None => processors.min(4),
+    }
 }
 
 impl Scheduler {
@@ -3286,5 +3321,16 @@ mod tests {
         assert!(!libdeflate_from(None));
         assert!(!libdeflate_from(Some("0")));
         assert!(libdeflate_from(Some("1")));
+    }
+
+    #[test]
+    fn the_workers_switch_reads_as_documented() {
+        assert_eq!(workers_from(None, 24), 4);
+        assert_eq!(workers_from(None, 2), 2);
+        assert_eq!(workers_from(Some("4"), 24), 4);
+        assert_eq!(workers_from(Some(" 8 "), 24), 8);
+        assert_eq!(workers_from(Some("0"), 24), 24);
+        assert_eq!(workers_from(Some("500"), 24), 64);
+        assert_eq!(workers_from(Some("four"), 24), 4);
     }
 }

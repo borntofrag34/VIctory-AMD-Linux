@@ -431,7 +431,10 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
     let priority = if as_set { priority } else { title_priority(priority) };
     // SAFETY: the title passes a thread handle.
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+    let set = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) };
+    #[cfg(windows)]
+    super::xmem::title_set_priority();
+    set
 }
 
 pub(crate) fn module() -> HleModule {

@@ -262,7 +262,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   diego, PR #3411), and a long series of shader translator fixes. As Darner: views of a partly mapped
   texture started at its first complete level (09a8468e, from CNF-Larp and DropItLikeItsHot),
   the rain height map's range taken with its view (39f14dad, from CNF-Larp / larp), the title's
-  record sets kept from passing their 16-bit capacity (e41113d2, Lucid, from Gimzzy-Larp).
+  record sets kept from passing their 16-bit capacity (e41113d2, Lucid, from Gimzzy-Larp), the
+  title's limit on the camera's turn between frames taken out, for fast-turn motion vectors
+  (8d7b3f74, trustno1-coder; `VICTORY_TURN_LIMIT`, issue #121).
 - **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**: keyboard-and-mouse
   play (the mouse hook, key caps in the prompts, vehicle keys), the story-mode cheats and the
   free camera, the title's hidden settings tabs, the ray-tracing passes left out with ray
@@ -279,7 +281,12 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   tight alignment, pipeline loads that no longer wait for each other, a pixel program's kill
   as a discard, FSR's exposure switches, the light volume of particles bounded, the
   checkerboard resolve of the indirect light told apart (PR #864, Tommie Hansen, after
-  ReTerryDavis/ReVIctory b1d65e8).
+  ReTerryDavis/ReVIctory b1d65e8), the streaming thread's priority asked once and not at every
+  mapping batch (86b74851, PR #1009, chefulano; `VICTORY_STREAM_PRIORITY_ONCE`), upload
+  footprints aligned from the range's start and not from a rounded base (PR #1143, delacor;
+  `VICTORY_FOOTPRINT_RELATIVE`, issue #121). In the translator: a skip over a numeric scalar that is
+  read after its join taken wave-wide, as the console takes it, in programs without a group
+  barrier (`scalar_execz_splits`, PR #1115, 6a629a7a, delacor, from larp #4114; issue #68).
 - **[TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay)**: descriptor heap fixes, the
   clean test of a range by words, pipeline stream bounds, XAsync's state, host lists landed
   by a helper thread.
@@ -317,15 +324,36 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   the `StreamPager` table of `crates/larp-game/src/hooks.rs`: the pager's resource maps served
   from an arena of its windows that is mapped once, its hand-out, release and span encoding
   replaced whole and the title's pager kept for the mip levels (`VICTORY_PAGER_ARENA`, on; issue #138).
+  From its streamed pager's bounds and counter arithmetic (308ebaca, #6541, ExzoTikStyle): the
+  arena's sizes, rounding and orders checked or saturating, a map whose estimate overflows refused,
+  the title's used count never wrapping, a trim's address checked (issue #138); and from its
+  252bb4ff (#6584, mihalij), a new small page only when the count, the map's blocks not yet counted
+  and the page fit the budget (`VICTORY_PAGER_PENDING_BUDGET`, on; issue #138).
   From `record_jobs` in its `crates/larp-gpu/src/rt.rs`: the top-level structures of one title
   call built back to back, every instance pass first into its own part of the buffers, one
   barrier, then every build with its own part of the scratch buffer (`VICTORY_HWRT_TLAS_BATCH`,
-  on; issue #148). From its `apps/larp/src/subrender.rs`, `crates/larp-game/src/subrender.rs`
+  on; issue #148). From its `apps/larp/src/hooks.rs` (db0d228a, #6203, ExzoTikStyle, after
+  ZerefDragnee1l's #3367 and GIMZZY larp V4): the record guard's kills kept to the title's
+  type-0x1a records, the other types' bytes counted as kept and only room for the push made when
+  they fill the set (`VICTORY_RECORD_GUARD_ANY_TYPE=1`: any type, as before; issue #135). From
+  its `crates/larp-hle/src/modules/xg.rs` (342140d2, #6248, mihalij): the title's 1x1 1D tiling
+  probe given a texture computer of one byte and one mip (`VICTORY_XG_1D_PROBE`, on; issue #135).
+  From larp-amd 4.7's `crates/larp-gpu/src/sampler.rs` (5414ec2a, after SousaTrashBin/larp
+  6827d49): the console sampler's secondary level bias (word 12, the title's upscaler's) added to
+  its level bias (`VICTORY_SECONDARY_BIAS=1`, off; issue #66). From iceboerg00/larp-amd's
+  `dstorage.rs` (5414ec2a, `LARP_DSTORAGE_WORKERS`): at most 4 DirectStorage workers
+  (`VICTORY_DSTORAGE_WORKERS`; `=0`: one per logical processor, as before; issue #148).
+  From larp's `crates/larp-gpu/src/draw.rs` and `host.rs` (0761c8d9, #6453, aptenstudio and
+  vanya890): draws, dispatches and drops counted per host list and added into the totals at the
+  list's close (`VICTORY_DRAW_COUNTS_PER_LIST`, on; `=0`: every draw bumps the totals; issue #151). In the translator, from larp: a normalized buffer code's
+  quotient as `fma(f, hi, f * lo)` with `f * hi` exact, in place of integer divisions
+  (`VICTORY_NORM_SPLIT`, on; #5515, fd9ea6be, Vezlin1; issue #68).
+  From larp's `apps/larp/src/subrender.rs`, `crates/larp-game/src/subrender.rs`
   and `subrender_table.rs`, and its loader's `relocate.rs`, `replay.rs`, `after.rs` and
   `detour.rs` (86f734ef4f): more recording threads than the title's five, its 52 arrays by
   thread moved with room behind them, its 100 setters run again for the added threads, the
   objects with arrays by thread made longer, async compute off
-  (`VICTORY_RECORDING_THREADS`; issue #148); the `auto` count by logical processors after
+  (`VICTORY_RECORDING_THREADS`, the title's five unless set; issue #148); the `auto` count by logical processors after
   [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) 5f7d73b9.
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the

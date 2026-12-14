@@ -1813,6 +1813,9 @@ pub(crate) struct HostList {
     carried: std::sync::atomic::AtomicU32,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// Its draws, dispatches and drops since it was last closed, added into
+    /// the totals at [`HostList::close`] (and at its reset, and when dropped).
+    pub(crate) draw_counts: crate::drawcount::ListDrawCounts,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -5907,6 +5910,7 @@ impl Host {
                 refresh_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 carried: std::sync::atomic::AtomicU32::new(0),
                 _alive: Counted::new(),
+                draw_counts: crate::drawcount::ListDrawCounts::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -8578,6 +8582,8 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        // On the thread that recorded it: its counts into the totals.
+        self.draw_counts.flush();
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -8647,6 +8653,8 @@ impl HostList {
         let started = crate::clock::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        // Counts of a recording that was not closed (none, normally).
+        self.draw_counts.flush();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.deferred().reset();
         self.refresh_epoch.store(next_epoch(), Ordering::Relaxed);
@@ -12442,6 +12450,8 @@ impl Meter {
                     );
                 }
                 crate::wc::log(wc_sample);
+                #[cfg(feature = "diagnostics")]
+                tracing::info!("{}", crate::rootgap::line());
                 crate::census::log();
                 tracing::info!(
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \

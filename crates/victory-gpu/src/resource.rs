@@ -822,9 +822,50 @@ fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32,
     Some((footprint, u32::try_from(height / block).ok()?, row_size))
 }
 
-/// Places subresources at 512-byte boundaries in an upload buffer.
-/// Row pitch is aligned to 512 bytes for depth/stencil planes and 256 bytes
-/// otherwise. Unknown sizes give the documented all-ones values.
+/// Whether [`copyable_footprints`] aligns each subresource to 512 bytes
+/// relative to the start of the range and adds the base after, as the host's
+/// `GetCopyableFootprints` does (`VICTORY_FOOTPRINT_RELATIVE`, on unless `0`;
+/// `0`: the base itself is rounded up to 512, as before). Port of
+/// lobomfz/VIctory-xmem PR #1143 (delacor), issue #121.
+fn footprint_relative() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FOOTPRINT_RELATIVE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FOOTPRINT_RELATIVE").is_none_or(|v| v != "0"))
+}
+
+/// Diagnostics: counts the title's calls whose base is not a multiple of 512
+/// (the only ones [`footprint_relative`] changes), said at the first ones and
+/// then at each power of two.
+#[cfg(feature = "diagnostics")]
+fn count_unaligned_base(base: u64, first: u32, count: u32, desc: Option<&ResourceDesc>) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if base.is_multiple_of(512) {
+        return;
+    }
+    let n = CALLS.fetch_add(1, Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        tracing::info!(
+            n,
+            base,
+            first,
+            count,
+            relative = footprint_relative(),
+            ?desc,
+            "footprint base: GetCopyableFootprints called with a base not a multiple of 512"
+        );
+    }
+}
+
+/// Places subresources at 512-byte boundaries in an upload buffer, relative to
+/// its start: `base` is added to each offset after the rounding, and the total
+/// is the size of the relative range ([`footprint_relative`]; off: `base`
+/// itself is rounded up). Row pitch is aligned to 512 bytes for depth/stencil
+/// planes and 256 bytes otherwise. Unknown sizes give the documented all-ones
+/// values.
 pub(crate) extern "system" fn copyable_footprints(
     _: This,
     desc: *const ResourceDesc,
@@ -839,16 +880,21 @@ pub(crate) extern "system" fn copyable_footprints(
     const PLACEMENT: u64 = 512;
     // SAFETY: the title passes a description (null is tolerated).
     let desc = unsafe { desc.as_ref() };
-    let mut end = base;
+    #[cfg(feature = "diagnostics")]
+    count_unaligned_base(base, first, count, desc);
+    // Offsets are laid out from `start` and `added` is added to each one.
+    let (start, added) = if footprint_relative() { (0, base) } else { (base, 0) };
+    let mut end = start;
     let mut known = desc.is_some();
     for i in 0..count {
         let one = desc.and_then(|d| subresource(d, first + i));
         let (layout, row_count, row_size) = match one {
             Some((mut footprint, row_count, row_size)) => {
-                footprint.offset = end.next_multiple_of(PLACEMENT);
+                let offset = end.next_multiple_of(PLACEMENT);
+                footprint.offset = added.wrapping_add(offset);
                 let pitch = u64::from(footprint.row_pitch);
                 let lines = u64::from(row_count) * u64::from(footprint.depth);
-                end = footprint.offset + pitch * lines.saturating_sub(1) + row_size;
+                end = offset + pitch * lines.saturating_sub(1) + row_size;
                 (footprint, row_count, row_size)
             }
             None => {
@@ -875,7 +921,7 @@ pub(crate) extern "system" fn copyable_footprints(
     }
     if !total.is_null() {
         // SAFETY: checked non-null.
-        unsafe { total.write(if known { end - base } else { u64::MAX }) };
+        unsafe { total.write(if known { end - start } else { u64::MAX }) };
     }
 }
 
@@ -4302,6 +4348,31 @@ mod tests {
         assert_eq!((r[0], s[0]), (16, 128));
         let (_, _, _, t) = footprints(&texture(64, 64, 71, 1), 1, 1);
         assert_eq!(t, u64::MAX, "no second subresource");
+    }
+
+    /// The host's `GetCopyableFootprints` (under Wine) for 32x8 RGBA8 with
+    /// 2 mips: offsets `base` and `base + 2048`, total 2880, whatever the
+    /// base (xmem PR #1143's fixture; base 17 gave 512 and 2560 before).
+    #[test]
+    fn upload_footprint_base_is_added_after_relative_alignment() {
+        let desc = texture(32, 8, 28, 2);
+        for base in [0, 17, 512] {
+            let mut layouts = [NO_FOOTPRINT; 2];
+            let mut total = 0;
+            copyable_footprints(
+                std::ptr::null(),
+                &desc,
+                0,
+                2,
+                base,
+                layouts.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut total,
+            );
+            assert_eq!(layouts.map(|layout| layout.offset), [base, base + 2048], "base {base}");
+            assert_eq!(total, 2880, "base {base}");
+        }
     }
 
     #[test]

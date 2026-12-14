@@ -1443,13 +1443,37 @@ fn lean() -> bool {
 /// wants its core. Called where that thread maps and submits: lifts a
 /// thread that is below normal to above it (`VICTORY_STREAM_PRIORITY=0`:
 /// left as the title set it).
+///
+/// A thread's priority is asked once, and again only after the title has
+/// set a priority since ([`title_set_priority`]), not at every mapping batch
+/// (`VICTORY_STREAM_PRIORITY_ONCE`, on unless `0`: asked every time, as
+/// before). `GetThreadPriority` is a wineserver round trip; the pool maps
+/// 590 blocks and unmaps 380 a frame (issue #111). After lobomfz/VIctory-xmem
+/// `86b74851` (PR #1009, chefulano), which keeps a per-thread flag; here the
+/// flag also falls when the title changes a priority, so a thread the title
+/// lowers again is lifted again at its next batch, as before. Our own threads
+/// set theirs once, when they start.
 pub(crate) fn lift_thread() {
+    use std::cell::Cell;
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
     static ON: LazyLock<bool> =
         LazyLock::new(|| std::env::var_os("VICTORY_STREAM_PRIORITY").is_none_or(|v| v != "0"));
+    static ONCE: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_STREAM_PRIORITY_ONCE").is_none_or(|v| v != "0"));
+    thread_local! {
+        /// The count of the title's priority changes when this thread's was
+        /// last asked.
+        static ASKED_AT: Cell<Option<u64>> = const { Cell::new(None) };
+    }
     if !*ON {
+        return;
+    }
+    // Read before the priority is asked: a change the title makes after
+    // this counts past it, and the next batch asks again.
+    let now = PRIORITIES_SET.load(Ordering::Acquire);
+    if *ONCE && ASKED_AT.get() == Some(now) {
         return;
     }
     // SAFETY: plain calls on this thread.
@@ -1459,6 +1483,16 @@ pub(crate) fn lift_thread() {
             SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
         }
     }
+    ASKED_AT.set(Some(now));
+}
+
+/// The priorities the title has set ([`title_set_priority`]).
+static PRIORITIES_SET: AtomicU64 = AtomicU64::new(0);
+
+/// Called by the title's `SetThreadPriority` once the priority is set: the
+/// threads [`lift_thread`] has asked are asked again at their next batch.
+pub(crate) fn title_set_priority() {
+    PRIORITIES_SET.fetch_add(1, Ordering::Release);
 }
 
 /// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`; the GPU side's half is
@@ -2579,6 +2613,30 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread's priority is asked once, and again after the title sets one:
+    /// a thread it lowers again is lifted again at its next batch.
+    #[test]
+    fn a_thread_the_title_lowers_again_is_lifted_again() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+        std::thread::spawn(|| {
+            // SAFETY: plain calls on this thread.
+            let thread = unsafe { GetCurrentThread() };
+            // SAFETY: as above.
+            assert_ne!(unsafe { SetThreadPriority(thread, -1) }, 0);
+            lift_thread();
+            // SAFETY: as above.
+            assert_eq!(unsafe { GetThreadPriority(thread) }, 1);
+            assert_eq!(super::super::kernel::SetThreadPriority(thread, -1), 1);
+            // SAFETY: as above.
+            assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
+            lift_thread();
+            // SAFETY: as above.
+            assert_eq!(unsafe { GetThreadPriority(thread) }, 1);
+        })
+        .join()
+        .unwrap();
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.

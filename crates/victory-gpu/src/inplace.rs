@@ -357,11 +357,21 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
+        #[cfg(feature = "diagnostics")]
+        let mut longest = 0;
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
             let twice = shown.len() == 2;
+            #[cfg(feature = "diagnostics")]
+            {
+                longest = longest.max(shown.len());
+            }
             v.pages_twice += usize::from(twice);
+        }
+        #[cfg(feature = "diagnostics")]
+        if views_counted() {
+            note_longest(longest);
         }
     }
     // This view is writable from now on: a guard over the same bytes at
@@ -374,9 +384,32 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
-    let mut v = views_mut();
-    if v.views.is_empty() {
+    #[cfg(feature = "diagnostics")]
+    if views_counted() {
+        use crate::copystat::{C, add};
+        let began = crate::clock::Instant::now();
+        let mut v = views_mut();
+        let held = crate::clock::Instant::now();
+        let (pages, scanned, longest) = forget_views(&mut v, at, len);
+        drop(v);
+        let ended = crate::clock::Instant::now();
+        add(C::ViewsGone, 1);
+        add(C::ViewsGoneNs, ended.saturating_duration_since(began).as_nanos() as u64);
+        add(C::ViewsGoneHeldNs, ended.saturating_duration_since(held).as_nanos() as u64);
+        add(C::ViewsGonePages, pages);
+        add(C::ViewsGoneScanned, scanned);
+        note_longest(longest);
         return;
+    }
+    forget_views(&mut views_mut(), at, len);
+}
+
+/// [`views_gone`] under the views' lock: the pages whose lists of views
+/// were searched, the entries of those lists, and the longest.
+fn forget_views(v: &mut Views, at: usize, len: usize) -> (u64, u64, usize) {
+    let (mut searched, mut scanned, mut longest) = (0, 0, 0);
+    if v.views.is_empty() {
+        return (searched, scanned, longest);
     }
     let end = at.saturating_add(len);
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
@@ -396,8 +429,38 @@ pub(crate) fn views_gone(at: usize, len: usize) {
                     v.pages.remove(&key);
                 }
                 v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
+                searched += 1;
+                scanned += before as u64;
+                longest = longest.max(before);
             }
         }
+    }
+    (searched, scanned, longest)
+}
+
+/// Diagnostics builds: whether [`views_gone`]'s time and the lengths of the
+/// lists of views of a physical page are counted, for the copies lines
+/// (`crate::copystat`; `VICTORY_VIEWS_COUNT`, on unless `0`). The page the
+/// title shows where it has nothing is shown in more than
+/// `crate::watch::MANY_VIEWS` places, and each of its views that goes is
+/// searched for in its list, under the views' lock (lobomfz/VIctory-xmem
+/// `8c5a1dbe` makes such a list a set past 16 views; issue #148).
+#[cfg(feature = "diagnostics")]
+fn views_counted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEWS_COUNT").is_none_or(|v| v != "0"))
+}
+
+/// Diagnostics: the longest list of views of one physical page that a view
+/// was added to or looked for in, since the last copies line and since the
+/// start ([`views_counted`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) static LONGEST_SHOWN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(feature = "diagnostics")]
+fn note_longest(n: usize) {
+    for longest in &LONGEST_SHOWN {
+        longest.fetch_max(n as u64, Ordering::Relaxed);
     }
 }
 

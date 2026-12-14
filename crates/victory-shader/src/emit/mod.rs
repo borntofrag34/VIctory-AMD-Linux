@@ -90,6 +90,7 @@ mod diff_tests;
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
+pub mod leads;
 mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
@@ -183,6 +184,16 @@ pub fn kill_continue() -> bool {
 std::thread_local! {
     /// A test's choice for [`kill_continue`], for its thread only.
     pub(crate) static TEST_KILL_CONTINUE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a normalized buffer code of up to 16 bits becomes its float by the exact-product
+/// split (`lower.rs` `norm_quotient_f32`, two float operations) instead of the integer
+/// quotient (`norm_quotient`, `exact_norm`: multiplies, divisions and remainders); on unless
+/// `VICTORY_NORM_SPLIT=0`. Both give the float nearest to the quotient. (larp PR #5515,
+/// fd9ea6be; issue #68.) Part of the translation: the shader cache keys on it.
+pub fn norm_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NORM_SPLIT").is_none_or(|v| v != "0"))
 }
 
 /// Legacy multiply-adds are fused, as RDNA 2 runs them (`VICTORY_LEGACY_FUSED=0`:
@@ -522,6 +533,7 @@ pub struct UserData {
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let _program = leads::program(container);
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -623,6 +635,71 @@ pub fn emit_with_retries(
     }
 }
 
+/// Whether `p` has a group barrier (`s_barrier`).
+fn has_barrier(p: &ir::Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+}
+
+/// The blocks closed by an `s_cbranch_execz` over a straight-line arm that sets a numeric
+/// scalar (not a lane mask) which a vector instruction reads after the join restores EXEC.
+/// On the console that scalar code runs for the whole wave as soon as one lane enters; taken
+/// lane by lane, a lane that did not enter keeps the old value. (xmem PR #1115, 6a629a7a,
+/// delacor, from larp #4114: `scalar_execz_splits`; its leaving out programs with
+/// `s_barrier` is the caller's, [`has_barrier`].)
+fn scalar_execz_arms(p: &ir::Program, st: &structure::Structured) -> Vec<usize> {
+    use crate::gfx10::{Fields, Operand};
+    use crate::ir::{EXEC, Exit, Reg};
+    p.blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(guard, block)| {
+            let Exit::Branch { taken, not_taken } = block.exit else {
+                return None;
+            };
+            if !block.insts.last().is_some_and(|inst| inst.name() == "s_cbranch_execz")
+                || st.wave_any.get(guard).copied().flatten().is_none()
+            {
+                return None;
+            }
+            let arm = &p.blocks[not_taken];
+            if arm.preds != [guard] || arm.exit != Exit::Jump(taken) {
+                return None;
+            }
+            let join = &p.blocks[taken];
+            let edge = join.preds.iter().position(|&pred| pred == not_taken)?;
+            let restore = join.insts.first()?;
+            if !matches!(restore.name(), "s_mov_b32" | "s_mov_b64" | "s_or_b32" | "s_or_b64")
+                || restore.write(Reg::S(EXEC)).is_none()
+            {
+                return None;
+            }
+            join.phis
+                .iter()
+                .any(|phi| {
+                    let Reg::S(reg @ 0..=105) = phi.reg else {
+                        return false;
+                    };
+                    !st.masks.contains_key(&phi.value)
+                        && !st.highs.contains_key(&phi.value)
+                        && arm.insts.iter().any(|inst| {
+                            matches!(inst.fields, Fields::Sop { .. }) && inst.write(phi.reg) == Some(phi.args[edge])
+                        })
+                        && join.insts[1..].iter().any(|inst| {
+                            let Fields::Valu(valu) = &inst.fields else {
+                                return false;
+                            };
+                            inst.read(phi.reg) == Some(phi.value)
+                                && valu
+                                    .src
+                                    .iter()
+                                    .any(|operand| matches!(operand, Operand::Scalar { code, .. } if *code == reg))
+                        })
+                })
+                .then_some(guard)
+        })
+        .collect()
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -634,6 +711,35 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // A numeric scalar set behind a per-lane skip and read after the join: those skips taken
+    // wave-wide up front, as the console takes them ([`scalar_execz_arms`], [`widen`]).
+    // Otherwise, or where that does not translate, the per-lane form below as before. Not in
+    // a program with a group barrier: in a group of several console waves the waves would
+    // decide on their own and one could skip a barrier the others wait at. A console wave
+    // run as two host waves takes a wave-wide branch through group barriers: only with
+    // `VICTORY_WAVE_WIDE=1`, as further down; `VICTORY_WAVE_WIDE=0` turns this off.
+    // (xmem PR #1115, 6a629a7a, delacor, from larp #4114; issue #68.)
+    if native.stage == HwStage::Cs && !has_barrier(p) {
+        let arms = scalar_execz_arms(p, st);
+        if !arms.is_empty() {
+            leads::hit(leads::Lead::ExeczScalar);
+            let halves = native.wave64 && lower::host_max_wave() == 32;
+            let wide = std::env::var_os("VICTORY_WAVE_WIDE");
+            let on = if halves { wide.is_some_and(|v| v == "1") } else { wide.is_none_or(|v| v != "0") };
+            if on {
+                let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+                match widen(c, native, p, &arms, why) {
+                    Ok((shader, wave)) if !(halves && wave == Some(64)) => return Ok(shader),
+                    other => {
+                        if why && let Err(e) = other {
+                            eprintln!("WAVE64-WIDE scalar skips: {e}");
+                        }
+                    }
+                }
+                lower::take_needs();
+            }
+        }
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -735,7 +841,7 @@ pub fn emit(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why);
+                        let again = widen(c, native, base, &[], why);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
@@ -797,7 +903,7 @@ pub fn emit(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
+            let again = widen(c, native, p, &[], std::env::var_os("VICTORY_WAVE_WHY").is_some());
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -829,10 +935,13 @@ pub fn emit(
 /// it translates or a branch cannot be widened. Only where a thread group is one console
 /// wave: with several, the waves of a group would decide differently and a barrier inside
 /// such a branch would wait for threads that never come.
+///
+/// `initial`: branches taken wave-wide from the first try (`emit`'s scalar skips).
 fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
+    initial: &[usize],
     why: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
@@ -851,7 +960,7 @@ fn widen(
         }
         _ => return Err(NOT),
     }
-    let mut wide = std::collections::HashSet::new();
+    let mut wide: std::collections::HashSet<usize> = initial.iter().copied().collect();
     loop {
         let st = structure::structure_wide(p, &wide)?;
         let io = io::raise(p, native)?;
@@ -3383,11 +3492,7 @@ mod barycentric_tests {
         ];
         for (mask, shader) in shaders {
             let shader = shader.unwrap_or_else(|e| panic!("mask {mask}: {e}"));
-            if let Ok(mut v) =
-                validator::Validator::load(validator::Validator::default_path().as_deref())
-            {
-                v.validate(&mut shader.dxil.clone()).unwrap();
-            }
+            validate(&shader);
         }
         // Masks whose lanes differ stay refused: a pixel program has no
         // console lane numbers to pick their bits by.
@@ -3873,5 +3978,163 @@ mod barycentric_tests {
                 "{err}"
             );
         }
+    }
+}
+
+/// [`emit`]'s wave-wide scalar skips (xmem PR #1115's cases; issue #68).
+#[cfg(test)]
+mod scalar_skip_tests {
+    use super::{emit, emit_program, scalar_execz_arms};
+    use crate::dxbc::Container;
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_BARRIER: u32 = 0xBF8A_0000;
+
+    /// xmem PR #1115's program (wave64): `s16 = 1; if (t == s0) { s16 = 2 }`, the join
+    /// restoring EXEC, then every lane storing s16 at its index. On the console every lane of
+    /// the wave holding thread s0 stores 2, the other waves 1. `inside`: an `s_barrier` in the
+    /// arm; `after`: one after the restore.
+    fn scalar_skip(inside: bool, after: bool) -> Vec<u32> {
+        let mut words = vec![
+            0xBE90_0381,                     // s_mov_b32 s16, 1
+            0x7D84_0000,                     // v_cmp_eq_u32 vcc, s0, v0
+            0xBE94_246A,                     // s_and_saveexec_b64 s[20:21], vcc
+            0xBF88_0001 + u32::from(inside), // s_cbranch_execz over the arm
+            0xBE90_0382,                     // s_mov_b32 s16, 2
+        ];
+        if inside {
+            words.push(S_BARRIER);
+        }
+        words.push(0xBEFE_0414); // s_mov_b64 exec, s[20:21]
+        if after {
+            words.push(S_BARRIER);
+        }
+        words.extend([
+            0x7E0A_0210, // v_mov_b32 v5, s16
+            0x340C_0082, // v_lshlrev_b32 v6, 2, v0
+            0xE070_1000,
+            0x8002_0506, // buffer_store_dword v5, v6, s[8:11], 0 offen
+        ]);
+        words
+    }
+
+    /// A wave64 compute program of `threads` threads with 4 root constants in s0..s3 and a
+    /// raw UAV's descriptor in s[8:11], then `body` (wave64_tests' `native_of`).
+    fn native_of(body: &[u32], threads: u32) -> NativeProgram {
+        let mut words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+            125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+        ];
+        words.extend_from_slice(body);
+        words.push(0xBF81_0000);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [threads, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// The program through [`emit`] and in its per-lane form, on a host of `host_wave`-lane
+    /// waves; and the blocks [`scalar_execz_arms`] finds.
+    fn emitted_and_per_lane(native: &NativeProgram, host_wave: u32) -> (Vec<u8>, Vec<u8>, Vec<usize>) {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, native).expect("io::raise");
+        let container = crate::dxbc::build(&[]);
+        let c = Container::parse(&container).unwrap();
+        let arms = scalar_execz_arms(&p, &st);
+        super::lower::set_thread_max_wave(Some(host_wave));
+        let emitted = emit(&c, native, &p, &st, &io, &res);
+        let per_lane = emit_program(&c, native, &p, &st, &io, &res);
+        super::lower::set_thread_max_wave(None);
+        let emitted = emitted.expect("emit").dxil;
+        let per_lane = per_lane.expect("the per-lane form").0.dxil;
+        (emitted, per_lane, arms)
+    }
+
+    /// The skip over a numeric scalar read after the join is found, and taken wave-wide
+    /// (other than the per-lane form) in groups of one console wave and of two; in a program
+    /// with a group barrier, in the arm or after the join, the per-lane form stays (xmem's
+    /// rule: the waves of a group could part around the barrier).
+    #[test]
+    fn a_scalar_set_behind_an_execz_skip_is_taken_wave_wide_without_a_barrier() {
+        if std::env::var_os("VICTORY_WAVE_WIDE").is_some() {
+            return;
+        }
+        for (threads, inside, after, widened) in [
+            (64, false, false, true),
+            (128, false, false, true),
+            (64, false, true, false),
+            (128, false, true, false),
+            (64, true, false, false),
+            (128, true, false, false),
+        ] {
+            let label = format!("{threads} threads, barrier in the arm {inside}, after the join {after}");
+            let (emitted, per_lane, arms) = emitted_and_per_lane(&native_of(&scalar_skip(inside, after), threads), 64);
+            assert_eq!(arms.len(), 1, "{label}: {arms:?}");
+            assert_eq!(emitted != per_lane, widened, "{label}");
+        }
+    }
+
+    /// Two host waves to a console wave (a host of 32-lane waves): left per-lane unless
+    /// `VICTORY_WAVE_WIDE=1` (the form with group barriers in branches that lost the card).
+    #[test]
+    fn a_scalar_execz_skip_is_left_per_lane_when_two_host_waves_make_a_console_wave() {
+        if std::env::var_os("VICTORY_WAVE_WIDE").is_some() {
+            return;
+        }
+        let (emitted, per_lane, arms) = emitted_and_per_lane(&native_of(&scalar_skip(false, false), 64), 32);
+        assert_eq!(arms.len(), 1);
+        assert_eq!(emitted, per_lane);
+    }
+
+    /// Nothing found when the vector code after the join does not read the scalar.
+    #[test]
+    fn an_execz_skip_whose_scalar_is_not_read_is_not_found() {
+        let mut words = scalar_skip(false, false);
+        assert_eq!(words[6], 0x7E0A_0210);
+        words[6] = 0x7E0A_0281; // v_mov_b32 v5, 1 in place of the read of s16
+        let native = native_of(&words, 64);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        assert!(scalar_execz_arms(&p, &st).is_empty());
     }
 }

@@ -54,8 +54,11 @@ pub mod structure;
 /// it all 25,694 translations come out as before, and 195 are refused either
 /// way; 0x4c00_000d (issue #145): with `VICTORY_HWRT`, a lifted query's ray is
 /// traced only when it is one (no NaN, t min not past t max), after larp's
-/// guard; nothing changes without the switch.)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_000d;
+/// guard; nothing changes without the switch; 0x4c00_000e (issue #68): skips over a
+/// numeric scalar read after their join taken wave-wide in programs without a group barrier
+/// (xmem #1115, 1 program), normalized codes' quotient by `fma(f, hi, f * lo)`
+/// (`VICTORY_NORM_SPLIT`, larp #5515, 9,764 programs).)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_000e;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

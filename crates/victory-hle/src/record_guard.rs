@@ -18,10 +18,16 @@
 //! The type-0x1A pusher (+0x4e4e010, `(set, ..) -> record`) cannot refuse a
 //! push, so at its entry, when the push would take the set's used bytes
 //! past [`NEAR`] and its live records are that many too, the oldest live
-//! records are killed with the title's own kill (+0x4e4e790, as its dedup
-//! does) until the live bytes are at most [`KEEP`], the title's compaction
-//! (+0x5296600) runs on the set, and the push goes on into a set of about
-//! 680 records. A set whose record walk does not add up is left alone.
+//! type-0x1A records are killed with the title's own kill (+0x4e4e790, as
+//! its dedup does) until the live bytes are at most [`KEEP`], the title's
+//! compaction (+0x5296600) runs on the set, and the push goes on into a set
+//! of about 680 records. Live records of other types (other systems' in a
+//! shared set) are never killed and count as kept: when they alone pass
+//! [`KEEP`], the kills only make room for the push under [`NEAR`], and when
+//! they pass even that, room for it under the limit itself ([`target`]).
+//! `VICTORY_RECORD_GUARD_ANY_TYPE=1` kills the oldest live records of any
+//! type down to [`KEEP`], as before. A set whose record walk does not add up
+//! is left alone.
 //!
 //! The count line ("record guard: N record-set overflows prevented", at the
 //! first and then at most every 30 s) says whether the case happens; the
@@ -32,7 +38,10 @@
 //! `apps/darner/src/record_guard.rs`), itself from Gimzzy-Larp 3.0.0
 //! (`LARP_RECSET_GUARD`, `crates/larp-hle/src/recguard.rs`). The same
 //! places (our image is the build Darner's table is for: every byte below
-//! is compared before the hook goes in), test and remedy.
+//! is compared before the hook goes in), test and remedy. The type-0x1A-only
+//! kills and the targets past [`KEEP`] from gamingwithhomie/larp db0d228a
+//! (#6203, `LARP_RECORD_SET_GUARD`, `oldest_live_to_kill` and
+//! `plan_record_set_trim` in `apps/larp/src/hooks.rs`); issue #135 point 1.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -107,6 +116,12 @@ const NEAR: u32 = 0xff00;
 const KEEP: u32 = 0x8000;
 /// A type-0x1A record's size, which each push adds.
 const PUSH: u32 = 0x30;
+/// The most bytes a set's records may use: past it the capacity stored in
+/// 16 bits wraps.
+const LIMIT: u32 = 0xffe0;
+/// The type of record the hooked pusher writes: the only type the guard
+/// kills (unless `VICTORY_RECORD_GUARD_ANY_TYPE=1`).
+const OWN_TYPE: u8 = 0x1a;
 /// The least time between two count lines.
 const LINE_EVERY_MS: u64 = 30_000;
 
@@ -195,16 +210,18 @@ fn live(recs: &[(u64, u8, u8)]) -> u32 {
     recs.iter().filter(|r| r.2 != 0).map(|r| u32::from(r.1)).sum()
 }
 
-/// Which records to kill, the oldest live first, so that the live bytes
-/// are at most `keep`: their addresses, and the live bytes left.
-fn oldest_to_kill(recs: &[(u64, u8, u8)], keep: u32) -> (Vec<u64>, u32) {
+/// Which records to kill, the oldest live type-0x1A records first, so that
+/// the live bytes are at most `keep`: their addresses, and the live bytes
+/// left. Live records of other types are never killed and count as kept;
+/// `any_type`: the oldest live records of any type (as before).
+fn oldest_to_kill(recs: &[(u64, u8, u8)], keep: u32, any_type: bool) -> (Vec<u64>, u32) {
     let mut left = live(recs);
     let mut kill = Vec::new();
     for &(at, size, ty) in recs.iter().rev() {
         if left <= keep {
             break;
         }
-        if ty != 0 {
+        if ty != 0 && (any_type || ty == OWN_TYPE) {
             kill.push(at);
             left -= u32::from(size);
         }
@@ -212,11 +229,42 @@ fn oldest_to_kill(recs: &[(u64, u8, u8)], keep: u32) -> (Vec<u64>, u32) {
     (kill, left)
 }
 
+/// The live bytes the kills aim at in `recs`, and the most bytes the set
+/// may use after the remedy for the push to go in: [`KEEP`] under [`NEAR`]
+/// when the live records of other types alone are at most [`KEEP`] (always
+/// with `any_type`, which kills them too); else just room for the push
+/// under [`NEAR`]; else, when those records alone leave no room even
+/// there, room for it under [`LIMIT`].
+fn target(recs: &[(u64, u8, u8)], any_type: bool) -> (u32, u32) {
+    if any_type {
+        return (KEEP, NEAR);
+    }
+    let other: u32 =
+        recs.iter().filter(|r| r.2 != 0 && r.2 != OWN_TYPE).map(|r| u32::from(r.1)).sum();
+    if other <= KEEP {
+        (KEEP, NEAR)
+    } else if other + PUSH <= NEAR {
+        (NEAR - PUSH, NEAR)
+    } else {
+        (LIMIT - PUSH, LIMIT)
+    }
+}
+
+/// What the remedy does to a set: the records to kill (maybe none: it
+/// compacts the set all the same), and the most bytes the set may use
+/// after it for the push to go in.
+#[derive(Debug, PartialEq, Eq)]
+struct Trim {
+    kill: Vec<u64>,
+    room: u32,
+}
+
 /// What a push into `h` asks of the guard: `None` when it stays under the
 /// limit, or when the dead records the title's own compaction reclaims at
-/// its next grow are enough; else the records to kill. `Err` when the set
-/// is near but its walk does not add up.
-fn plan(h: &Head, rd: impl Fn(u64) -> [u8; 16]) -> Result<Option<Vec<u64>>, ()> {
+/// its next grow are enough; else the records to kill ([`oldest_to_kill`]
+/// down to [`target`]). `Err` when the set is near but its walk does not
+/// add up.
+fn plan(h: &Head, rd: impl Fn(u64) -> [u8; 16], any_type: bool) -> Result<Option<Trim>, ()> {
     if u32::from(h.used) + PUSH <= NEAR {
         return Ok(None);
     }
@@ -224,7 +272,16 @@ fn plan(h: &Head, rd: impl Fn(u64) -> [u8; 16]) -> Result<Option<Vec<u64>>, ()> 
     if live(&recs) + PUSH <= NEAR {
         return Ok(None);
     }
-    Ok(Some(oldest_to_kill(&recs, KEEP).0))
+    let (keep, room) = target(&recs, any_type);
+    Ok(Some(Trim { kill: oldest_to_kill(&recs, keep, any_type).0, room }))
+}
+
+/// `VICTORY_RECORD_GUARD_ANY_TYPE=1`: the oldest live records of any type
+/// are killed, down to [`KEEP`] (the guard before larp db0d228a); else
+/// type-0x1A records only. Read once.
+fn any_type() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RECORD_GUARD_ANY_TYPE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The header of the set at `c`.
@@ -300,7 +357,7 @@ unsafe extern "C" fn pushing(regs: *mut Regs) {
         return;
     }
     if !acting() {
-        if matches!(plan(&h, record_bytes), Ok(Some(_))) {
+        if matches!(plan(&h, record_bytes, any_type()), Ok(Some(_))) {
             let n = PASSED_OFF.fetch_add(1, Relaxed) + 1;
             if n <= 16 {
                 tracing::warn!(
@@ -314,8 +371,8 @@ unsafe extern "C" fn pushing(regs: *mut Regs) {
         }
         return;
     }
-    let kill = match plan(&h, record_bytes) {
-        Ok(Some(kill)) => kill,
+    let Trim { kill, room } = match plan(&h, record_bytes, any_type()) {
+        Ok(Some(trim)) => trim,
         Ok(None) => return,
         Err(()) => {
             if BROKEN.fetch_add(1, Relaxed) < 16 {
@@ -345,17 +402,19 @@ unsafe extern "C" fn pushing(regs: *mut Regs) {
     let _ = BUSY.try_with(|b| b.set(false));
     // SAFETY: as above.
     let after = unsafe { head(c) };
-    let ok = records(&after, record_bytes).is_some() && u32::from(after.used) + PUSH <= NEAR;
+    let ok = records(&after, record_bytes).is_some() && u32::from(after.used) + PUSH <= room;
     if !ok && AFTER_BAD.fetch_add(1, Relaxed) < 16 {
         tracing::warn!(
-            "record guard: set {c:#x} after the remedy does not add up or is still near the limit: count \
-             {} used {:#x} cap {:#x} (before: count {} used {:#x} cap {:#x})",
+            "record guard: set {c:#x} after the remedy does not add up or has no room for the push under \
+             {room:#x}: count {} used {:#x} cap {:#x} (before: count {} used {:#x} cap {:#x}; {} records \
+             killed)",
             after.count,
             after.used,
             after.cap,
             h.count,
             h.used,
-            h.cap
+            h.cap,
+            kill.len()
         );
     }
     let n = PREVENTED.fetch_add(1, Relaxed) + 1;
@@ -436,27 +495,52 @@ pub unsafe fn install_asked(base: usize, size: usize, retail: bool) {
         tracing::warn!(error = %e, "record guard: not placed; {WITHOUT}");
         return;
     }
-    tracing::info!(
-        "record guard: on (VICTORY_RECORD_GUARD=0 turns it off): at the type-0x1a pusher +{PUSHER:#x}, a push \
-         past {NEAR:#x} live bytes drops the set's oldest records to {KEEP:#x} and compacts it first"
-    );
+    if any_type() {
+        tracing::info!(
+            "record guard: on (VICTORY_RECORD_GUARD=0 turns it off): at the type-0x1a pusher +{PUSHER:#x}, a \
+             push past {NEAR:#x} live bytes drops the set's oldest records of any type to {KEEP:#x} and compacts \
+             it first (VICTORY_RECORD_GUARD_ANY_TYPE=1)"
+        );
+    } else {
+        tracing::info!(
+            "record guard: on (VICTORY_RECORD_GUARD=0 turns it off): at the type-0x1a pusher +{PUSHER:#x}, a \
+             push past {NEAR:#x} live bytes drops the set's oldest type-0x1a records to {KEEP:#x} (only room \
+             for the push when other types fill the set) and compacts it first"
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A set of `n` type-0x1A records (newest first) in a buffer of `cap`
-    /// bytes at 0x10_0000.
-    fn set(n: usize, cap: u16) -> (Vec<u8>, Head) {
+    /// A set of records of these types (newest first), 0x30 bytes each, in a
+    /// buffer of `cap` bytes at 0x10_0000.
+    fn set_of(types: &[u8], cap: u16) -> (Vec<u8>, Head) {
         let mut buf = vec![0u8; usize::from(cap)];
-        let used = n * 0x30;
+        let used = types.len() * 0x30;
         let start = usize::from(cap) - used;
-        for i in 0..n {
+        for (i, &ty) in types.iter().enumerate() {
             buf[start + i * 0x30 + SIZE_AT] = 0x30;
-            buf[start + i * 0x30 + TYPE_AT] = 0x1a;
+            buf[start + i * 0x30 + TYPE_AT] = ty;
         }
-        (buf, Head { base: 0x10_0000, count: n as u16, used: used as u16, cap })
+        (buf, Head { base: 0x10_0000, count: types.len() as u16, used: used as u16, cap })
+    }
+
+    /// A set of `n` type-0x1A records.
+    fn set(n: usize, cap: u16) -> (Vec<u8>, Head) {
+        set_of(&vec![OWN_TYPE; n], cap)
+    }
+
+    /// `new` records of type 0x1A, newest, then `old` of `other`.
+    fn mixed(new: usize, old: usize, other: u8) -> (Vec<u8>, Head) {
+        let mut types = vec![OWN_TYPE; new];
+        types.extend(std::iter::repeat_n(other, old));
+        set_of(&types, 0xffe0)
+    }
+
+    fn kills(h: &Head, buf: &[u8], any_type: bool) -> Trim {
+        plan(h, rd(buf, h.base), any_type).unwrap().unwrap()
     }
 
     fn rd(buf: &[u8], base: u64) -> impl Fn(u64) -> [u8; 16] + '_ {
@@ -477,20 +561,23 @@ mod tests {
     #[test]
     fn a_set_under_the_limit_is_left_alone() {
         let (buf, h) = set(1000, 0xffe0);
-        assert_eq!(plan(&h, rd(&buf, h.base)), Ok(None));
+        assert_eq!(plan(&h, rd(&buf, h.base), false), Ok(None));
     }
 
     /// 1,364 records: the next push passes 0xFF00 bytes; the oldest are
-    /// killed down to 0x8000 live bytes.
+    /// killed down to 0x8000 live bytes, either way.
     #[test]
     fn a_full_set_loses_its_oldest_half() {
         let (buf, h) = set(1364, 0xffe0);
         let recs = records(&h, rd(&buf, h.base)).unwrap();
-        let kill = plan(&h, rd(&buf, h.base)).unwrap().unwrap();
-        let (_, left) = oldest_to_kill(&recs, KEEP);
-        assert!(left <= KEEP && left + 0x30 > KEEP);
-        assert_eq!(kill[0], recs.last().unwrap().0, "the oldest first");
-        assert_eq!(kill.len() + (left / 0x30) as usize, 1364);
+        for any_type in [false, true] {
+            let Trim { kill, room } = kills(&h, &buf, any_type);
+            let (_, left) = oldest_to_kill(&recs, KEEP, any_type);
+            assert!(left <= KEEP && left + 0x30 > KEEP);
+            assert_eq!(kill[0], recs.last().unwrap().0, "the oldest first");
+            assert_eq!(kill.len() + (left / 0x30) as usize, 1364);
+            assert_eq!(room, NEAR);
+        }
     }
 
     /// Near the limit but mostly dead: the title's own compaction will do.
@@ -501,14 +588,75 @@ mod tests {
         for i in 0..700 {
             buf[start + i * 0x30 + TYPE_AT] = 0;
         }
-        assert_eq!(plan(&h, rd(&buf, h.base)), Ok(None));
+        assert_eq!(plan(&h, rd(&buf, h.base), false), Ok(None));
+    }
+
+    /// The oldest 564 records of another type (0x05), the newest 800 of
+    /// type 0x1A: only type-0x1A records are killed, the oldest of them
+    /// first, down to 0x8000 live bytes with the other type's counted as
+    /// kept, and the newest 118 stay; with `any_type`, as before, the
+    /// other type's records go first.
+    #[test]
+    fn only_type_0x1a_records_are_killed_in_a_mixed_set() {
+        let (buf, h) = mixed(800, 564, 0x05);
+        let recs = records(&h, rd(&buf, h.base)).unwrap();
+        let ty = |at: u64| recs.iter().find(|r| r.0 == at).unwrap().2;
+        let Trim { kill, room } = kills(&h, &buf, false);
+        assert_eq!(kill.len(), 682);
+        assert!(kill.iter().all(|&at| ty(at) == OWN_TYPE));
+        assert_eq!(kill[0], recs[799].0, "the oldest type-0x1a record first");
+        assert_eq!(*kill.last().unwrap(), recs[118].0, "the newest 118 kept");
+        let (_, left) = oldest_to_kill(&recs, KEEP, false);
+        assert!(left <= KEEP && left + 0x30 > KEEP);
+        assert_eq!(room, NEAR);
+
+        let Trim { kill, .. } = kills(&h, &buf, true);
+        assert_eq!(kill.len(), 682);
+        assert_eq!(kill[0], recs[1363].0);
+        assert!(kill[..564].iter().all(|&at| ty(at) == 0x05));
+        assert!(kill[564..].iter().all(|&at| ty(at) == OWN_TYPE));
+    }
+
+    /// Other types alone past 0x8000 bytes (1,300 records): only room for
+    /// the push under 0xFF00 is made, from the oldest type-0x1A records,
+    /// the newer ones kept: 1,364 records plus the push in 1,360 slots.
+    #[test]
+    fn other_types_past_keep_leave_room_for_the_push() {
+        let (buf, h) = mixed(64, 1300, 0x05);
+        let recs = records(&h, rd(&buf, h.base)).unwrap();
+        let want: Vec<u64> = recs[59..64].iter().rev().map(|r| r.0).collect();
+        assert_eq!(kills(&h, &buf, false), Trim { kill: want, room: NEAR });
+        // Before, the oldest records were killed down to 0x8000, whatever
+        // their type.
+        let Trim { kill, room } = kills(&h, &buf, true);
+        assert_eq!((kill.len(), room), (682, NEAR));
+        assert_eq!(kill[0], recs[1363].0);
+    }
+
+    /// Other types alone fill 0xFF00 bytes: no room under 0xFF00 can be
+    /// made from type-0x1A records, so room for the push under 0xFFE0 is.
+    #[test]
+    fn other_types_past_near_aim_at_the_limit() {
+        let (buf, h) = mixed(4, 1360, 0x05);
+        let recs = records(&h, rd(&buf, h.base)).unwrap();
+        assert_eq!(kills(&h, &buf, false), Trim { kill: vec![recs[3].0], room: LIMIT });
+    }
+
+    /// A set of other types only: nothing of theirs is killed (the set is
+    /// compacted, the check after says the push has no room); with
+    /// `any_type` its oldest are killed down to 0x8000.
+    #[test]
+    fn a_set_of_other_types_only_is_not_killed_from() {
+        let (buf, h) = set_of(&[0x05; 1364], 0xffe0);
+        assert_eq!(kills(&h, &buf, false), Trim { kill: Vec::new(), room: LIMIT });
+        assert_eq!(kills(&h, &buf, true).kill.len(), 682);
     }
 
     #[test]
     fn a_set_that_does_not_add_up_is_refused() {
         let (mut buf, h) = set(1364, 0xffe0);
         buf[0xffe0 - 1364 * 0x30 + 0x30 + SIZE_AT] = 0x08;
-        assert_eq!(plan(&h, rd(&buf, h.base)), Err(()));
+        assert_eq!(plan(&h, rd(&buf, h.base), false), Err(()));
         let (buf, mut h) = set(10, 0x200);
         h.count = 11;
         assert!(records(&h, rd(&buf, h.base)).is_none());

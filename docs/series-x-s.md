@@ -1071,6 +1071,146 @@ out): nothing to gain there. Compacted-size requests: ~3 a frame.
 The café and the interview ahead in each round, the pool in two of three; films alike, no line
 from the card.
 
+## The record guard kills type-0x1a records only (`VICTORY_RECORD_GUARD_ANY_TYPE=1`: as before; issue #135 point 1; 2026-12-14)
+
+The record guard (`VICTORY_RECORD_GUARD`, on) hooks the pusher of the title's type-0x1a records and,
+before a push takes a set past 0xFF00 bytes, kills the set's oldest live records and compacts it.
+It killed the oldest live records of any type down to 0x8000 bytes. A set can hold other types too
+(other systems' records, which the title's compaction drops as dead or duplicate as usual), so it
+now kills type-0x1a records only, the oldest first, and counts the other types' bytes as kept, as
+gamingwithhomie/larp db0d228a (#6203, `LARP_RECORD_SET_GUARD`) does. When the other types alone
+pass 0x8000 bytes the kills stop at room for the push under 0xFF00, and when they pass even that,
+at room for it under 0xFFE0 (the most a set holds before its 16-bit capacity wraps); a set of
+other types only is compacted and nothing of it killed. The check after the remedy takes that room
+as its bound. `VICTORY_RECORD_GUARD_ANY_TYPE=1`: any type down to 0x8000, as before.
+
+Preventive: the guard has never acted here (the fullest set seen held 0x8010 bytes in 29 min of
+play in town; which types it held is not logged), so no run tells the two apart; unit tests on
+mixed sets (larp's cases: a mixed set, other types past 0x8000, other types past 0xFF00, other
+types only). larp's table of the set's owners by thread and its lock around the remedy are not
+taken.
+
+## The title's 1D tiling probe given a texture computer (`VICTORY_XG_1D_PROBE`, on; issue #135 point 2; 2026-12-14)
+
+gamingwithhomie/larp #6242: the title asks `XGCreateTextureComputer` for a 1x1 1D texture with no
+format (0) and no mips (0), in the 64 KiB display mode (layout 0x10a), flags 0x300000, and calls
+the computer's 64 KiB tiling (slot 0x50) without looking at the result; we refused it
+(`E_INVALIDARG`, the pointer not written), so the title would call through a pointer it never got
+(larp: a crash at +0x344283 about 19 s in). As larp 342140d2 (#6248): that exact description gets
+a computer of a one-byte element (`R8_UNORM`) and one mip, its mode kept, said once in the log;
+any other description is as before (a unit test: the probe tiles in one 64 KiB tile; width 2,
+format 0xFFFFFFFF or one mip are still refused). `=0`: refused, as before. Preventive: never seen
+here.
+
+## The console sampler's secondary level bias (`VICTORY_SECONDARY_BIAS=1`, off; issue #66 point 2; 2026-12-14)
+
+The console's sampler description (`CreateSamplerX`, 27 words) has two level biases: word 11
+(`LOD_BIAS`) and word 12 (`LOD_BIAS_SEC`, -2 to 1.9375), both added to the computed level on the
+console. We took word 11 alone. iceboerg00/larp-amd 4.7 (5414ec2a, `LARP_SECONDARY_BIAS`, on there;
+from SousaTrashBin/larp 6827d49) reads the title's upscaler bias in word 12 (about -1.58 at two
+thirds of the output, -2 at half): without it textures are sampled for the render size, not the
+output's, so they come out softer. With the switch the host sampler's bias is word 11 plus word
+12 (the second held to its field's range, a word that is no number taken as 0, the sum to the
+host's -16 to 15.99). Off by default: it changes the picture, to be judged by eye. Each new pair
+of the two words (the first 16) is said in the log, with the switch off too ("samplers: the
+title's level biases", `first`, `second`, `host`), which says whether the title writes word 12 at
+all.
+
+No cache keeps a sampler made the other way: a view keeps the title's 27 words (the view table
+and its lock-free copy store words), the host sampler is made from them when the view is, and the
+switch is read once a run. The static samplers of shader code are decoded from the shader's own
+words (their bias stored in the shader cache) and do not go through this; their own secondary
+bias (bits 14-19 of word 2) is still left out. To judge: the same save and settings with and
+without `VICTORY_SECONDARY_BIAS=1`, at the prison and on the shores, by eye (texture sharpness),
+with the log's bias pairs at hand. Done on 2026-12-14: the title writes word 12 = -1.585 at the
+boat save; the films with `=1` came out 2-9 % sharper (Laplacian), and Carlos, watching both runs
+on his sea-shore save, preferred the picture without it: left off.
+
+## Processor-side switches for the pool (issue #148; 2026-12-14)
+
+Leads from other lines for what larp does differently on the processor side, each behind a
+switch, to be measured at the pool by turns.
+
+- **`VICTORY_DSTORAGE_WORKERS=<n>`** (1 to 64; unset: 4, or one per logical processor when
+  fewer; `=0`: one per logical processor, 24 here, as before): how many DirectStorage workers
+  start. At the pool they compete with the list threads (142 ms of processor time a frame);
+  iceboerg00/larp-amd 4.7 (`5414ec2a`, `LARP_DSTORAGE_WORKERS`) starts at most 4. The log's
+  `dstorage: workers` line gives the count started. Measured (series dsw, boat save by turns,
+  ray tracing on, 3 runs a side, filmed, `=4` against 24): pool 38.7 -> 39.4 fps (p90 low
+  28.4 -> 28.8), its slowest 8 s 36.6 -> 37.9, café 59.4 -> 59.8, interview 83.0 -> 83.2 with
+  its p90 low 65.2 -> 69.8 in each round; the films' sharpness by 10 s windows alike (no late
+  textures). On by default since then.
+- **`VICTORY_STREAM_PRIORITY_ONCE`** (on; `=0`: as before): the thread that maps a batch of
+  pages (`XMemMapPhysicalPagesScatter`, the many-page mapper of tile mappings) asked its own
+  priority at every batch, to lift it from below normal (`VICTORY_STREAM_PRIORITY`); that is a
+  wineserver round trip, and the pool maps 590 blocks and unmaps 380 a frame (#111). Now a thread
+  asks once, and again only after the title has set a priority since (every `SetThreadPriority`
+  of the title goes through ours and counts), so a thread the title lowers again is lifted again
+  at its next batch, as before; our own threads set theirs once, when they start. After
+  lobomfz/VIctory-xmem `86b74851` (PR #1009), whose flag does not fall. On by default as it
+  cannot change a priority the old way would have set. Measured (series spo, the same protocol,
+  `=0` against on): pool 40.3 -> 40.1 fps, café 60.3 -> 60.6, the pool's slowest 8 s 36.8 ->
+  37.9: neutral, kept on (a wineserver round trip less a batch).
+- **`VICTORY_VIEWS_COUNT`** (diagnostics builds, on; `=0`: not counted), a count, nothing
+  changes: the runtime keeps, for each physical page, the list of the addresses that show it, and
+  each view that goes is searched for in its page's list under the views' lock
+  (`inplace::views_gone`). The page the title shows where it has nothing is shown in more than
+  64 places (`MANY_VIEWS`); lobomfz/VIctory-xmem `8c5a1dbe` (PR #1009) makes such a list a set past
+  16 views (`CopyPageMappingsBatchX` fills: `job_map_ms` -5.3 % there). Every copies line (5 s)
+  now says `views of physical pages let go per frame (VICTORY_VIEWS_COUNT): <n> calls <ms> ms
+  (<ms> ms holding the views' lock), <n> pages' lists of views searched, <n> entries in them; the
+  longest list of views of one page <n> since the last line, <n> since the start`. Read in the
+  dsw runs at the boat save: 15-89 calls a frame, 0.01-0.07 ms, the longest list 9 views since
+  the start: `8c5a1dbe` not ported.
+
+## Issue #68's translator leads counted over the archive (`VICTORY_SHADER_LEADS=1`, off; 2026-12-14)
+
+Six translator fixes from other trees waited in issue #68, each behind a count of the programs
+it would change. With `VICTORY_SHADER_LEADS=1` a translation notes which of the kept cases its
+program meets, once a program however often its stages run; nothing in what is translated
+changes. The switch is not part of the shader cache's key, so the count runs over an empty
+cache or one another build made (whose entries `victory shaders` translates again; a cache of
+the same build serves them untranslated). `victory shaders` prints after its own count one line
+a case, `  <programs>  programs #68.<tag> <case>  (e.g. <hash>)`, zeros included, and the first
+time a program meets a case `SHADER-LEAD <tag> <hash>` on stderr:
+
+| tag | case |
+|---|---|
+| 5a | a compute program without `s_barrier` where a numeric SGPR set by a straight-line arm under `s_cbranch_execz` is read by a vector instruction after EXEC is restored |
+| 6a | `norm_quotient` (UNORM and SNORM codes of 2 to 16 bits) |
+
+Counted over `shaders.rpf` (`count.sh`, `VICTORY_PORT_CBV=1`, 2026-12-14): 5a 1 program
+(`e6ac855a4cddb16d`), 6a 9,764 (`ec396a1835040cda`); 195 refusals with the counters as without,
+and no translation changed by them. Leads 1 to 4 were counted at 0 programs over the archive
+(1: `widen` taking a branch wave-wide around an `s_barrier` in a group of several console waves,
+larp #5980; 2: blocks the entry does not reach left by `ir::build`, `thread_edges` and the
+second forms, xmem bf0cb2a7; 3: inline floats in 64-bit operands and in 16-bit integer
+operations, xmem #1072 and #1088; 4: `image_sample_d` with A16 and `_g16` samples, xmem #1102),
+and were not ported, by #68's rule (a count of 0 is noted and the lead stops there).
+
+Lead 5 as ported: in a compute program without `s_barrier`, the skips 5a finds are taken
+wave-wide from the first try (`widen` from those branches), so the arm's scalar code runs for
+the whole console wave once a lane enters, as on the console; where that does not translate,
+the per-lane form as before. `VICTORY_WAVE_WIDE=0` turns it off; a console wave run as two
+host waves goes this way only with `VICTORY_WAVE_WIDE=1` (the form with group barriers in
+branches). Lead 6: `VICTORY_NORM_SPLIT`, below.
+
+### `VICTORY_NORM_SPLIT` (on; `=0`: as before)
+
+A normalized buffer code of 2 to 16 bits (UNORM, and SNORM to 17 bits) becomes the float
+nearest to `code / (2^w - 1)`, which the title truncates back to the code. That quotient was
+built in integers (`norm_quotient`, and `exact_norm` for 11 and 12 bits: multiplies,
+divisions and remainders); with the switch on it is `fma(f, hi, f * lo)`, `hi` being
+`1 / (2^w - 1)` with its low `w` significand bits cleared so that `f * hi` is exact (larp
+PR #5515, fd9ea6be). Every code of every width gives the same float, fused or not
+(`norm_quotient_tests`, all 131,068 codes). Our DXIL carries no fast-math flags, so
+dxil-spirv marks the multiply `NoContraction` and makes the multiply-add `GLSL.std.450 Fma`;
+the two `normalized_*` readbacks of `valu_tests.rs` are the check on the card. The shader
+cache keys on `=0`. Measured on 2026-12-14: the three `normalized_*` tests pass on the card
+(RADV) with the split and with `=0`; boat save by turns, ray tracing on, filmed, warm caches,
+`=0` against on, 6 rounds (series nrm 2-4 and nrn): pool 40.8 -> 41.0 fps (p90 low 29.9 ->
+30.3), café 61.3 -> 61.0, interview 86.1 -> 85.6, the films alike: neutral, on.
+
 ## Guards for more recording threads (`VICTORY_PHASE_QUEUE_WAIT`, on; `VICTORY_CHUNK_TIMES`, off; issue #149; 2026-12-14)
 
 After Edynu/larp-amd-rdna (e8a86d35f, 790d789bf, 03205382c), whose phase order froze the frame
