@@ -1090,3 +1090,23 @@ byte they rely on compared with the image first:
 - `VICTORY_CHUNK_TIMES=1` (off): every call of `cmd_chunk_new` timed on its thread, with the
   spare tokens at its entry, written with the order's line.
 
+## More recording threads than the title's five (`VICTORY_RECORDING_THREADS`; issue #148; 2026-12-14)
+
+The title records its render phases' lists on five threads (`frame_subrender_worker_main`),
+and some fifty static arrays have an element per thread, addressed by an index byte in the
+thread's TLS block. larp starts eight, and its eight against five were about 3.5 fps of its lead
+at the boat save's pool on this machine (47.7 -> 51.2 fps). Its form is ported here as it is
+(`crates/victory-loader/src/recording_threads.rs` and the loader's `relocate.rs`, `replay.rs`,
+`after.rs`, `detour.rs`): the 52 arrays moved near the image with room behind them and every
+instruction that addresses one aimed there (each array's count of instructions compared with
+the table), the 100 setters that change the five elements detoured to run again for the added
+threads, the objects with arrays by thread made longer, the contexts' slot mask, the rank
+bounds, the waiter's tag and the index byte given widened, and the count patched last; a step
+that fails leaves the count at five. Async compute is turned off by the title's own switch, as
+larp does: its contexts would need more track slots than the title has. The retail build only.
+
+`VICTORY_RECORDING_THREADS`: unset or `5`, the title's five; `6` to `8`; `auto`, 8 from 24
+logical processors, 6 from 20, else 5 (after lobomfz/VIctory-xmem 5f7d73b9, where eight on 16
+were worse). The guards above (issue #149) come first. With more threads, the minute line of
+the phase order also gives the count and how many times the setters ran again.
+

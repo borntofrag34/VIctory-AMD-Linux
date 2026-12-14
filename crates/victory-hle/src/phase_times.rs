@@ -591,6 +591,11 @@ fn guards_text() -> String {
         FULL_WAITS[0].load(Relaxed),
         FULL_WAITS[1].load(Relaxed) / 1000
     );
+    #[cfg(windows)]
+    if victory_loader::recording_threads::raised() {
+        let (threads, replayed) = victory_loader::recording_threads::counts();
+        text += &format!("; recording threads {threads} (VICTORY_RECORDING_THREADS), setters run again {replayed} times");
+    }
     if CHUNK_TIMES.load(Relaxed) {
         let [n, slow, slow_us, longest] = CHUNKS.each_ref().map(|a| a.swap(0, Relaxed));
         text += &format!(

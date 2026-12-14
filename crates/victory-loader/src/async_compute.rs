@@ -36,6 +36,10 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if !asked() {
         return;
     }
+    if crate::recording_threads::raised() {
+        tracing::info!("the title's asynchronous compute is off already (VICTORY_RECORDING_THREADS)");
+        return;
+    }
     // SAFETY: caller's promise.
     let done = unsafe { crate::resolution::write(base, size, &STORE, &STORE_OFF) };
     let site = format!("{:#x}", STORE.at);

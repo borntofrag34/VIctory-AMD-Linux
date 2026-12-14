@@ -22,6 +22,8 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+mod after;
+#[cfg(windows)]
 pub mod callhook;
 #[cfg(windows)]
 mod console_insn;
@@ -31,6 +33,8 @@ pub mod camera_hook;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
+#[cfg(windows)]
+mod detour;
 pub mod detail;
 pub mod frame_rate;
 #[cfg(windows)]
@@ -42,6 +46,14 @@ pub(crate) mod publish;
 pub mod queue_hook;
 #[cfg(windows)]
 pub mod rain_range;
+#[cfg(windows)]
+pub mod recording_threads;
+#[cfg(windows)]
+mod recording_threads_table;
+#[cfg(windows)]
+mod relocate;
+#[cfg(windows)]
+mod replay;
 pub mod range_allocator;
 pub mod resolution;
 pub mod resolve;

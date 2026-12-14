@@ -320,7 +320,13 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   From `record_jobs` in its `crates/larp-gpu/src/rt.rs`: the top-level structures of one title
   call built back to back, every instance pass first into its own part of the buffers, one
   barrier, then every build with its own part of the scratch buffer (`VICTORY_HWRT_TLAS_BATCH`,
-  on; issue #148).
+  on; issue #148). From its `apps/larp/src/subrender.rs`, `crates/larp-game/src/subrender.rs`
+  and `subrender_table.rs`, and its loader's `relocate.rs`, `replay.rs`, `after.rs` and
+  `detour.rs` (86f734ef4f): more recording threads than the title's five, its 52 arrays by
+  thread moved with room behind them, its 100 setters run again for the added threads, the
+  objects with arrays by thread made longer, async compute off
+  (`VICTORY_RECORDING_THREADS`; issue #148); the `auto` count by logical processors after
+  [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) 5f7d73b9.
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.

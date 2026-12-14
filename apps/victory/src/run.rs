@@ -216,6 +216,16 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // More recording threads than the title's five (VICTORY_RECORDING_THREADS,
+    // larp's form, async compute off; issue #148). First of all: it moves
+    // arrays the title's code addresses, and a hook placed before would keep
+    // a moved instruction's old address. The retail build only.
+    #[cfg(windows)]
+    if execute {
+        // SAFETY: the image is mapped, its TLS redirected, nothing of it has
+        // run and no hook of ours is placed yet.
+        unsafe { victory_loader::recording_threads::apply_asked(image.base(), retail) };
+    }
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
