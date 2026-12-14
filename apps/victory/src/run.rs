@@ -350,6 +350,14 @@ pub fn run(
         // times a line every 5 s with VICTORY_PHASE_TIMES=1 (off).
         // SAFETY: as above.
         unsafe { victory_hle::phase_times::apply_asked(image.base(), size, retail) };
+        // The title's job workers of pools 0 and 1 woken when its main thread
+        // enters a task-graph join with work queued while a worker sleeps
+        // (VictoryX-dev/Revive #106 from MrEikka/jaxe, issue #151): on from 12
+        // logical processors as there; VICTORY_JOIN_WAKE=report counts and
+        // wakes nothing, =0 leaves the title as it is. The retail build and
+        // every place's bytes only.
+        // SAFETY: as above.
+        unsafe { victory_hle::join_wake::install_asked(image.base(), size, retail) };
         // The title's record sets of type-0x1a records kept from passing
         // their 16-bit capacity, which writes below their buffer
         // (tyr0nsur/Darner e41113d2, issue #135): on by default as there;

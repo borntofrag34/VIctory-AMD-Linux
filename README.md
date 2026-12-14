@@ -363,6 +363,10 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   spare command-buffer tokens are 16 or more, a push onto the full ring of 128 render jobs waits
   for room instead of dropping the job (`VICTORY_PHASE_QUEUE_WAIT`, on), and the chunk-making
   call timed (`VICTORY_CHUNK_TIMES=1`, off); issue #149.
+- **[VictoryX-dev/Revive](https://github.com/VictoryX-dev/Revive)** (PR #106, 9f969e8, with
+  Szabolcs05), from **[MrEikka/jaxe](https://git.gtahub.st/MrEikka/jaxe)**
+  (`crates/jaxe-hle/src/joinwake.rs`): the title's job workers woken when its main thread
+  waits for a task graph with work queued while a worker sleeps (`VICTORY_JOIN_WAKE`; issue #151).
 - **[dankxylese/leotux](https://github.com/dankxylese/leotux)** (Yoshi-233, AscilCH, davuts,
   Fibrak): gfx10 decoder fixes, the compare of `s_min`/`s_max`, title memory compared by words
   with AVX2, the wait for new card memory's mapping taken once.

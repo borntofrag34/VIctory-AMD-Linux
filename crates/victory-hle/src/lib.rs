@@ -71,6 +71,11 @@ pub mod map_sources;
 /// issue #143), for the launcher to place.
 #[cfg(windows)]
 pub mod phase_times;
+/// The title's job workers woken when its main thread waits for a task
+/// graph (`VICTORY_JOIN_WAKE`, on from 12 logical processors; `report`
+/// counts; from VictoryX-dev/Revive #106 and MrEikka/jaxe; issue #151), for
+/// the launcher to place. Its rules are tested on any host.
+pub mod join_wake;
 mod registry;
 pub mod runtime;
 /// Story-mode cheats by the game's own functions, asked for with key chords

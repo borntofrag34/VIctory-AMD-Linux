@@ -90,6 +90,38 @@ fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
     c
 }
 
+/// The thunk of [`hook_inside`]: as [`before_thunk`], but the stack is
+/// aligned for the routine whatever it is at the hooked place (rbx keeps
+/// the stack pointer to go back to). Position independent.
+fn inside_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
+    let mut c = vec![
+        0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53,
+    ];
+    c.push(0x53); // push rbx
+    c.extend([0x48, 0x89, 0xE3]); // mov rbx, rsp
+    c.extend([0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+    c.extend([0x48, 0x81, 0xEC, 0x80, 0, 0, 0]); // sub rsp, 0x80: shadow space, xmm0-5
+    for x in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x7F, 0x44 | (x << 3), 0x24, 0x20 + 0x10 * x]); // movdqu [rsp+..], xmmN
+    }
+    c.extend([0x48, 0x8D, 0x4B, 0x08]); // lea rcx, [rbx+8]: the saved registers
+    c.extend([0x48, 0xB8]);
+    c.extend((before as u64).to_le_bytes()); // mov rax, before
+    c.extend([0xFF, 0xD0]); // call rax
+    for x in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x6F, 0x44 | (x << 3), 0x24, 0x20 + 0x10 * x]); // movdqu xmmN, [rsp+..]
+    }
+    c.extend([0x48, 0x89, 0xDC]); // mov rsp, rbx
+    c.push(0x5B); // pop rbx
+    c.extend([
+        0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D,
+    ]);
+    c.extend(replaced);
+    c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
+    c.extend((resume as u64).to_le_bytes());
+    c
+}
+
 /// The stub a function returns to when a [`Before`] routine took its
 /// return ([`after_stub`]).
 fn after_code(after: usize) -> Vec<u8> {
@@ -206,6 +238,41 @@ pub unsafe fn hook_entry_as(entry: usize, prologue: &[u8], instead: &[u8], befor
     jump.resize(prologue.len(), 0x90);
     // SAFETY: the caller's promise.
     unsafe { write_code(entry, &jump) }
+}
+
+/// Hooks the instructions at `at`, inside a function, which must be
+/// `replaced` (whole instructions, position independent, at least 5
+/// bytes): they become a jump to a thunk that runs `before`, then
+/// `replaced`, then goes on at `at + replaced.len()`. Refuses (and changes
+/// nothing) if the bytes differ.
+///
+/// Unlike [`hook_entry`], whose thunk relies on the stack being as at a
+/// function's entry (16-byte aligned plus the return address), the thunk
+/// aligns the stack itself, so `before` runs on an aligned stack whatever
+/// the function's frame is there. [`Regs::ret`] is then the quadword on top
+/// of the title's stack at `at`, not a return address: leave it.
+///
+/// # Safety
+/// `at` is mapped title code that no thread runs yet, and no code jumps
+/// into the middle of `replaced`.
+pub unsafe fn hook_inside(at: usize, replaced: &[u8], before: Before) -> Result<()> {
+    if replaced.len() < 5 {
+        bail!("{} bytes have no room for a jump", replaced.len());
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(at as *const u8, replaced.len()) };
+    if found != replaced {
+        bail!("bytes at {at:#x} are {found:02x?}, expected {replaced:02x?}");
+    }
+    let thunk = place(
+        at,
+        &inside_thunk(before as usize, replaced, at + replaced.len()),
+    )?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(at + 5, thunk)?);
+    jump.resize(replaced.len(), 0x90);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(at, &jump) }
 }
 
 /// `jmp [rip+0]` followed by the absolute address `to`: a jump from
@@ -626,6 +693,77 @@ mod tests {
         ORIGINAL.store(original, Ordering::Relaxed);
         assert_eq!(f(21), 43);
         assert_eq!(f(5), 11);
+    }
+
+    /// A local the compiler places at a 16-byte boundary of the frame it
+    /// assumes: off by 8 if the routine was called on a misaligned stack.
+    #[repr(align(16))]
+    struct Sixteen([u64; 2]);
+
+    static INSIDE_SEEN: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn note_inside(regs: *mut Regs) {
+        let probe = Sixteen([1, 2]);
+        let at = std::hint::black_box(&probe.0) as *const [u64; 2] as usize;
+        // SAFETY: the thunk's saved registers.
+        let r = unsafe { &*regs };
+        INSIDE_SEEN
+            .lock()
+            .unwrap()
+            .push((r.rcx, r.rdx, at.is_multiple_of(16)));
+    }
+
+    #[test]
+    fn a_hook_inside_a_function_runs_the_routine_on_an_aligned_stack() {
+        // The hooked instructions: lea rax, [rcx+rdx]; inc rax.
+        let site_bytes = [0x48, 0x8D, 0x04, 0x11, 0x48, 0xFF, 0xC0];
+        // sub rsp,0x28 (the stack 16-byte aligned at the site), or push
+        // rsi; sub rsp,0x28 (8 past a boundary); the site; then back.
+        let frames: [(&[u8], &[u8]); 2] = [
+            (&[0x48, 0x83, 0xEC, 0x28], &[0x48, 0x83, 0xC4, 0x28, 0xC3]),
+            (
+                &[0x56, 0x48, 0x83, 0xEC, 0x28],
+                &[0x48, 0x83, 0xC4, 0x28, 0x5E, 0xC3],
+            ),
+        ];
+        for (enter, leave) in frames {
+            let mut code = enter.to_vec();
+            code.extend(site_bytes);
+            code.extend(leave);
+            let page = code_page(note_inside as *const () as usize, &code);
+            let site = page + enter.len();
+            // SAFETY: our executable page with that two-argument Win64 routine.
+            let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(page) };
+            assert_eq!(f(40, 2), 43);
+            // Other bytes: refused, nothing changed.
+            // SAFETY: our page, not running.
+            assert!(
+                unsafe {
+                    hook_inside(
+                        site,
+                        &[0x48, 0x8D, 0x04, 0x11, 0x48, 0xFF, 0xC8],
+                        note_inside,
+                    )
+                }
+                .is_err()
+            );
+            // SAFETY: as above: refused, so the bytes are as they were.
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(site as *const u8, 7) },
+                &site_bytes
+            );
+            // SAFETY: our page, not running.
+            unsafe { hook_inside(site, &site_bytes, note_inside) }.unwrap();
+            INSIDE_SEEN.lock().unwrap().clear();
+            assert_eq!(f(40, 2), 43);
+            assert_eq!(f(7, 8), 16);
+            let seen = INSIDE_SEEN.lock().unwrap().clone();
+            assert_eq!(
+                seen,
+                vec![(40, 2, true), (7, 8, true)],
+                "frame {enter:02x?}"
+            );
+        }
     }
 
     #[test]

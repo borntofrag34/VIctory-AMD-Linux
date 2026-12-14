@@ -5117,3 +5117,72 @@ exactly, as before (read once; the arena's opening line says which). Not measure
 run each way to the pool: `wc/turns.sh pgh 1 ~/Code/VIctory-7900XTX-v138p "VICTORY_PAGER_PENDING_BUDGET=0" ""`; the
 "pager arena (since the start)" lines must keep 0 broken invariants and about the same counts (more refused for the
 budget with the rule on would mean it acts). No fps expected.
+
+### The title's job workers woken at its main thread's task-graph joins (`VICTORY_JOIN_WAKE`, on from 12 logical processors; issue #151 point 2; not measured in game yet, 2026-12-14)
+
+**What.** An entry hook on the title's `TaskGraph_WaitAndReset` (+0x5098940): when the main thread enters a join
+with the graph not done (pending count at +0x48 not 0), the title's own wake loop `Job_PoolWakeWorkers` (+0x4da4240)
+is called for job pools 0 and 1 with `min(busy + queued, workers)`; it signals that many minus the workers whose busy
+flag is set, sleeping ones only. A second hook at the join's end (+0x5098990, `mov dword [rcx+0x48], 0`) times the
+join. `crates/victory-hle/src/join_wake.rs`. **Why (the source's reading):** the title's wake rule subtracts the
+workers whose busy flag is set, and that flag is set at `SetEvent`, before the woken thread runs, so a woken worker
+that has not run yet stands for a queued job while others sleep, and nothing looks again while the main thread
+waits. No job runs that would not, no order changes, only when the same workers wake.
+
+**Source.** VictoryX-dev/Revive PR #106 (9f969e8, merged 2026-12-13, with Szabolcs05), its `JOIN_WAKE` part only
+(`runtime/crates/vx-hle/src/joinwake.rs`), itself from MrEikka/jaxe `crates/jaxe-hle/src/joinwake.rs`
+(GPL-3.0-or-later). Not taken from #106: `FEED_DIRECT` (ours another way, `VICTORY_PORT_CONSTANTS=1`) and the spin
+in the title's single-object waits (load under Wine). Nothing measured in game there (unit tests, a Windows
+hardware test); "decisive" gains claimed for jaxe without figures.
+
+**Checks.** The retail build only: Revive's build hash is our `RETAIL_BUILD` (b99f876b..., the hash our run logs
+print). Every place is compared before anything is written, and the bytes here were read again from the title's
+executable on disk (not packed): the join and the wake loop whole, the pool maker (`lea` to the pools at +0x71bfd00,
+0x40 bytes each), the pool's set-up (+0x1ad0d60: number +0x10, worker count +0x14, last queue level +0x18,
+`(levels + 1) * 0x6008` bytes of queues at +0x8, each two cursors and a ring of 2048, workers of 0x40 bytes at +0
+with the busy flag at +0x10), the queue-empty test, and the world join's call (+0x67b774) whose return names the
+main thread. Anything else and nothing is placed; a line says which place differs.
+
+**Changed from Revive.** The join's end is inside the function, where the stack is 16-byte aligned; the entry
+hook's thunk Revive places there would call our routine 8 bytes off alignment (any aligned spill would fault). It
+goes through `callhook::hook_inside` here, whose thunk aligns the stack (unit test under Wine, both alignments).
+The line comes in every mode, not only `report`, split by side, and also times the joins that found queued work.
+
+**Modes.** Unset: `1` from 12 logical processors (the 9900X has 24), off below, as Revive. `VICTORY_JOIN_WAKE=0`:
+nothing placed, the title as it is. `report`: the hooks count, nothing is woken. `1`: as above. `all`: every
+worker of pools 0 and 1 asked for. With `VICTORY_AB=10,VICTORY_JOIN_WAKE` (diagnostics builds) the hooks are
+placed whatever the variable says and the phases switch between counting (off) and waking (on).
+
+**The line**, every 5 s while placed, one part per side seen (`not waking`: `report` or an `VICTORY_AB` phase with
+the switch off; `waking`):
+
+```
+join wake (VICTORY_JOIN_WAKE=report), the last 5.0 s: not waking: joins=800 queued_while_asleep=600 ended=800
+  held_ms=2000.0 (40.0 % of 5 s) mean_ms=2.500 over_12ms=3 | queued_while_asleep: ended=600 held_ms=1800.0
+  mean_ms=3.000 | wake_calls=0 workers_asked=0
+```
+
+`joins`: the main thread's joins with the graph not done; `queued_while_asleep`: those that found work queued in
+pool 0 or 1 while one of its workers slept (what the wake is for); `held_ms`: how long those joins held the main
+thread in the 5 s, and their mean; then the same for the joins that found queued work; `wake_calls` and
+`workers_asked`: the wake loop's calls and the sleeping workers asked for (0 in `report`). Read it with
+`grep 'join wake' ~/Games/victory-logs/<run>.log`, the lines of the pool and the café (the film's cuts give the
+times). Frames in the 5 s from the run's frame log turn `held_ms` into ms a frame.
+
+**Series (to run; the tree's diag build at the PR's head).** First the count, boat save, one run a side:
+`cd ~/.local/share/victory-watch && wc/turns.sh jwr 1 ~/Code/VIctory-7900XTX-v151j "VICTORY_JOIN_WAKE=0" "VICTORY_JOIN_WAKE=report"`
+(the `report` side's log is `jwr1-on.log`). If the joins with queued work while a worker slept are rare, or hold
+the main thread for little of the frame, stop there and write the counts in #151. If they are frequent:
+`wc/turns.sh jw 3 ~/Code/VIctory-7900XTX-v151j "VICTORY_JOIN_WAKE=0" ""` (fps and p90 low at the pool and the
+café; the `on` side's lines give `wake_calls` and the joins' lengths when waking). Then the town (Gapfels save,
+Carlos drives), one run with `VICTORY_AB=10,VICTORY_JOIN_WAKE`, read with `tools/ab-fit.py <log> 150` and the
+line's two sides.
+
+**Not checked.** The hooks have never run with the title: placing them, the pool reads and the wake calls are
+checked against the bytes and by unit tests only (modes, the wake count, a pool read from memory laid out as the
+set-up makes it, the byte checks, the aligned thunk). The graph's +0xb0, which Revive (after jaxe) reads as a node
+count and skips joins at 0 on, is not seen in our reading of the join (it is inside the object, whose reset reads
+up to +0x458). The wake loop runs on the main thread at the join's entry, next to the title's own calls of it from
+other threads: both only set a sleeping worker's flag and signal its event, so at worst a worker is signalled
+twice. The cost of the hooks themselves (a thunk and two pool reads per main-thread join, a thunk and a
+thread-local read at every thread's join end) is not measured.
