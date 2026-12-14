@@ -123,25 +123,28 @@ const CHUNK_NEW_PROLOGUE: [u8; 5] = [0x41, 0x57, 0x41, 0x56, 0x56];
 const MOVE_SPARE: i32 = 16;
 /// The pushes onto the ring after its lock is taken (the call of the lock
 /// just before): the 17 bytes of `mov eax, [count]; cmp eax, 80h; jz
-/// <full>`, and whether the lock is in rdi there (else rbx).
-const FULL_CHECKS: [(usize, [u8; 17], bool); 3] = [
+/// <full>`, and the bytes from the `mov rcx, rbx | rdi` that gives the lock
+/// its argument to that call (the lock stays in that callee-saved register,
+/// which the stub passes on).
+const FULL_CHECKS: [(usize, [u8; 17], &[u8]); 3] = [
     // `frame_run_render_phases`, a barrier's nulls (one a thread).
     (
         0x43c_3b46,
         [0x8b, 0x05, 0x04, 0x83, 0x87, 0x05, 0x3d, 0x80, 0x00, 0x00, 0x00, 0x0f, 0x84, 0xae, 0x00, 0x00, 0x00],
-        false,
+        &[0x48, 0x89, 0xd9],
     ),
     // `frame_run_render_phases`, a parallel phase's job.
     (
         0x43c_3c7c,
         [0x8b, 0x05, 0xce, 0x81, 0x87, 0x05, 0x3d, 0x80, 0x00, 0x00, 0x00, 0x0f, 0x84, 0xa5, 0x03, 0x00, 0x00],
-        false,
+        &[0x48, 0x89, 0xd9],
     ),
-    // The recording threads' shutdown, a null a thread.
+    // The recording threads' shutdown, a null a thread: `mov rcx, rdi`, then
+    // `shl r15, 6` and `mov byte [r15+r12+38h], 0` before the call.
     (
         0x43c_3155,
         [0x8b, 0x05, 0xf5, 0x8c, 0x87, 0x05, 0x3d, 0x80, 0x00, 0x00, 0x00, 0x0f, 0x84, 0xe3, 0x00, 0x00, 0x00],
-        true,
+        &[0x48, 0x89, 0xf9, 0x49, 0xc1, 0xe7, 0x06, 0x43, 0xc6, 0x44, 0x27, 0x38, 0x00],
     ),
 ];
 /// The phases that begin and end the frame's draws.
@@ -730,15 +733,20 @@ fn differences(base: usize, size: usize, parts: Parts) -> Vec<String> {
         if read(UNLOCK_FN, UNLOCK_BYTES.len()) != Some(&UNLOCK_BYTES[..]) {
             bad.push(format!("the queue's unlock at +{UNLOCK_FN:#x}: {:02x?}", read(UNLOCK_FN, UNLOCK_BYTES.len())));
         }
-        for (site, old, in_rdi) in FULL_CHECKS {
-            // `mov rcx, rdi | rbx` and the lock's call before the check.
-            let mov: &[u8] = if in_rdi { &[0x48, 0x89, 0xf9] } else { &[0x48, 0x89, 0xd9] };
+        for (site, old, before) in FULL_CHECKS {
+            // `mov rcx, rdi | rbx`, what lies between, and the lock's call
+            // before the check.
+            let from = site - 5 - before.len();
             let call = read(site - 5, 5);
             if read(site, old.len()) != Some(&old[..])
-                || read(site - 8, 3) != Some(mov)
+                || read(from, before.len()) != Some(before)
                 || !call.is_some_and(|c| callhook::is_call_to(c, base + site - 5, base + LOCK_FN))
             {
-                bad.push(format!("the ring's full check at +{site:#x}: {:02x?} {:02x?}", read(site - 8, 8), read(site, 17)));
+                bad.push(format!(
+                    "the ring's full check at +{site:#x}: {:02x?} {:02x?}",
+                    read(from, before.len() + 5),
+                    read(site, 17)
+                ));
             }
         }
     }
@@ -795,7 +803,8 @@ pub unsafe fn apply_asked(base: usize, size: usize, retail: bool) {
     if queue_wait {
         QUEUE_BASE.store(base, Relaxed);
         let mut placed = 0;
-        for (site, old, in_rdi) in FULL_CHECKS {
+        for (site, old, before) in FULL_CHECKS {
+            let in_rdi = before[2] == 0xf9;
             // SAFETY: the caller's promise; the bytes were compared, and the
             // stub keeps what the code after them needs.
             match unsafe { callhook::call_stub(base + site, &old, &queue_room_stub(in_rdi)) } {
@@ -921,7 +930,9 @@ mod tests {
 
     #[test]
     fn the_full_checks_read_the_rings_count() {
-        for (site, old, _) in FULL_CHECKS {
+        for (site, old, before) in FULL_CHECKS {
+            // `mov rcx, rbx | rdi` first.
+            assert!(before[..3] == [0x48, 0x89, 0xd9] || before[..3] == [0x48, 0x89, 0xf9]);
             assert_eq!(old[..2], [0x8b, 0x05]);
             let rel = i32::from_le_bytes([old[2], old[3], old[4], old[5]]) as i64;
             assert_eq!(site as i64 + 6 + rel, COUNT as i64, "at +{site:#x}");
