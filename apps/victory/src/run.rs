@@ -264,6 +264,20 @@ pub fn run(
             println!("tint lookup: {done:?}");
         }
     }
+    // The title's limit on the camera's turn between frames: above about
+    // 330 degrees a second it turns the last frame's camera towards this
+    // one, and a fast turn's motion vectors come out far too short (the
+    // upscaler doubles or tears what the camera follows). Its jump becomes
+    // nops (tyr0nsur/Darner 8d7b3f74, issue #121); the retail build only,
+    // and `VICTORY_TURN_LIMIT=1` keeps the limit.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        if let Some(done) = unsafe { victory_loader::turn_limit::apply_asked(image.base(), size, retail) } {
+            println!("turn limit: {done:?}");
+        }
+    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS

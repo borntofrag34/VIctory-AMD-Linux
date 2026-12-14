@@ -5051,3 +5051,46 @@ loss, no amdgpu timeout. **Not checked:** the cost in fps (not measured; the cha
 view write, no extra card work beyond the wider ranges), an off run the same day (the squares were seen on the build
 before it), whether the fog's own list was among the widened views (no per-program counter), larp #2998 (the same
 fault fixed in the program itself, padding lanes kept from taking a list slot; not needed with the margin).
+
+### Upload footprints aligned from the range's start, not from a rounded base (`VICTORY_FOOTPRINT_RELATIVE`, on; issue #121 point 4, not measured in game yet, 2026-12-14)
+
+**What changes.** `copyable_footprints` (`crates/victory-gpu/src/resource.rs`, the device's
+`GetCopyableFootprints`) laid the subresources out from the caller's `BaseOffset` rounded up to 512: with a base of
+17, a 32x8 RGBA8 texture with 2 mips got offsets 512 and 2560. The host's D3D12 aligns each subresource to 512
+*relative to* the start of the range and adds the base after: offsets 17 and 2065, total 2880 (the size of the
+relative layout). Ours now does the same. A base that is a multiple of 512 gives the same layout as before; only an
+unaligned base changes anything. No caller of ours inside the crate uses it (the vtable entry and the tests only;
+`texback.rs` places its read-backs itself). Ported by hand from lobomfz/VIctory-xmem PR #1143 (delacor, open; no
+common history with xmem). `VICTORY_FOOTPRINT_RELATIVE=0`: the base rounded up, as before (read once; one of the
+switches `VICTORY_AB` can turn by phases in a diagnostics build).
+
+**The count.** A diagnostics build says `footprint base: GetCopyableFootprints called with a base not a multiple of
+512` at the first four such calls of the title and then at each power of two (`n`, the base, the first subresource,
+how many, the description). No line in a run: the title never asks with an unaligned base there, and the change is
+preventive.
+
+**Not checked yet.** Whether the title ever passes such a base (the count has not run), and the picture where it
+does. The series (diagnostics build of this tree, the boat save, then the sea shore):
+`cd ~/.local/share/victory-watch && wc/turns.sh fpr 1 ~/Code/VIctory-7900XTX-v121 "VICTORY_FOOTPRINT_RELATIVE=0" ""`
+and `grep -h "footprint base" ~/Games/victory-logs/fpr1-*.log`. If the count is 0: merged as neutral. Otherwise the
+picture by turns at the places it counts.
+
+### The title's limit on the camera's turn between frames taken out (`VICTORY_TURN_LIMIT`, off: the limit taken out; issue #121 point 5, not measured in game yet, 2026-12-14)
+
+**What changes.** At title+0x8752d4 (`game_scarlett_master.exe` 1.0.2.1) a `ja +326h` (`0F 87 26 03 00 00`) jumps to
+code that turns the last frame's camera towards the current one when the turn between them is above about 330
+degrees a second times the frame's time. The motion vectors are made from that last camera, so a fast turn's are far
+too short (105 pixels reported where the picture moved 530, at 30 degrees a frame, as SASKOMANDO measured it on
+Windows), and the upscaler draws what the camera follows twice or tears it. Since `play-1080p.sh` plays with the
+mouse camera (`VICTORY_MOUSE_CAMERA=direct`, 7e047ff47b), a turn past 330 degrees a second is common. The jump
+becomes six `nop`s, the path of a slow turn (`crates/victory-loader/src/turn_limit.rs`, applied in `run.rs` before
+the title runs), after its six bytes are compared; another build, or other bytes there, are left alone and said so.
+The executable checked: our retail build's BLAKE3 (`fsr_4k::RETAIL_BUILD`, b99f876b74d4a77f...) is the one Darner's
+entry names, and the file's bytes at that address (`.text`, file offset 0x8746d4) are the stock jump. Ported from
+tyr0nsur/Darner 8d7b3f74 (trustno1-coder, on by default there; the same idea as larp PR #3362). `VICTORY_TURN_LIMIT=1`
+keeps the title's limit. A line at load: `turn limit: taken out, ...` or why not.
+
+**Not checked yet.** The picture in game (nothing has run). The test: Gapfels' shared save in town, Carlos drives and
+turns fast with the mouse, short filmed runs with one setting each (the picture A/B leaks from a phase to the next),
+the default and then `VICTORY_TURN_LIMIT=1`; what to look at is the character or the car doubled or torn during the
+turn. No cost expected (one jump less); merged as neutral if it acts.

@@ -262,7 +262,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   diego, PR #3411), and a long series of shader translator fixes. As Darner: views of a partly mapped
   texture started at its first complete level (09a8468e, from CNF-Larp and DropItLikeItsHot),
   the rain height map's range taken with its view (39f14dad, from CNF-Larp / larp), the title's
-  record sets kept from passing their 16-bit capacity (e41113d2, Lucid, from Gimzzy-Larp).
+  record sets kept from passing their 16-bit capacity (e41113d2, Lucid, from Gimzzy-Larp), the
+  title's limit on the camera's turn between frames taken out, for fast-turn motion vectors
+  (8d7b3f74, trustno1-coder; `VICTORY_TURN_LIMIT`, issue #121).
 - **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**: keyboard-and-mouse
   play (the mouse hook, key caps in the prompts, vehicle keys), the story-mode cheats and the
   free camera, the title's hidden settings tabs, the ray-tracing passes left out with ray
@@ -280,7 +282,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   as a discard, FSR's exposure switches, the light volume of particles bounded, the
   checkerboard resolve of the indirect light told apart (PR #864, Tommie Hansen, after
   ReTerryDavis/ReVIctory b1d65e8), the streaming thread's priority asked once and not at every
-  mapping batch (86b74851, PR #1009, chefulano; `VICTORY_STREAM_PRIORITY_ONCE`).
+  mapping batch (86b74851, PR #1009, chefulano; `VICTORY_STREAM_PRIORITY_ONCE`), upload
+  footprints aligned from the range's start and not from a rounded base (PR #1143, delacor;
+  `VICTORY_FOOTPRINT_RELATIVE`, issue #121).
 - **[TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay)**: descriptor heap fixes, the
   clean test of a range by words, pipeline stream bounds, XAsync's state, host lists landed
   by a helper thread.
