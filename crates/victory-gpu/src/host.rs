@@ -6157,6 +6157,8 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    let stamp = rtstamps::before(list);
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
@@ -6303,6 +6305,8 @@ impl Host {
                         CARD_PASSES[3].fetch_add(dispatches, Ordering::Relaxed);
                         CARD_PASSES[5].fetch_add(lists.iter().map(|l| u64::from(l.count)).sum::<u64>(), Ordering::Relaxed);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    rtstamps::after(list, stamp, rtstamps::Kind::Other, 4, "ours: card copies sent up and hashed");
                     list.Close()?;
                     // (Ahead of the submission's own sends: the copies it
                     // names and its buffers may be memory just made.)
@@ -6391,6 +6395,8 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    let stamp = rtstamps::before(list);
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -6499,6 +6505,8 @@ impl Host {
                             inflight::count(0, bytes);
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    rtstamps::after(list, stamp, rtstamps::Kind::Other, 5, "ours: compares of the card copies");
                     list.Close()?;
                     list.cast()
                 })()
@@ -9183,6 +9191,8 @@ impl HostList {
                 if wait && let Some(host) = host() {
                     place::wait_for_all(host, list);
                 }
+                #[cfg(feature = "diagnostics")]
+                let stamp = rtstamps::before(list);
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(aliasing);
                 }
@@ -9198,6 +9208,8 @@ impl HostList {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(barriers);
                 }
+                #[cfg(feature = "diagnostics")]
+                rtstamps::after(list, stamp, rtstamps::Kind::Other, 3, "ours: preludes (textures sent up, twins, states)");
                 list.Close()
             })
         };
