@@ -1013,3 +1013,33 @@ The submitting thread prepares a pool frame in about 12 ms (larp: 3), mostly bes
 for it about 2 ms a frame by the frame line's clock. Its largest part is the refreshes of copies (about 5.4 ms: write
 watch askings over about 7.6 GB of title memory a frame for about 27 MB found written, 11.7 ms on all threads;
 waiting for the guards' lock 8.3 ms and changing protections 5.5 ms, all threads).
+
+## Draws that write no depth given a read-only depth view (`VICTORY_DEPTH_READ_PSO`, on; issue #148; 2026-12-14)
+
+The card's time marked larp's way (one timestamp wherever the kind of work changes, no waits) at the
+boat save's pool, ray tracing on, same driver on both sides: one draw pipeline, vertex
+`ea1100d0f8564245` and pixel `fef8be53b868d7db`, ~187 small draws a frame (14 vertices, 128-620
+instances) into a 1280x720 target with the depth test on, depth writes off and the stencil off,
+took 1.63 ms of card a frame against larp's 0.11. Its pixel shader reads the depth texture the draw
+tests, and the title's depth view is a writable one: every draw moved the texture to the shaders'
+read state (for the view the shader reads) and back to the depth write state (for the bound view),
+two barriers a draw. larp passes the title's own layouts and records none there.
+
+With the switch, a draw whose pipeline writes neither depth nor stencil (no depth test that writes,
+no stencil test with a write mask and an operation that changes the value) and whose shaders read
+the depth texture it tests gets the title's depth view made read-only (read-only depth, and
+read-only stencil for a format with a stencil plane) and the texture both read states, as a
+read-only view of the title's own already gets. The draws after it that write nothing keep that
+view; the first draw that writes takes the writable view back; another depth view decides again.
+Every draw checks its pipeline, so no draw that writes depth or stencil sees the read-only view.
+`=0`: as before. The pipeline's card time: 1.63 -> 0.19 ms a frame.
+
+| boat save, ray tracing on, 3 runs a side by turns, filmed; fps (p90 low) | `=0` | on |
+|---|---|---|
+| pool | 38.9 (29.5) | 40.5 (29.7) |
+| the pool's slowest 8 s | 37.7 | 39.1 |
+| café | 60.5 | 60.7 |
+| interview | 85.4 | 84.0 (one run 81.6, the others 84.5 and 86.0) |
+
+Ahead at the pool in each of the three rounds (39.6 -> 40.0, 38.7 -> 41.7, 38.3 -> 39.8); no line
+from the card; the films' frames alike at the pool and after it.

@@ -246,6 +246,19 @@ impl GraphicsState {
 
     /// Everything the state holds, as text: part of a pipeline's name in
     /// the library and of the key a title pipeline is started early by.
+    /// Whether draws with this state can write the depth target: a depth
+    /// test that writes, or a stencil test with a write mask and an
+    /// operation that changes the value. (A disabled depth test writes no
+    /// depth, whatever the mask says.)
+    pub(crate) fn writes_depth(&self) -> bool {
+        let d = &self.depth;
+        let changes = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+            [f.StencilFailOp, f.StencilDepthFailOp, f.StencilPassOp].iter().any(|op| *op != D3D12_STENCIL_OP_KEEP)
+        };
+        (d.DepthEnable.as_bool() && d.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO)
+            || (d.StencilEnable.as_bool() && d.StencilWriteMask != 0 && (changes(&d.FrontFace) || changes(&d.BackFace)))
+    }
+
     pub(crate) fn describe(&self) -> String {
         let inputs: Vec<String> = self
             .inputs
@@ -400,6 +413,9 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// Its draws can write the depth target ([`GraphicsState::writes_depth`];
+    /// true for compute, which binds none).
+    pub(crate) writes_depth: bool,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -639,6 +655,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                writes_depth: true,
             });
         }
         let Some(g) = g else {
@@ -692,6 +709,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                writes_depth: g.writes_depth(),
             });
         }
 
@@ -807,6 +825,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            writes_depth: g.writes_depth(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
