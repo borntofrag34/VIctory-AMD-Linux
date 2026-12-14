@@ -221,6 +221,21 @@ fn ordered_section(p: &Program) -> HashSet<Site> {
     section
 }
 
+/// The exact-product split `(hi, lo)` (f32 bits) of `1 / (2^w - 1)`, `2 <= w <= 16`, for
+/// [`Lower::norm_quotient_f32`]: `hi` is `f32(1 / d)` with its low `w` significand bits
+/// cleared, so `a * hi` keeps at most 24 significant bits and is exact for every integer
+/// `|a| < 2^w`; `lo = f32(1 / d - hi)`. `fma(a, hi, a * lo)`, fused or not, is then the
+/// float nearest to `a / d` for every such code (checked for all 131,068 codes,
+/// `norm_quotient_tests`). (larp PR #5515, fd9ea6be, Vezlin1; issue #68.)
+pub(crate) fn norm_quotient_consts(w: u32) -> (u32, u32) {
+    debug_assert!((2..=16).contains(&w));
+    let d = (1u64 << w) - 1;
+    let inv = 1.0_f64 / d as f64;
+    let hi_bits = (inv as f32).to_bits() & !((1u32 << w) - 1);
+    let lo = (inv - f64::from(f32::from_bits(hi_bits))) as f32;
+    (hi_bits, lo.to_bits())
+}
+
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
 fn inline_f16(c: u8) -> u32 {
@@ -8158,7 +8173,10 @@ impl<'a> Lower<'a> {
             let x = match numeric {
                 Numeric::Unorm => {
                     let top = (1u64 << w) - 1;
-                    let q = if w <= 16 {
+                    let q = if w <= 16 && super::norm_split() {
+                        let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
+                        self.norm_quotient_f32(f, w)
+                    } else if w <= 16 {
                         let q = self.norm_quotient(field, w);
                         self.as_float(q)
                     } else {
@@ -8174,7 +8192,12 @@ impl<'a> Lower<'a> {
                 Numeric::Snorm => {
                     let s = signed(self);
                     let top = (1u32 << (w - 1)) - 1;
-                    let q = if w <= 17 {
+                    let q = if w <= 17 && super::norm_split() {
+                        // (the split is odd: a negative code's quotient is the magnitude's,
+                        // negated; codes at and below -top are -1.0 below)
+                        let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
+                        self.norm_quotient_f32(f, w - 1)
+                    } else if w <= 17 {
                         // The magnitude's quotient, signed (codes at and
                         // below -top are -1.0 below).
                         let (zero, sign) = (self.s.m.i32(0), self.s.m.i32(0x8000_0000));
@@ -8237,6 +8260,25 @@ impl<'a> Lower<'a> {
         }
         out.truncate(channels as usize);
         Ok(out)
+    }
+
+    /// The float nearest to `fa / (2^w - 1)` for an integer `|fa| < 2^w`, `w <= 16`, as
+    /// [`Self::norm_quotient`] gives it, in two float operations: `fma(fa, hi, fa * lo)` with
+    /// [`norm_quotient_consts`] (`VICTORY_NORM_SPLIT`, on; `=0`: the integer quotient, as
+    /// before). The product by `hi` is exact, so the fused and the unfused forms round once,
+    /// to the same float. Our DXIL has no fast-math flags, so dxil-spirv marks the multiply
+    /// `NoContraction` and the multiply-add is `GLSL.std.450 Fma`: nothing may fold `hi` and
+    /// `lo` into one constant. (larp PR #5515, fd9ea6be, Vezlin1; issue #68.)
+    fn norm_quotient_f32(&mut self, fa: V, w: u32) -> V {
+        leads::hit(Lead::NormQuotient);
+        if w <= 1 {
+            return fa;
+        }
+        let c = self.cur;
+        let (hi, lo) = norm_quotient_consts(w);
+        let (hi, lo) = (self.s.m.f32(hi), self.s.m.f32(lo));
+        let low = self.s.m.bin(c, Bin::Mul, fa, lo);
+        self.fmad(fa, hi, low)
     }
 
     /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes

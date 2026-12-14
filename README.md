@@ -330,7 +330,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   probe given a texture computer of one byte and one mip (`VICTORY_XG_1D_PROBE`, on; issue #135).
   From larp-amd 4.7's `crates/larp-gpu/src/sampler.rs` (5414ec2a, after SousaTrashBin/larp
   6827d49): the console sampler's secondary level bias (word 12, the title's upscaler's) added to
-  its level bias (`VICTORY_SECONDARY_BIAS=1`, off; issue #66).
+  its level bias (`VICTORY_SECONDARY_BIAS=1`, off; issue #66). In the translator, from larp: a
+  normalized buffer code's quotient as `fma(f, hi, f * lo)` with `f * hi` exact, in place of
+  integer divisions (`VICTORY_NORM_SPLIT`, on; #5515, fd9ea6be, Vezlin1; issue #68).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.

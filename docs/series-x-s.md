@@ -1155,3 +1155,16 @@ the whole console wave once a lane enters, as on the console; where that does no
 the per-lane form as before. `VICTORY_WAVE_WIDE=0` turns it off; a console wave run as two
 host waves goes this way only with `VICTORY_WAVE_WIDE=1` (the form with group barriers in
 branches). Lead 6: `VICTORY_NORM_SPLIT`, below.
+
+### `VICTORY_NORM_SPLIT` (on; `=0`: as before)
+
+A normalized buffer code of 2 to 16 bits (UNORM, and SNORM to 17 bits) becomes the float
+nearest to `code / (2^w - 1)`, which the title truncates back to the code. That quotient was
+built in integers (`norm_quotient`, and `exact_norm` for 11 and 12 bits: multiplies,
+divisions and remainders); with the switch on it is `fma(f, hi, f * lo)`, `hi` being
+`1 / (2^w - 1)` with its low `w` significand bits cleared so that `f * hi` is exact (larp
+PR #5515, fd9ea6be). Every code of every width gives the same float, fused or not
+(`norm_quotient_tests`, all 131,068 codes). Our DXIL carries no fast-math flags, so
+dxil-spirv marks the multiply `NoContraction` and makes the multiply-add `GLSL.std.450 Fma`;
+the two `normalized_*` readbacks of `valu_tests.rs` are the check on the card. The shader
+cache keys on `=0`.

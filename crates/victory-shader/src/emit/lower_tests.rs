@@ -1,4 +1,4 @@
-use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
+use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower, norm_quotient_consts};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -698,4 +698,43 @@ fn small_floats_widen_as_halves() {
     assert!(f10(0x3FF).is_nan());
     // A 16-bit float is a half already, sign included.
     assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+}
+
+/// [`norm_quotient_consts`]' split is the float nearest to `a / (2^w - 1)` for all 131,068
+/// codes of widths 2 to 16, fused (`v_fma_f32`) and unfused (`v_mad_f32`, WARP), and odd for
+/// the SNORM codes (larp PR #5515's exhaustive check, fd9ea6be; issue #68). The quotient's
+/// reference is the integer one of [`Lower::norm_quotient`]'s doc: `floor(a * 2^40 / d)`
+/// rounded to 24 bits, never a tie.
+#[test]
+fn norm_quotient_exact_product_split_is_bit_exact_for_all_widths_2_to_16() {
+    // The float nearest to a / d, 0 < a < d, from integers only.
+    let nearest = |a: u64, d: u64| -> f32 {
+        let q = (u128::from(a) << 64) / u128::from(d);
+        let bits = 128 - q.leading_zeros();
+        let drop = bits - 24;
+        let m = (q >> drop) + ((q >> (drop - 1)) & 1);
+        (m as f64 * 2f64.powi(drop as i32 - 64)) as f32
+    };
+    let mut checked = 0usize;
+    for w in 2..=16u32 {
+        let d = (1u64 << w) - 1;
+        let (hi, lo) = norm_quotient_consts(w);
+        let (hi, lo) = (f32::from_bits(hi), f32::from_bits(lo));
+        for a in 0..=d {
+            let fa = a as f32;
+            let exact = if a == 0 || a == d { a as f32 / d as f32 } else { nearest(a, d) };
+            assert_eq!(((a as f64) / (d as f64)) as f32, exact, "w {w} a {a}: the reference");
+            let fused = fa.mul_add(hi, fa * lo);
+            let unfused = fa * hi + fa * lo;
+            assert_eq!(fused.to_bits(), exact.to_bits(), "w {w} a {a} fused");
+            assert_eq!(unfused.to_bits(), exact.to_bits(), "w {w} a {a} unfused");
+            if a > 0 {
+                let minus = -fa;
+                assert_eq!(minus.mul_add(hi, minus * lo).to_bits(), (-exact).to_bits(), "w {w} a -{a} fused");
+                assert_eq!((minus * hi + minus * lo).to_bits(), (-exact).to_bits(), "w {w} a -{a} unfused");
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 131_068);
 }

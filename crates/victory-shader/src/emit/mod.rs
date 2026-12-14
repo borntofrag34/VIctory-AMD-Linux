@@ -186,6 +186,16 @@ std::thread_local! {
     pub(crate) static TEST_KILL_CONTINUE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether a normalized buffer code of up to 16 bits becomes its float by the exact-product
+/// split (`lower.rs` `norm_quotient_f32`, two float operations) instead of the integer
+/// quotient (`norm_quotient`, `exact_norm`: multiplies, divisions and remainders); on unless
+/// `VICTORY_NORM_SPLIT=0`. Both give the float nearest to the quotient. (larp PR #5515,
+/// fd9ea6be; issue #68.) Part of the translation: the shader cache keys on it.
+pub fn norm_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NORM_SPLIT").is_none_or(|v| v != "0"))
+}
+
 /// Legacy multiply-adds are fused, as RDNA 2 runs them (`VICTORY_LEGACY_FUSED=0`:
 /// a legacy multiply and an add).
 pub fn legacy_fused() -> bool {
