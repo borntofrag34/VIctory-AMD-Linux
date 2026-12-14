@@ -1043,3 +1043,30 @@ Every draw checks its pipeline, so no draw that writes depth or stencil sees the
 
 Ahead at the pool in each of the three rounds (39.6 -> 40.0, 38.7 -> 41.7, 38.3 -> 39.8); no line
 from the card; the films' frames alike at the pool and after it.
+
+## The top-level structures of one call built back to back (`VICTORY_HWRT_TLAS_BATCH`, on; issue #148; 2026-12-14)
+
+At the boat save's pool the title builds four TLAS a frame (1294, 818, 1 and 1 instances) in one
+call. We built them one at a time, each behind its own instance pass (the pass that puts the host
+BLAS addresses into the instances), its barriers and a UAV barrier, so vkd3d-proton handed each
+build to RADV alone; larp records every instance pass, one barrier, then every build (its
+`record_jobs`), and vkd3d-proton joins builds of one kind that no barrier, dispatch or copy parts,
+so the driver runs each stage once for all. With the switch the TLAS of one call are built that
+way: each instance pass writes its own part of the instance buffer and of the sampled-address
+buffer, one table of the live BLAS serves the call, one barrier, then the builds back to back,
+each with its own part of the scratch buffer; the sampled addresses are copied after the builds.
+A call that names one destination twice is built one at a time, as before. `=0`: as before.
+
+The same build counted why an update the title asks for becomes a full build: of 110 in a run,
+107 had other geometries, 3 differed only in the host index buffer's address (the key larp leaves
+out): nothing to gain there. Compacted-size requests: ~3 a frame.
+
+| boat save, ray tracing on, 3 runs a side by turns, filmed; fps (p90 low) | `=0` | on |
+|---|---|---|
+| pool | 38.5 (28.0) | 38.9 (28.8) |
+| the pool's slowest 8 s | 37.2 | 38.0 |
+| café | 58.8 | 59.8 |
+| interview | 81.7 | 82.5 |
+
+The café and the interview ahead in each round, the pool in two of three; films alike, no line
+from the card.
