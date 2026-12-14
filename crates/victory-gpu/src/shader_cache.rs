@@ -152,6 +152,11 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(format!("VICTORY_HWRT_LEAVE={}\0", left.join(",")).as_bytes());
             }
         }
+        // The integer quotient of normalized codes (`VICTORY_NORM_SPLIT=0`; the split is on):
+        // only when off, so the translations of the default keep their key.
+        if !victory_shader::emit::norm_split() {
+            bytes.extend_from_slice(b"VICTORY_NORM_SPLIT=0\0");
+        }
         // The same for a pixel program's kill as a discard (`VICTORY_KILL_CONTINUE=1`): unset
         // and `=0` are one set of translations.
         if victory_shader::emit::kill_continue() {

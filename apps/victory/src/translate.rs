@@ -484,6 +484,11 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
     for (why, (n, hash)) in failed {
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }
+    // (`VICTORY_SHADER_LEADS=1`: the programs issue #68's leads would change)
+    for (what, n, hash) in emit::leads::counts() {
+        let example = if hash.is_empty() { String::new() } else { format!("  (e.g. {hash})") };
+        println!("  {n:>5}  programs {what}{example}");
+    }
     println!("{scan}");
     Ok(())
 }

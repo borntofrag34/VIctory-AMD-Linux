@@ -1162,3 +1162,51 @@ switch, to be measured at the pool by turns.
   longest list of views of one page <n> since the last line, <n> since the start`. Read in the
   dsw runs at the boat save: 15-89 calls a frame, 0.01-0.07 ms, the longest list 9 views since
   the start: `8c5a1dbe` not ported.
+
+## Issue #68's translator leads counted over the archive (`VICTORY_SHADER_LEADS=1`, off; 2026-12-14)
+
+Six translator fixes from other trees waited in issue #68, each behind a count of the programs
+it would change. With `VICTORY_SHADER_LEADS=1` a translation notes which of the kept cases its
+program meets, once a program however often its stages run; nothing in what is translated
+changes. The switch is not part of the shader cache's key, so the count runs over an empty
+cache or one another build made (whose entries `victory shaders` translates again; a cache of
+the same build serves them untranslated). `victory shaders` prints after its own count one line
+a case, `  <programs>  programs #68.<tag> <case>  (e.g. <hash>)`, zeros included, and the first
+time a program meets a case `SHADER-LEAD <tag> <hash>` on stderr:
+
+| tag | case |
+|---|---|
+| 5a | a compute program without `s_barrier` where a numeric SGPR set by a straight-line arm under `s_cbranch_execz` is read by a vector instruction after EXEC is restored |
+| 6a | `norm_quotient` (UNORM and SNORM codes of 2 to 16 bits) |
+
+Counted over `shaders.rpf` (`count.sh`, `VICTORY_PORT_CBV=1`, 2026-12-14): 5a 1 program
+(`e6ac855a4cddb16d`), 6a 9,764 (`ec396a1835040cda`); 195 refusals with the counters as without,
+and no translation changed by them. Leads 1 to 4 were counted at 0 programs over the archive
+(1: `widen` taking a branch wave-wide around an `s_barrier` in a group of several console waves,
+larp #5980; 2: blocks the entry does not reach left by `ir::build`, `thread_edges` and the
+second forms, xmem bf0cb2a7; 3: inline floats in 64-bit operands and in 16-bit integer
+operations, xmem #1072 and #1088; 4: `image_sample_d` with A16 and `_g16` samples, xmem #1102),
+and were not ported, by #68's rule (a count of 0 is noted and the lead stops there).
+
+Lead 5 as ported: in a compute program without `s_barrier`, the skips 5a finds are taken
+wave-wide from the first try (`widen` from those branches), so the arm's scalar code runs for
+the whole console wave once a lane enters, as on the console; where that does not translate,
+the per-lane form as before. `VICTORY_WAVE_WIDE=0` turns it off; a console wave run as two
+host waves goes this way only with `VICTORY_WAVE_WIDE=1` (the form with group barriers in
+branches). Lead 6: `VICTORY_NORM_SPLIT`, below.
+
+### `VICTORY_NORM_SPLIT` (on; `=0`: as before)
+
+A normalized buffer code of 2 to 16 bits (UNORM, and SNORM to 17 bits) becomes the float
+nearest to `code / (2^w - 1)`, which the title truncates back to the code. That quotient was
+built in integers (`norm_quotient`, and `exact_norm` for 11 and 12 bits: multiplies,
+divisions and remainders); with the switch on it is `fma(f, hi, f * lo)`, `hi` being
+`1 / (2^w - 1)` with its low `w` significand bits cleared so that `f * hi` is exact (larp
+PR #5515, fd9ea6be). Every code of every width gives the same float, fused or not
+(`norm_quotient_tests`, all 131,068 codes). Our DXIL carries no fast-math flags, so
+dxil-spirv marks the multiply `NoContraction` and makes the multiply-add `GLSL.std.450 Fma`;
+the two `normalized_*` readbacks of `valu_tests.rs` are the check on the card. The shader
+cache keys on `=0`. Measured on 2026-12-14: the three `normalized_*` tests pass on the card
+(RADV) with the split and with `=0`; boat save by turns, ray tracing on, filmed, warm caches,
+`=0` against on, 6 rounds (series nrm 2-4 and nrn): pool 40.8 -> 41.0 fps (p90 low 29.9 ->
+30.3), café 61.3 -> 61.0, interview 86.1 -> 85.6, the films alike: neutral, on.

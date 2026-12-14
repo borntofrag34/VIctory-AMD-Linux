@@ -284,7 +284,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   ReTerryDavis/ReVIctory b1d65e8), the streaming thread's priority asked once and not at every
   mapping batch (86b74851, PR #1009, chefulano; `VICTORY_STREAM_PRIORITY_ONCE`), upload
   footprints aligned from the range's start and not from a rounded base (PR #1143, delacor;
-  `VICTORY_FOOTPRINT_RELATIVE`, issue #121).
+  `VICTORY_FOOTPRINT_RELATIVE`, issue #121). In the translator: a skip over a numeric scalar that is
+  read after its join taken wave-wide, as the console takes it, in programs without a group
+  barrier (`scalar_execz_splits`, PR #1115, 6a629a7a, delacor, from larp #4114; issue #68).
 - **[TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay)**: descriptor heap fixes, the
   clean test of a range by words, pipeline stream bounds, XAsync's state, host lists landed
   by a helper thread.
@@ -343,7 +345,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   (`VICTORY_DSTORAGE_WORKERS`; `=0`: one per logical processor, as before; issue #148).
   From larp's `crates/larp-gpu/src/draw.rs` and `host.rs` (0761c8d9, #6453, aptenstudio and
   vanya890): draws, dispatches and drops counted per host list and added into the totals at the
-  list's close (`VICTORY_DRAW_COUNTS_PER_LIST`, on; `=0`: every draw bumps the totals; issue #151).
+  list's close (`VICTORY_DRAW_COUNTS_PER_LIST`, on; `=0`: every draw bumps the totals; issue #151). In the translator, from larp: a normalized buffer code's
+  quotient as `fma(f, hi, f * lo)` with `f * hi` exact, in place of integer divisions
+  (`VICTORY_NORM_SPLIT`, on; #5515, fd9ea6be, Vezlin1; issue #68).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.
