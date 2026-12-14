@@ -5117,3 +5117,33 @@ exactly, as before (read once; the arena's opening line says which). Not measure
 run each way to the pool: `wc/turns.sh pgh 1 ~/Code/VIctory-7900XTX-v138p "VICTORY_PAGER_PENDING_BUDGET=0" ""`; the
 "pager arena (since the start)" lines must keep 0 broken invariants and about the same counts (more refused for the
 budget with the rule on would mean it acts). No fps expected.
+
+### A hit's instance matrix read with the committed getter: ray-query ops 187 and 188 put right (`VICTORY_RQ_GETTERS`, on; issue #150, 2026-12-14; not measured in the game yet)
+
+**The fault.** The translator's table of DXIL ray-query ops (`rq_op`, `crates/victory-shader/src/emit/shader.rs`) had
+187 and 188 the wrong way round: `COMMITTED_OBJ_TO_WORLD_3X4` was 187, which DXIL numbers
+`RayQuery_CandidateWorldToObject3x4`. So every lifted read of a hit's instance transform (the title's instance-node
+rows at 0, 16 and 32, read after the traversal loop: `emit/rayquery.rs`, `AttrKind::ObjToWorldRow`) called a
+candidate getter when there is no candidate any more. That is undefined in DXR 1.1, and where it does not fault the
+matrix returned is the inverse one. On an RX 9070 XT under Windows (AMD's driver) it lost the device within seconds
+at one saved spot (a page fault in `CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar`); here it is a
+possible cause of issue #149's freezes, not a proven one.
+
+**The fix.** From ReTerryDavis/ReVIctory PR #496 (arthur-beelen, 4ec36b69), written again here: the two constants
+swapped, the four matrix getters pinned by a test (`the_matrix_getters_have_dxils_numbers`), and the getter of a
+hit's object-to-world rows chosen in one place (`obj_to_world_op`, tested both ways). The whole table (35 ops) was
+checked against what the Linux `dxc` 1.9.2609 emits for a `cs_6_5` program that calls every getter it names: the
+other 33 numbers, and every op's name and signature, match. `VICTORY_RQ_GETTERS=0` reads the committed rows with 187
+as before (read once; in the shader cache's key when off, with `VICTORY_HWRT` on). `TRANSLATOR_VERSION` 0x4c00_0012 (0x4c00_000f before issue #68's change was merged under it).
+
+**Count** (whole archive, `VICTORY_HWRT=1`, before the version was raised, over the base build's cache): 25,694
+translated and 195 refused (the same, all "a container without a vertex, pixel, compute or mesh program"), 405
+loops lifted, none skipped; 6 of 25,694 translations come out different, all 6 among the 64 lifted programs. Their
+`dxc -dumpbin` differs only in the matrix reads (216 calls of `rayQuery_StateMatrix.f32`, 187 before, 188 after),
+and both sides pass `dxv`. With `VICTORY_RQ_GETTERS=0` all 25,694 translations are byte for byte the base's.
+
+**Not done yet:** the game. The series to run (boat save, the pool and the café, ray tracing on, filmed; the
+tree's diag build made at the pull request's head): `cd ~/.local/share/victory-watch && wc/turns.sh rqg 3
+~/Code/VIctory-7900XTX-v150 "VICTORY_RQ_GETTERS=0" ""`, then Carlos's eye on the film (reflections and ray-traced
+shadows of instanced objects) and issue #149 point 3's stability series (6+ runs a side, `card-faults.sh`), before
+#149's witness series.

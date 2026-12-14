@@ -64,6 +64,12 @@ aa41c03a, with a204fb3b's every query lifted).
   on the console (after larp's guard; `VICTORY_HWRT_RAY_GUARD=0`: the ray as it
   is). `TRANSLATOR_VERSION` 0x4c00_000d: the 64 lifted programs change, nothing
   without the switch (25,694 of 25,694 as before, 195 refused either way).
+- A committed hit's object-to-world rows are read with DXIL's committed getter,
+  188; the op table had 187, the candidate's world-to-object getter (undefined
+  once the traversal has ended, and the inverse matrix), until issue #150
+  (ReTerryDavis/ReVIctory PR #496; `VICTORY_RQ_GETTERS=0`: 187, as before).
+  `TRANSLATOR_VERSION` 0x4c00_000f: 6 of the 64 lifted programs change, nothing
+  else. Not measured in the game yet (`docs/linux-wine.md`).
 
 Where it stands on the RX 7900 GRE (RADV, 2026-12-11; one run each, no device
 loss and no `amdgpu` kernel line in any of the 21 runs with the switch on):

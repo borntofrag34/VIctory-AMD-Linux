@@ -270,7 +270,8 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   free camera, the title's hidden settings tabs, the ray-tracing passes left out with ray
   tracing off, card waits that end on a hang (PR #306, SovietBearz0r, from larp #3372), the
   title's render-target memories sized for a scene larger than the console's, native at 4K
-  (PR #474, arthur-beelen, 8711808e).
+  (PR #474, arthur-beelen, 8711808e), a committed hit's instance matrix read with DXIL's
+  committed getter (PR #496, arthur-beelen, 4ec36b69; `VICTORY_RQ_GETTERS`).
 - **[VGLALALA/ReVictory-RDNA3](https://github.com/VGLALALA/ReVictory-RDNA3)**: host lists
   with nothing for the card left out of their submission, idle windows the card wrote kept
   while their memory is committed.
