@@ -594,6 +594,20 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 /// Whether redundant host state binds (render targets, vertex/index buffers,
 /// root views/tables, root 32-bit constants) are skipped on the same host list
 /// (`VICTORY_BIND_CACHE=0` sets them every time; on by default).
+/// `VICTORY_DEPTH_READ_PSO` (on; `=0`: as before): a draw whose pipeline
+/// writes neither depth nor stencil and whose shaders read the depth texture
+/// it tests gets the title's depth view made read-only, and the texture both
+/// read states, as a read-only view of the title's own would; the draws after
+/// it that write no depth keep that view. Without it such a draw moves the
+/// texture to the shaders' read state and back to the depth write state, two
+/// barriers a draw: at the boat save's pool one pipeline's 187 draws a frame
+/// (vertex ea1100d0f8564245, pixel fef8be53b868d7db) took 1.63 ms of card,
+/// 0.19 with it (larp: 0.11); pool 38.9 -> 40.5 fps, issue #148.
+fn depth_read_pso() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DEPTH_READ_PSO").map_or(true, |v| v != "0"))
+}
+
 fn bind_cache() -> bool {
     static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
@@ -632,6 +646,13 @@ pub(crate) struct State {
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
+    /// The state the title's depth view needs, before
+    /// [`depth_read_pso`] made it read-only.
+    depth_title_state: u32,
+    /// The draws from here on are to get the title's depth view read-only
+    /// ([`depth_read_pso`]), and whether the bound host view is.
+    depth_read_only: bool,
+    depth_made_read_only: bool,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
@@ -1694,6 +1715,11 @@ impl State {
         };
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
+        // Another depth view: the draws decide again whether it is made
+        // read-only ([`depth_read_pso`]).
+        if depth != self.depth_handle {
+            self.depth_read_only = false;
+        }
         self.depth_handle = depth;
         self.targets_set = true;
         self.targets.clear();
@@ -1731,10 +1757,15 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        self.depth_title_state = DEPTH_WRITE;
+        self.depth_made_read_only = false;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            let desc = record.depth_desc();
+            self.depth_title_state = depth_state(texture, desc.as_ref());
+            self.depth_made_read_only = self.depth_read_only && self.depth_title_state == DEPTH_WRITE && desc.is_some();
+            self.depth_state = if self.depth_made_read_only { DEPTH_READ } else { self.depth_title_state };
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
@@ -1742,7 +1773,14 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
-        let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        // (A read-only view of ours tells itself apart by the pointer's low
+        // bit, which a texture's never has.)
+        let read_only = self.depth_made_read_only;
+        let now = (
+            keys,
+            dsv.as_ref()
+                .map(|(texture, record)| (texture.as_raw() as usize | usize::from(read_only), record.key())),
+        );
         if bind_cache() && self.host_targets.as_ref() == Some(&now) {
             return;
         }
@@ -1759,7 +1797,11 @@ impl State {
             list.keep(*texture);
         }
         let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
-        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        let dsv = dsv.map(|(texture, record)| {
+            let desc = record.depth_desc();
+            let desc = if read_only { desc.map(|d| read_only_view(texture, d)) } else { desc };
+            host.dsv(texture, desc.as_ref())
+        });
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -2054,6 +2096,18 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        // A draw that writes no depth and reads the texture it tests: the
+        // title's depth view made read-only, kept so until a draw writes.
+        if depth_read_pso() && self.depth != 0 {
+            let candidate = self.depth_title_state == DEPTH_WRITE && !p.writes_depth;
+            let read = TESTED_DEPTH.get().1;
+            let want = candidate && (read || self.depth_read_only);
+            if want != self.depth_read_only {
+                self.depth_read_only = want;
+                let handles = std::mem::take(&mut self.target_handles);
+                self.set_targets(list, &handles, self.depth_handle);
+            }
+        }
         let l = &list.list;
         let epoch = list.epoch();
         let cache = bind_cache();
@@ -2135,7 +2189,9 @@ impl State {
             // and back for every such draw).
             let state = if self.depth_state == DEPTH_READ {
                 let (tested, read) = TESTED_DEPTH.get();
-                if read && tested == self.depth {
+                // (A view made read-only for draws that read the texture
+                // keeps both states for those between that do not.)
+                if (read && tested == self.depth) || self.depth_made_read_only {
                     DEPTH_READ | SHADER_RESOURCE
                 } else {
                     DEPTH_READ
@@ -2221,7 +2277,10 @@ impl State {
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
-        let tested = if !compute && self.depth_state == DEPTH_READ {
+        let tested = if !compute
+            && (self.depth_state == DEPTH_READ
+                || (depth_read_pso() && self.depth_title_state == DEPTH_WRITE && !p.writes_depth))
+        {
             self.depth
         } else {
             0
@@ -5605,6 +5664,24 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
     } else {
         DEPTH_WRITE
     }
+}
+
+/// The title's depth view `desc` of `texture`, read-only in every plane the
+/// format has ([`depth_read_pso`]).
+fn read_only_view(texture: &ID3D12Resource, desc: D3D12_DEPTH_STENCIL_VIEW_DESC) -> D3D12_DEPTH_STENCIL_VIEW_DESC {
+    // D16_UNORM and D32_FLOAT: depth formats without a stencil plane.
+    const ONE_PLANE: [i32; 2] = [55, 40];
+    let format = if desc.Format.0 == 0 {
+        // SAFETY: a live texture; a view without a format has its own.
+        unsafe { texture.GetDesc() }.Format.0
+    } else {
+        desc.Format.0
+    };
+    let mut flags = desc.Flags.0 | D3D12_DSV_FLAG_READ_ONLY_DEPTH.0;
+    if !ONE_PLANE.contains(&format) {
+        flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL.0;
+    }
+    D3D12_DEPTH_STENCIL_VIEW_DESC { Flags: D3D12_DSV_FLAGS(flags), ..desc }
 }
 
 /// A few things, up to `N` of them without memory of the heap: what a draw's
