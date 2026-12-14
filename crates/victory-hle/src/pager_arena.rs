@@ -127,6 +127,15 @@ fn asked() -> bool {
     !std::env::var("VICTORY_PAGER_ARENA").is_ok_and(|v| v.trim() == "0")
 }
 
+/// `VICTORY_PAGER_PENDING_BUDGET`: on unless `=0`, read once. On, a new
+/// small page needs room for itself and the map's blocks not yet counted
+/// ([`State::slots`]); `=0`, it is refused only with the used count at the
+/// budget exactly, as before.
+fn pending_budget() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_PAGER_PENDING_BUDGET").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// The image's base once the entries are replaced.
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The title's entries as they were (their prologues, then a jump back):
@@ -535,9 +544,11 @@ impl State {
     }
 
     /// `n` slots (1 to 16) in a small page of the class, from a page that
-    /// has them if any; a new page adds 64 KiB to the title's count, unless
-    /// it stands at the budget.
-    fn slots(&mut self, t: &impl Title, n: u32, gpu: bool) -> Option<Result<usize, ()>> {
+    /// has them if any; a new page adds 64 KiB to the title's count. With
+    /// `pending` (the map's blocks not yet counted), a new page only if the
+    /// count, those blocks and the page fit the budget; without, unless the
+    /// count stands at the budget exactly (as before).
+    fn slots(&mut self, t: &impl Title, n: u32, gpu: bool, pending: Option<u64>) -> Option<Result<usize, ()>> {
         if n <= 15 {
             let found = (n as usize..=16).filter_map(|run| self.runs[usize::from(gpu)][run].first().copied()).min();
             if let Some(page) = found {
@@ -548,7 +559,17 @@ impl State {
                 return Some(Ok(self.address(page) + slot as usize * SLOT));
             }
         }
-        if t.used() == t.budget() {
+        // The map's estimate can share a page between its CPU and GPU slots;
+        // real pages cannot, so the count could pass the budget (larp
+        // 252bb4ff, #6584).
+        let fits = match pending {
+            Some(blocks) => blocks
+                .checked_add(PAGE as u64)
+                .and_then(|charge| t.used().checked_add(charge))
+                .is_some_and(|next| next <= t.budget()),
+            None => t.used() != t.budget(),
+        };
+        if !fits {
             add(Count::RefusedBudget, 1);
             return Some(Err(()));
         }
@@ -678,7 +699,7 @@ fn estimate(sizes: impl Iterator<Item = u64>) -> Option<u64> {
 unsafe fn alloc_map(map: *mut u8) -> HandOut {
     let t = Locked::take();
     // SAFETY: the caller's.
-    let (r, told) = unsafe { hand_out(&t, map) };
+    let (r, told) = unsafe { hand_out(&t, map, pending_budget()) };
     drop(t);
     if let Some((ar, told)) = told {
         tell(&ar, &told);
@@ -687,12 +708,13 @@ unsafe fn alloc_map(map: *mut u8) -> HandOut {
 }
 
 /// [`alloc_map`] with the title's counts `t` held: what it did, and the
-/// ranges to tell the GPU side once the locks are given back.
+/// ranges to tell the GPU side once the locks are given back. `pending`:
+/// `VICTORY_PAGER_PENDING_BUDGET`.
 ///
 /// # Safety
 /// As [`alloc_map`].
 #[allow(clippy::type_complexity)]
-unsafe fn hand_out(t: &impl Title, map: *mut u8) -> (HandOut, Option<(Arena, Vec<(usize, usize)>)>) {
+unsafe fn hand_out(t: &impl Title, map: *mut u8, pending: bool) -> (HandOut, Option<(Arena, Vec<(usize, usize)>)>) {
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
@@ -710,6 +732,10 @@ unsafe fn hand_out(t: &impl Title, map: *mut u8) -> (HandOut, Option<(Arena, Vec
     let Some(st) = g.as_mut() else {
         return (HandOut::NoRoom, None);
     };
+    // The blocks this map will add to the count once all is handed out (the
+    // estimate above bounds them).
+    let blocks = (0..count).map(size).filter(|&s| s >= BIG).fold(0u64, |n, s| n.saturating_add(round64k(s)));
+    let pending = pending.then_some(blocks);
     let r = 'handing: {
         let mut done = 0;
         let mut refused = false;
@@ -717,7 +743,7 @@ unsafe fn hand_out(t: &impl Title, map: *mut u8) -> (HandOut, Option<(Arena, Vec
             let s = size(i);
             let gpu = i >= virtuals;
             let at = if s < BIG {
-                match st.slots(t, slots_for(s), gpu) {
+                match st.slots(t, slots_for(s), gpu, pending) {
                     Some(Ok(at)) => Some(at),
                     Some(Err(())) => {
                         refused = true;
@@ -1052,9 +1078,16 @@ fn open() {
         "pager arena (VICTORY_PAGER_ARENA=1, issue #138): the resource maps are served by larp's allocator from {} MB of \
          window A at {got:#x} (and of window B at {gb:#x}), our pages mapped there once; the title's pager keeps the \
          rest of its windows and its pool for the mip levels; pool budget {} MB; {mapped_there} of its pages marked handed \
-         out in the title's page-frame table (bit 63, which the span gate reads: it answers 0 for the arena)",
+         out in the title's page-frame table (bit 63, which the span gate reads: it answers 0 for the arena); a new small \
+         page {} (VICTORY_PAGER_PENDING_BUDGET={})",
         len >> 20,
-        budget >> 20
+        budget >> 20,
+        if pending_budget() {
+            "needs room for the map's blocks not yet counted"
+        } else {
+            "refused only at the budget exactly, as before"
+        },
+        u8::from(pending_budget())
     );
     std::thread::Builder::new()
         .name("pager arena".into())
@@ -1276,7 +1309,7 @@ mod tests {
             map_of(&[0xFFFF_FFFF_FFFF_0000], &[SLOT as u64]),
         ] {
             // SAFETY: a map of ours, alive for the call.
-            let (r, told) = unsafe { hand_out(&t, map.as_mut_ptr()) };
+            let (r, told) = unsafe { hand_out(&t, map.as_mut_ptr(), true) };
             assert!(matches!(r, HandOut::Breach) && told.is_none());
         }
         assert_eq!(breaches(), before + 3);
@@ -1287,18 +1320,65 @@ mod tests {
         t.used.set(PAGE as u64);
         let mut huge = map_of(&[0xFFFF_FFFF_FFFF_0000], &[]);
         // SAFETY: as above.
-        assert!(matches!(unsafe { hand_out(&t, huge.as_mut_ptr()) }.0, HandOut::Refused));
+        assert!(matches!(unsafe { hand_out(&t, huge.as_mut_ptr(), true) }.0, HandOut::Refused));
         assert_eq!((t.used(), t.starved.get(), live(), breaches()), (PAGE as u64, true, (0, 0), before + 3));
 
         // A map that fits is handed out.
         t.used.set(0);
         let mut ok = map_of(&[PAGE as u64], &[]);
         // SAFETY: as above.
-        assert!(matches!(unsafe { hand_out(&t, ok.as_mut_ptr()) }.0, HandOut::Done));
+        assert!(matches!(unsafe { hand_out(&t, ok.as_mut_ptr(), true) }.0, HandOut::Done));
         assert_eq!((t.used(), live()), (PAGE as u64, (1, 0)));
         // SAFETY: as above, handed out.
         unsafe { give_back(&t, ok.as_mut_ptr()) };
         assert_eq!((t.used(), live(), breaches()), (0, (0, 0), before + 3));
+    }
+
+    #[test]
+    fn a_new_small_page_counts_the_maps_pending_blocks() {
+        let _serial = open_test(4);
+        let before = breaches();
+        // One block and a CPU and a GPU small chunk: the estimate is 128 KiB
+        // (the two chunks' slots fit one page together), but they take a
+        // page each, 192 KiB in all.
+        let mixed = || map_of(&[PAGE as u64, SLOT as u64], &[SLOT as u64]);
+
+        // A budget of 2 pages: the GPU chunk's page is refused (block 64 KiB
+        // pending + CPU page + this page), and the map's hand-out goes back.
+        let t = fake(2 * PAGE as u64);
+        let mut map = mixed();
+        // SAFETY: a map of ours, alive for the call.
+        assert!(matches!(unsafe { hand_out(&t, map.as_mut_ptr(), true) }.0, HandOut::Refused));
+        assert_eq!((t.used(), t.starved.get(), live(), breaches()), (0, false, (0, 0), before));
+
+        // `=0`, as before: handed out, and the count passes the budget.
+        let mut map = mixed();
+        // SAFETY: as above.
+        assert!(matches!(unsafe { hand_out(&t, map.as_mut_ptr(), false) }.0, HandOut::Done));
+        assert_eq!((t.used(), live()), (3 * PAGE as u64, (1, 2)));
+        // SAFETY: as above, handed out.
+        unsafe { give_back(&t, map.as_mut_ptr()) };
+        assert_eq!((t.used(), live()), (0, (0, 0)));
+
+        // A budget of 3 pages holds it with the rule on.
+        let t = fake(3 * PAGE as u64);
+        let mut map = mixed();
+        // SAFETY: as above.
+        assert!(matches!(unsafe { hand_out(&t, map.as_mut_ptr(), true) }.0, HandOut::Done));
+        assert_eq!(t.used(), 3 * PAGE as u64);
+        // SAFETY: as above, handed out.
+        unsafe { give_back(&t, map.as_mut_ptr()) };
+
+        // Exactly 64 KiB left: a lone small chunk gets its page.
+        let t = fake(2 * PAGE as u64);
+        t.used.set(PAGE as u64);
+        let mut small = map_of(&[], &[SLOT as u64]);
+        // SAFETY: as above.
+        assert!(matches!(unsafe { hand_out(&t, small.as_mut_ptr(), true) }.0, HandOut::Done));
+        assert_eq!(t.used(), 2 * PAGE as u64);
+        // SAFETY: as above, handed out.
+        unsafe { give_back(&t, small.as_mut_ptr()) };
+        assert_eq!((t.used(), live(), breaches()), (PAGE as u64, (0, 0), before));
     }
 
     #[test]
@@ -1310,8 +1390,8 @@ mod tests {
         let mut small = map_of(&[], &[SLOT as u64]);
         // SAFETY: maps of ours, alive for the calls.
         unsafe {
-            assert!(matches!(hand_out(&t, block.as_mut_ptr()).0, HandOut::Done));
-            assert!(matches!(hand_out(&t, small.as_mut_ptr()).0, HandOut::Done));
+            assert!(matches!(hand_out(&t, block.as_mut_ptr(), true).0, HandOut::Done));
+            assert!(matches!(hand_out(&t, small.as_mut_ptr(), true).0, HandOut::Done));
         }
         assert_eq!(t.used(), 2 * PAGE as u64);
         // Counted under what is given back: 0, not a wrap to near 2^64.

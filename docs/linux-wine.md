@@ -5021,3 +5021,14 @@ whose estimate overflows is refused and said as a broken invariant with nothing 
 both ways, and a trim's address is checked. No switch: the results are the same for every size that does not
 overflow. larp's memory-order part is not taken (our arena is published through a `OnceLock`), nor its commit and
 `VirtualAlloc` code (larp only). Unit tests only so far (`cargo xwin test -p victory-hle pager`, under Wine).
+
+**The small-page budget.** Then from larp 252bb4ff (PR #6584, pending blocks counted in the small-page budget): a
+map's estimate can put its CPU and GPU small chunks in one 64 KiB page, which real pages cannot share, and our check
+for a new small page refused it only with the used count at the budget exactly, so the count could pass the budget
+and, once past it, no new page was ever refused. Now a new small page is handed out only if the used count, the map's
+blocks not yet counted (they are counted when the whole map is handed out) and the page fit the budget; a map refused
+there gives back what it was handed, as before. `VICTORY_PAGER_PENDING_BUDGET`, on; `=0`: refused only at the budget
+exactly, as before (read once; the arena's opening line says which). Not measured in game yet. Run to do, one boat-save
+run each way to the pool: `wc/turns.sh pgh 1 ~/Code/VIctory-7900XTX-v138p "VICTORY_PAGER_PENDING_BUDGET=0" ""`; the
+"pager arena (since the start)" lines must keep 0 broken invariants and about the same counts (more refused for the
+budget with the rule on would mean it acts). No fps expected.

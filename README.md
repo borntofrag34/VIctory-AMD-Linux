@@ -320,7 +320,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   replaced whole and the title's pager kept for the mip levels (`VICTORY_PAGER_ARENA`, on; issue #138).
   From its streamed pager's bounds and counter arithmetic (308ebaca, #6541, ExzoTikStyle): the
   arena's sizes, rounding and orders checked or saturating, a map whose estimate overflows refused,
-  the title's used count never wrapping, a trim's address checked (issue #138).
+  the title's used count never wrapping, a trim's address checked (issue #138); and from its
+  252bb4ff (#6584, mihalij), a new small page only when the count, the map's blocks not yet counted
+  and the page fit the budget (`VICTORY_PAGER_PENDING_BUDGET`, on; issue #138).
   From `record_jobs` in its `crates/larp-gpu/src/rt.rs`: the top-level structures of one title
   call built back to back, every instance pass first into its own part of the buffers, one
   barrier, then every build with its own part of the scratch buffer (`VICTORY_HWRT_TLAS_BATCH`,
