@@ -174,6 +174,9 @@ fn track_cell_slow(entry: usize) -> &'static [std::sync::atomic::AtomicU64; 6] {
         return cells;
     }
     let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+    // The `*` copies the `'static` reference out of the map; the auto-deref
+    // clippy offers would borrow it for the guard's life only.
+    #[allow(clippy::explicit_auto_deref)]
     *map.get_or_insert_with(Default::default)
         .entry(entry)
         .or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])))
