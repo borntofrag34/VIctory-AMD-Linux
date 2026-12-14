@@ -262,7 +262,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   diego, PR #3411), and a long series of shader translator fixes. As Darner: views of a partly mapped
   texture started at its first complete level (09a8468e, from CNF-Larp and DropItLikeItsHot),
   the rain height map's range taken with its view (39f14dad, from CNF-Larp / larp), the title's
-  record sets kept from passing their 16-bit capacity (e41113d2, Lucid, from Gimzzy-Larp).
+  record sets kept from passing their 16-bit capacity (e41113d2, Lucid, from Gimzzy-Larp), the
+  title's limit on the camera's turn between frames taken out, for fast-turn motion vectors
+  (8d7b3f74, trustno1-coder; `VICTORY_TURN_LIMIT`, issue #121).
 - **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**: keyboard-and-mouse
   play (the mouse hook, key caps in the prompts, vehicle keys), the story-mode cheats and the
   free camera, the title's hidden settings tabs, the ray-tracing passes left out with ray

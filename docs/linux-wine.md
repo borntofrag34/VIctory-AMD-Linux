@@ -5032,3 +5032,23 @@ does. The series (diagnostics build of this tree, the boat save, then the sea sh
 `cd ~/.local/share/victory-watch && wc/turns.sh fpr 1 ~/Code/VIctory-7900XTX-v121 "VICTORY_FOOTPRINT_RELATIVE=0" ""`
 and `grep -h "footprint base" ~/Games/victory-logs/fpr1-*.log`. If the count is 0: merged as neutral. Otherwise the
 picture by turns at the places it counts.
+
+### The title's limit on the camera's turn between frames taken out (`VICTORY_TURN_LIMIT`, off: the limit taken out; issue #121 point 5, not measured in game yet, 2026-12-14)
+
+**What changes.** At title+0x8752d4 (`game_scarlett_master.exe` 1.0.2.1) a `ja +326h` (`0F 87 26 03 00 00`) jumps to
+code that turns the last frame's camera towards the current one when the turn between them is above about 330
+degrees a second times the frame's time. The motion vectors are made from that last camera, so a fast turn's are far
+too short (105 pixels reported where the picture moved 530, at 30 degrees a frame, as SASKOMANDO measured it on
+Windows), and the upscaler draws what the camera follows twice or tears it. Since `play-1080p.sh` plays with the
+mouse camera (`VICTORY_MOUSE_CAMERA=direct`, 7e047ff47b), a turn past 330 degrees a second is common. The jump
+becomes six `nop`s, the path of a slow turn (`crates/victory-loader/src/turn_limit.rs`, applied in `run.rs` before
+the title runs), after its six bytes are compared; another build, or other bytes there, are left alone and said so.
+The executable checked: our retail build's BLAKE3 (`fsr_4k::RETAIL_BUILD`, b99f876b74d4a77f...) is the one Darner's
+entry names, and the file's bytes at that address (`.text`, file offset 0x8746d4) are the stock jump. Ported from
+tyr0nsur/Darner 8d7b3f74 (trustno1-coder, on by default there; the same idea as larp PR #3362). `VICTORY_TURN_LIMIT=1`
+keeps the title's limit. A line at load: `turn limit: taken out, ...` or why not.
+
+**Not checked yet.** The picture in game (nothing has run). The test: Gapfels' shared save in town, Carlos drives and
+turns fast with the mouse, short filmed runs with one setting each (the picture A/B leaks from a phase to the next),
+the default and then `VICTORY_TURN_LIMIT=1`; what to look at is the character or the car doubled or torn during the
+turn. No cost expected (one jump less); merged as neutral if it acts.
