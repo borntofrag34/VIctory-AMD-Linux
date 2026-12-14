@@ -1089,3 +1089,15 @@ play in town; which types it held is not logged), so no run tells the two apart;
 mixed sets (larp's cases: a mixed set, other types past 0x8000, other types past 0xFF00, other
 types only). larp's table of the set's owners by thread and its lock around the remedy are not
 taken.
+
+## The title's 1D tiling probe given a texture computer (`VICTORY_XG_1D_PROBE`, on; issue #135 point 2; 2026-12-14)
+
+gamingwithhomie/larp #6242: the title asks `XGCreateTextureComputer` for a 1x1 1D texture with no
+format (0) and no mips (0), in the 64 KiB display mode (layout 0x10a), flags 0x300000, and calls
+the computer's 64 KiB tiling (slot 0x50) without looking at the result; we refused it
+(`E_INVALIDARG`, the pointer not written), so the title would call through a pointer it never got
+(larp: a crash at +0x344283 about 19 s in). As larp 342140d2 (#6248): that exact description gets
+a computer of a one-byte element (`R8_UNORM`) and one mip, its mode kept, said once in the log;
+any other description is as before (a unit test: the probe tiles in one 64 KiB tile; width 2,
+format 0xFFFFFFFF or one mip are still refused). `=0`: refused, as before. Preventive: never seen
+here.

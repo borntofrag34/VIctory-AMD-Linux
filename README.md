@@ -323,7 +323,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   on; issue #148). From its `apps/larp/src/hooks.rs` (db0d228a, #6203, ExzoTikStyle, after
   ZerefDragnee1l's #3367 and GIMZZY larp V4): the record guard's kills kept to the title's
   type-0x1a records, the other types' bytes counted as kept and only room for the push made when
-  they fill the set (`VICTORY_RECORD_GUARD_ANY_TYPE=1`: any type, as before; issue #135).
+  they fill the set (`VICTORY_RECORD_GUARD_ANY_TYPE=1`: any type, as before; issue #135). From
+  its `crates/larp-hle/src/modules/xg.rs` (342140d2, #6248, mihalij): the title's 1x1 1D tiling
+  probe given a texture computer of one byte and one mip (`VICTORY_XG_1D_PROBE`, on; issue #135).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.
