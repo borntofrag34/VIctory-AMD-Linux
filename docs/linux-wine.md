@@ -5009,3 +5009,26 @@ loss, no amdgpu timeout. **Not checked:** the cost in fps (not measured; the cha
 view write, no extra card work beyond the wider ranges), an off run the same day (the squares were seen on the build
 before it), whether the fog's own list was among the widened views (no per-program counter), larp #2998 (the same
 fault fixed in the program itself, padding lanes kept from taking a list slot; not needed with the margin).
+
+### Upload footprints aligned from the range's start, not from a rounded base (`VICTORY_FOOTPRINT_RELATIVE`, on; issue #121 point 4, not measured in game yet, 2026-12-14)
+
+**What changes.** `copyable_footprints` (`crates/victory-gpu/src/resource.rs`, the device's
+`GetCopyableFootprints`) laid the subresources out from the caller's `BaseOffset` rounded up to 512: with a base of
+17, a 32x8 RGBA8 texture with 2 mips got offsets 512 and 2560. The host's D3D12 aligns each subresource to 512
+*relative to* the start of the range and adds the base after: offsets 17 and 2065, total 2880 (the size of the
+relative layout). Ours now does the same. A base that is a multiple of 512 gives the same layout as before; only an
+unaligned base changes anything. No caller of ours inside the crate uses it (the vtable entry and the tests only;
+`texback.rs` places its read-backs itself). Ported by hand from lobomfz/VIctory-xmem PR #1143 (delacor, open; no
+common history with xmem). `VICTORY_FOOTPRINT_RELATIVE=0`: the base rounded up, as before (read once; one of the
+switches `VICTORY_AB` can turn by phases in a diagnostics build).
+
+**The count.** A diagnostics build says `footprint base: GetCopyableFootprints called with a base not a multiple of
+512` at the first four such calls of the title and then at each power of two (`n`, the base, the first subresource,
+how many, the description). No line in a run: the title never asks with an unaligned base there, and the change is
+preventive.
+
+**Not checked yet.** Whether the title ever passes such a base (the count has not run), and the picture where it
+does. The series (diagnostics build of this tree, the boat save, then the sea shore):
+`cd ~/.local/share/victory-watch && wc/turns.sh fpr 1 ~/Code/VIctory-7900XTX-v121 "VICTORY_FOOTPRINT_RELATIVE=0" ""`
+and `grep -h "footprint base" ~/Games/victory-logs/fpr1-*.log`. If the count is 0: merged as neutral. Otherwise the
+picture by turns at the places it counts.
