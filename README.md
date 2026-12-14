@@ -279,7 +279,8 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   tight alignment, pipeline loads that no longer wait for each other, a pixel program's kill
   as a discard, FSR's exposure switches, the light volume of particles bounded, the
   checkerboard resolve of the indirect light told apart (PR #864, Tommie Hansen, after
-  ReTerryDavis/ReVIctory b1d65e8).
+  ReTerryDavis/ReVIctory b1d65e8), the host textures barriers name held by their list
+  (449b1e12, delacor and Tommie Hansen, with larpcity/larp #4011, mynzjerko).
 - **[TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay)**: descriptor heap fixes, the
   clean test of a range by words, pipeline stream bounds, XAsync's state, host lists landed
   by a helper thread.
