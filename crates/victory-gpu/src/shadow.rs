@@ -347,6 +347,35 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// With [`card_hash_lazy`]: the pieces sent up to the card's side since
+    /// their hash in `before` was made, a bit each. Their hash is made when
+    /// a compare is to look at them, and not at each send.
+    stale: Mutex<Vec<u64>>,
+}
+
+/// Whether the pieces of a copy in the card's memory that go up to its
+/// card side are hashed when a compare is to look at them, and not at
+/// every send (`VICTORY_CARD_HASH_LAZY`, on; `=0`: every piece sent is
+/// hashed again before the submission's lists, as before; issue #148).
+///
+/// A copy shaders were once declared to write keeps a hash of each 64 KiB
+/// piece of its card side (`Card::before`), which the compare after a
+/// submission's lists checks the declared pieces against: the pieces it
+/// finds changed are what the shaders wrote. The hash must hold the bytes
+/// as they were when the lists started for the pieces the compare looks
+/// at, and for no others. Every piece sent up was hashed again in the
+/// list ahead of the submission, a pass of one group per run of pieces:
+/// at the boat save's pool 655 passes over 696 pieces a frame, for 321
+/// compare passes. Here a piece sent up is only marked
+/// ([`Shadow::card_hash_stale`]), and the pieces the submission's compare
+/// will look at that are marked are hashed in that list
+/// ([`Shadow::card_hash_take`]), whether they were sent now or before. A
+/// copy hashed whole (its first declared writes) is unmarked whole. What
+/// the compare finds is the same: the hashes it reads are those of the
+/// bytes the lists start from.
+pub(crate) fn card_hash_lazy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_HASH_LAZY").is_none_or(|v| v != "0"))
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -5312,6 +5341,78 @@ impl Shadow {
         card_span_of(self.start as usize, from.min(to.saturating_sub(1)), to)
     }
 
+    /// With [`card_hash_lazy`]: the pieces of `runs` were sent up to the
+    /// card's side and not hashed: their hash is older than their bytes.
+    pub(crate) fn card_hash_stale(&self, runs: &[CardSpan]) {
+        let Some(card) = &self.card else { return };
+        let mut stale = card.stale.lock().unwrap_or_else(|e| e.into_inner());
+        for run in runs {
+            for piece in run.first..run.first + run.pieces {
+                let (word, bit) = (piece as usize / 64, piece % 64);
+                if stale.len() <= word {
+                    stale.resize(word + 1, 0);
+                }
+                stale[word] |= 1 << bit;
+            }
+        }
+    }
+
+    /// With [`card_hash_lazy`]: every piece's hash is as new as its bytes
+    /// (the copy was just hashed whole).
+    pub(crate) fn card_hash_fresh(&self) {
+        if let Some(card) = &self.card {
+            card.stale.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    /// With [`card_hash_lazy`]: whether a piece of `wanted` has a hash
+    /// older than its bytes ([`Shadow::card_hash_take`] would give one).
+    pub(crate) fn card_hash_due(&self, wanted: &[CardSpan]) -> bool {
+        let Some(card) = &self.card else { return false };
+        let stale = card.stale.lock().unwrap_or_else(|e| e.into_inner());
+        wanted.iter().any(|span| {
+            (span.first..span.first + span.pieces)
+                .any(|piece| stale.get(piece as usize / 64).is_some_and(|w| w & (1 << (piece % 64)) != 0))
+        })
+    }
+
+    /// With [`card_hash_lazy`]: of the pieces of `wanted` (what a compare
+    /// is to look at), those whose hash is older than their bytes, as runs
+    /// of pieces that follow one another; they count as hashed from here
+    /// on (the caller hashes them before the lists run).
+    pub(crate) fn card_hash_take(&self, wanted: &[CardSpan]) -> Vec<CardSpan> {
+        let Some(card) = &self.card else { return Vec::new() };
+        let mut stale = card.stale.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pieces: Vec<u32> = Vec::new();
+        for span in wanted {
+            for piece in span.first..span.first + span.pieces {
+                let (word, bit) = (piece as usize / 64, piece % 64);
+                if stale.get(word).is_some_and(|w| w & (1 << bit) != 0) {
+                    stale[word] &= !(1 << bit);
+                    pieces.push(piece);
+                }
+            }
+        }
+        drop(stale);
+        pieces.sort_unstable();
+        pieces.dedup();
+        let mut runs: Vec<CardSpan> = Vec::new();
+        for piece in pieces {
+            let (lo, hi) = piece_at(self.start as usize, self.len as usize, piece as usize);
+            if lo >= hi {
+                continue;
+            }
+            match runs.last_mut() {
+                Some(last) if last.first + last.pieces == piece => {
+                    last.pieces += 1;
+                    last.to = hi as u32;
+                }
+                _ => runs.push(card_span_of(self.start as usize, lo, hi)),
+            }
+        }
+        runs
+    }
+
     /// The offsets of piece `i` of `span` that lie in the span.
     pub(crate) fn card_piece(&self, span: &CardSpan, i: u32) -> (usize, usize) {
         card_piece_of(self.start as usize, self.len as usize, span, i)
@@ -5511,6 +5612,7 @@ impl Shadow {
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                stale: Mutex::default(),
                 touched: Default::default(),
                 listed: Default::default(),
                 me: std::sync::OnceLock::new(),
@@ -5669,6 +5771,7 @@ mod land_tests {
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
+            stale: Mutex::default(),
                 touched: Default::default(),
                 listed: Default::default(),
                 me: std::sync::OnceLock::new(),
@@ -6485,6 +6588,7 @@ fn buffer_copy(start: u64, len: u64, size: u64) -> Option<Arc<Shadow>> {
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                stale: Mutex::default(),
                 touched: Default::default(),
                 listed: Default::default(),
                 me: std::sync::OnceLock::new(),
@@ -6710,6 +6814,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         before: Mutex::default(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
+        stale: Mutex::default(),
         touched: Default::default(),
         listed: Default::default(),
         me: std::sync::OnceLock::new(),
@@ -6951,6 +7056,7 @@ fn window_copy(start: u64, len: u64) -> Option<Arc<Shadow>> {
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                stale: Mutex::default(),
                 touched: Default::default(),
                 listed: Default::default(),
                 me: std::sync::OnceLock::new(),
