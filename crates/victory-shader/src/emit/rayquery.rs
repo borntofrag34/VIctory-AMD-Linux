@@ -47,6 +47,19 @@ fn why_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_WHY").is_some_and(|v| v != "0"))
 }
 
+/// The getter of a hit's object-to-world rows: the candidate's (186) inside the
+/// traversal, the committed hit's (188) after it; `VICTORY_RQ_GETTERS=0`: the committed
+/// rows with 187, the candidate's world-to-object getter, as before issue #150.
+fn obj_to_world_op(candidate: bool) -> u32 {
+    if candidate {
+        rq_op::CANDIDATE_OBJ_TO_WORLD_3X4
+    } else if super::super::rq_getters() {
+        rq_op::COMMITTED_OBJ_TO_WORLD_3X4
+    } else {
+        rq_op::CANDIDATE_WORLD_TO_OBJ_3X4
+    }
+}
+
 /// Ray TMin operand.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum TMin {
@@ -7537,11 +7550,7 @@ impl<'a> Lower<'a> {
                 vec![self.s.ray_query_state_i32(c, rq, op)]
             }
             AttrKind::ObjToWorldRow(row) => {
-                let op = if candidate {
-                    rq_op::CANDIDATE_OBJ_TO_WORLD_3X4
-                } else {
-                    rq_op::COMMITTED_OBJ_TO_WORLD_3X4
-                };
+                let op = obj_to_world_op(candidate);
                 (0..4u8)
                     .map(|col| {
                         let f = self.s.ray_query_state_matrix_f32(c, rq, op, row, col);
@@ -7795,6 +7804,20 @@ mod tests {
             !expanded.contains(&overwritten_v1),
             "v_mov_b32 overwrite must not propagate taint through implicit old-dst read"
         );
+    }
+
+    /// A committed hit's object-to-world rows, read after the traversal, take DXIL's
+    /// committed getter, 188; 187 (the candidate's world-to-object one) only with
+    /// `VICTORY_RQ_GETTERS=0` (issue #150).
+    #[test]
+    fn a_committed_hits_rows_take_the_committed_getter() {
+        let was = crate::emit::TEST_RQ_GETTERS.replace(Some(true));
+        assert_eq!(obj_to_world_op(true), 186);
+        assert_eq!(obj_to_world_op(false), 188);
+        crate::emit::TEST_RQ_GETTERS.set(Some(false));
+        assert_eq!(obj_to_world_op(true), 186);
+        assert_eq!(obj_to_world_op(false), 187);
+        crate::emit::TEST_RQ_GETTERS.set(was);
     }
 
     #[test]

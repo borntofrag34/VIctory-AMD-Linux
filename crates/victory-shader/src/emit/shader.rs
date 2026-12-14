@@ -142,8 +142,10 @@ pub(crate) mod rq_op {
     pub const COMMITTED_STATUS: u32 = 184;
     pub const CANDIDATE_TYPE: u32 = 185;
     pub const CANDIDATE_OBJ_TO_WORLD_3X4: u32 = 186;
-    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 187;
-    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 188;
+    // (187 and 188 were the other way round until issue #150: a committed hit's
+    // object-to-world rows were read with the candidate's world-to-object getter.)
+    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 187;
+    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 188;
     pub const COMMITTED_WORLD_TO_OBJ_3X4: u32 = 189;
     pub const CANDIDATE_TRIANGLE_FRONT_FACE: u32 = 191;
     pub const COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
@@ -1393,6 +1395,16 @@ mod ray_query_tests {
         );
         s.m.terminate(done, Term::Ret);
         s.finish()
+    }
+
+    /// The matrix getters as DXIL numbers them (what `dxc -T cs_6_5` emits for
+    /// `CandidateObjectToWorld3x4()` and the others; ReTerryDavis/ReVIctory PR #496).
+    #[test]
+    fn the_matrix_getters_have_dxils_numbers() {
+        assert_eq!(rq_op::CANDIDATE_OBJ_TO_WORLD_3X4, 186);
+        assert_eq!(rq_op::CANDIDATE_WORLD_TO_OBJ_3X4, 187);
+        assert_eq!(rq_op::COMMITTED_OBJ_TO_WORLD_3X4, 188);
+        assert_eq!(rq_op::COMMITTED_WORLD_TO_OBJ_3X4, 189);
     }
 
     #[test]

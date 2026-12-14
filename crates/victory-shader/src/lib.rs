@@ -57,8 +57,14 @@ pub mod structure;
 /// guard; nothing changes without the switch; 0x4c00_000e (issue #68): skips over a
 /// numeric scalar read after their join taken wave-wide in programs without a group barrier
 /// (xmem #1115, 1 program), normalized codes' quotient by `fma(f, hi, f * lo)`
-/// (`VICTORY_NORM_SPLIT`, larp #5515, 9,764 programs).)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_000e;
+/// (`VICTORY_NORM_SPLIT`, larp #5515, 9,764 programs); 0x4c00_0012 (issue #150): with
+/// `VICTORY_HWRT`, a committed hit's object-to-world rows are read with DXIL's
+/// committed getter, 188, not 187, the candidate's world-to-object one the op
+/// table named (ReTerryDavis/ReVIctory PR #496; `VICTORY_RQ_GETTERS=0`: 187, in
+/// the shader cache's key when off): 6 of the 64 lifted programs change (216
+/// reads), nothing else, 195 refused as before (counted on 0x4c00_000d; 0x4c00_000f
+/// was this change without issue #68's, never merged).)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_0012;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

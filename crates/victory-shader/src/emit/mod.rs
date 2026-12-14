@@ -579,6 +579,25 @@ pub fn hw_rt_ray_guard() -> bool {
     *ON.get_or_init(|| !std::env::var_os("VICTORY_HWRT_RAY_GUARD").is_some_and(|v| v == "0"))
 }
 
+/// `VICTORY_RQ_GETTERS` (on unless `0`, issue #150): a lifted query reads a committed hit's
+/// object-to-world rows with DXIL's committed getter, 188. `0`: with 187, the candidate's
+/// world-to-object getter, as the op table had it (undefined after the traversal, and the
+/// inverse matrix; ReTerryDavis/ReVIctory PR #496). In the shader cache's key when off.
+pub fn rq_getters() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RQ_GETTERS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_RQ_GETTERS").is_some_and(|v| v == "0"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A test's choice for [`rq_getters`], for its thread only.
+    pub(crate) static TEST_RQ_GETTERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 fn hw_rt_left(container: &[u8]) -> bool {
     hw_rt()
         && hw_rt_leave().iter().any(|n| container.windows(n.len()).any(|w| w == n.as_bytes()))
