@@ -22,7 +22,8 @@
 //! they yield CPU time to the game's runnable threads during streaming bursts.
 //! The default is normal, and the accepted range is -2 through 2.
 //! `VICTORY_DSTORAGE_WORKERS=<n>` starts that many workers (1 to 64; unset:
-//! one per logical processor).
+//! 4, or one per logical processor when fewer; `=0`: one per logical
+//! processor, as before).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -679,15 +680,19 @@ fn scheduler() -> Option<&'static Scheduler> {
 }
 
 /// How many workers run the requests (`VICTORY_DSTORAGE_WORKERS=<n>`, 1 to
-/// 64; unset: one per logical processor, as before).
+/// 64; unset: 4, or one per logical processor when fewer; `=0`: one per
+/// logical processor, as before).
 ///
 /// While the title plays, its own threads and the list translators keep most
 /// processors busy, and each worker a burst of reads wakes takes from them:
 /// at the pool the list threads take 142 ms of processor time a frame (issue
 /// #148).
 /// iceboerg00/larp-amd `5414ec2a` (`LARP_DSTORAGE_WORKERS`) starts at most 4
-/// by default (a Ryzen 7 5800X3D: 30.6 -> 31.6 fps with 4 in place of 12);
-/// here the default stays until it is measured.
+/// by default (a Ryzen 7 5800X3D: 30.6 -> 31.6 fps with 4 in place of 12).
+/// Here, boat save by turns, ray tracing on, 3 runs a side, filmed, 4 in
+/// place of 24: pool 38.7 -> 39.4 fps (its slowest 8 s 36.6 -> 37.9), café
+/// 59.4 -> 59.8, the interview's p90 low 65.2 -> 69.8 (each round), films
+/// alike.
 fn workers() -> usize {
     static WORKERS: OnceLock<usize> = OnceLock::new();
     *WORKERS.get_or_init(|| {
@@ -700,7 +705,11 @@ fn workers() -> usize {
 
 /// [`workers`] from the switch's value and the logical processors.
 fn workers_from(asked: Option<&str>, processors: usize) -> usize {
-    asked.and_then(|v| v.trim().parse::<usize>().ok()).map_or(processors, |n| n.clamp(1, 64))
+    match asked.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => processors,
+        Some(n) => n.clamp(1, 64),
+        None => processors.min(4),
+    }
 }
 
 impl Scheduler {
@@ -3316,11 +3325,12 @@ mod tests {
 
     #[test]
     fn the_workers_switch_reads_as_documented() {
-        assert_eq!(workers_from(None, 24), 24);
+        assert_eq!(workers_from(None, 24), 4);
+        assert_eq!(workers_from(None, 2), 2);
         assert_eq!(workers_from(Some("4"), 24), 4);
         assert_eq!(workers_from(Some(" 8 "), 24), 8);
-        assert_eq!(workers_from(Some("0"), 24), 1);
+        assert_eq!(workers_from(Some("0"), 24), 24);
         assert_eq!(workers_from(Some("500"), 24), 64);
-        assert_eq!(workers_from(Some("four"), 24), 24);
+        assert_eq!(workers_from(Some("four"), 24), 4);
     }
 }

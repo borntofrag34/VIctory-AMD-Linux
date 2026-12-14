@@ -1071,16 +1071,20 @@ out): nothing to gain there. Compacted-size requests: ~3 a frame.
 The café and the interview ahead in each round, the pool in two of three; films alike, no line
 from the card.
 
-## Processor-side switches for the pool, not measured yet (issue #148; 2026-12-14)
+## Processor-side switches for the pool (issue #148; 2026-12-14)
 
 Leads from other lines for what larp does differently on the processor side, each behind a
 switch, to be measured at the pool by turns.
 
-- **`VICTORY_DSTORAGE_WORKERS=<n>`** (1 to 64; unset: one per logical processor, 24 here, as
-  before): how many DirectStorage workers start. At the pool they compete with the list threads
-  (142 ms of processor time a frame); iceboerg00/larp-amd 4.7 (`5414ec2a`,
-  `LARP_DSTORAGE_WORKERS`) starts at most 4. The log's `dstorage: workers` line gives the count
-  started. To compare: `VICTORY_DSTORAGE_WORKERS=4` against unset (or `=24`).
+- **`VICTORY_DSTORAGE_WORKERS=<n>`** (1 to 64; unset: 4, or one per logical processor when
+  fewer; `=0`: one per logical processor, 24 here, as before): how many DirectStorage workers
+  start. At the pool they compete with the list threads (142 ms of processor time a frame);
+  iceboerg00/larp-amd 4.7 (`5414ec2a`, `LARP_DSTORAGE_WORKERS`) starts at most 4. The log's
+  `dstorage: workers` line gives the count started. Measured (series dsw, boat save by turns,
+  ray tracing on, 3 runs a side, filmed, `=4` against 24): pool 38.7 -> 39.4 fps (p90 low
+  28.4 -> 28.8), its slowest 8 s 36.6 -> 37.9, café 59.4 -> 59.8, interview 83.0 -> 83.2 with
+  its p90 low 65.2 -> 69.8 in each round; the films' sharpness by 10 s windows alike (no late
+  textures). On by default since then.
 - **`VICTORY_STREAM_PRIORITY_ONCE`** (on; `=0`: as before): the thread that maps a batch of
   pages (`XMemMapPhysicalPagesScatter`, the many-page mapper of tile mappings) asked its own
   priority at every batch, to lift it from below normal (`VICTORY_STREAM_PRIORITY`); that is a
