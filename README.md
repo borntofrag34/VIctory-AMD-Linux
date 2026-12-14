@@ -320,7 +320,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   From `record_jobs` in its `crates/larp-gpu/src/rt.rs`: the top-level structures of one title
   call built back to back, every instance pass first into its own part of the buffers, one
   barrier, then every build with its own part of the scratch buffer (`VICTORY_HWRT_TLAS_BATCH`,
-  on; issue #148).
+  on; issue #148). From iceboerg00/larp-amd's `dstorage.rs` (5414ec2a, `LARP_DSTORAGE_WORKERS`):
+  the number of DirectStorage workers set by a switch (`VICTORY_DSTORAGE_WORKERS`; unset: one per
+  logical processor, as before; issue #148).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.

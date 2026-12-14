@@ -1070,3 +1070,14 @@ out): nothing to gain there. Compacted-size requests: ~3 a frame.
 
 The café and the interview ahead in each round, the pool in two of three; films alike, no line
 from the card.
+
+## Processor-side switches for the pool, not measured yet (issue #148; 2026-12-14)
+
+Leads from other lines for what larp does differently on the processor side, each behind a
+switch, to be measured at the pool by turns.
+
+- **`VICTORY_DSTORAGE_WORKERS=<n>`** (1 to 64; unset: one per logical processor, 24 here, as
+  before): how many DirectStorage workers start. At the pool they compete with the list threads
+  (142 ms of processor time a frame); iceboerg00/larp-amd 4.7 (`5414ec2a`,
+  `LARP_DSTORAGE_WORKERS`) starts at most 4. The log's `dstorage: workers` line gives the count
+  started. To compare: `VICTORY_DSTORAGE_WORKERS=4` against unset (or `=24`).
