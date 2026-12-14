@@ -610,7 +610,10 @@ mod tests {
         let code = [
             0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0x48, 0x89, 0xC8, 0x48, 0xD1, 0xE0, 0xC3,
         ];
-        let page = code_page(0x1_4000_0000, &code);
+        // Near the test binary, as the other tests' pages: the thunks' room is placed near the
+        // first hooked entry, and on Windows the binary loads far above 0x1_4000_0000 (a page
+        // there was out of the room's rel32 reach; under Wine the binary loads there).
+        let page = code_page(one_more as *const () as usize, &code);
         // SAFETY: our executable page with that one-argument Win64 routine.
         let f: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(page) };
         assert_eq!(f(21), 42);
