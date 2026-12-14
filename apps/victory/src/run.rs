@@ -388,7 +388,8 @@ pub fn run(
         // SAFETY: as above.
         unsafe { victory_hle::pager_arena::install_asked(image.base(), size, retail) };
         // The title's asynchronous compute off by its own switch
-        // (VICTORY_TITLE_ASYNC_COMPUTE=0; an experiment, issue #111).
+        // (by default since issue #148; VICTORY_TITLE_ASYNC_COMPUTE=1: the
+        // title's own, on).
         // SAFETY: as above.
         unsafe { victory_loader::async_compute::apply_asked(image.base(), size) };
         // The title's own detail settings (xmem PR #211, issue #112): LOD
