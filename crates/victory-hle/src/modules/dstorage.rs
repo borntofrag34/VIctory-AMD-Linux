@@ -599,6 +599,8 @@ struct Job {
     note: Note,
     staging: u64,
     source_file: Option<FileRef>,
+    /// Its destination in the pager's arena, held until it is done.
+    held: Option<Held>,
 }
 
 // SAFETY: as for `Lane`.
@@ -922,6 +924,7 @@ fn work(scheduler: &'static Scheduler) {
         // Release the source outside the scheduler lock and before a status
         // can tell the title that the read has completed.
         drop(job.source_file.take());
+        drop(job.held.take());
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -999,7 +1002,7 @@ impl Lanes {
             self.refused += 1;
             return None;
         }
-        let (seq, Read { request, note, source_file }) = lane.reads.pop_front()?;
+        let (seq, Read { request, note, source_file, held }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -1014,6 +1017,7 @@ impl Lanes {
             note,
             staging,
             source_file,
+            held,
         })
     }
 
@@ -1233,6 +1237,54 @@ struct Read {
     request: Request,
     note: Note,
     source_file: Option<FileRef>,
+    held: Option<Held>,
+}
+
+/// Destinations of the reads enqueued and not done that lie in the pager's
+/// arena (`crate::pager_arena`), by start in window A: each read's end. The title's
+/// pager holds a block a read writes from its enqueue until the batch's
+/// poll; the arena's allocator does not hand out again a block that is in
+/// here ([`destination_in_flight`]).
+static HELD: std::sync::Mutex<BTreeMap<usize, Vec<usize>>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// A read's destination in the pager's arena, held from the read's enqueue
+/// until it is done or dropped.
+struct Held(usize, usize);
+
+impl Held {
+    fn for_request(request: &Request) -> Option<Self> {
+        if request.options & PAGE_DESTINATION != 0 || request.destination.is_null() {
+            return None;
+        }
+        let len = (request.destination_size as usize).max(1);
+        // Held by its address in window A, where the arena's blocks are.
+        let at = crate::pager_arena::arena_address(request.destination as usize, len)?;
+        let end = at + len;
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).entry(at).or_default().push(end);
+        Some(Self(at, end))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ends) = held.get_mut(&self.0) {
+            if let Some(i) = ends.iter().position(|&e| e == self.1) {
+                ends.swap_remove(i);
+            }
+            if ends.is_empty() {
+                held.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Whether a read enqueued and not done writes some of `[at, at + len)`, of
+/// the pager's arena (`crate::pager_arena`) in window A (gamingwithhomie/larp's
+/// `destination_in_flight`).
+pub fn destination_in_flight(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len.max(1));
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).range(..end).any(|(_, ends)| ends.iter().any(|&e| e > at))
 }
 
 /// Keeps a file open from enqueue until the worker finishes or the read is cancelled.
@@ -1481,7 +1533,8 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     };
     let note = Note::enqueued(&request);
     let source_file = FileRef::retain_for(&request);
-    queue(this, Command::Read(Read { request, note, source_file }));
+    let held = Held::for_request(&request);
+    queue(this, Command::Read(Read { request, note, source_file, held }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -2687,7 +2740,7 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note, source_file: None }));
+        lane.unsubmitted.push(Command::Read(Read { request: r, note, source_file: None, held: None }));
     }
 
     #[test]
