@@ -332,6 +332,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   its level bias (`VICTORY_SECONDARY_BIAS=1`, off; issue #66). From iceboerg00/larp-amd's
   `dstorage.rs` (5414ec2a, `LARP_DSTORAGE_WORKERS`): at most 4 DirectStorage workers
   (`VICTORY_DSTORAGE_WORKERS`; `=0`: one per logical processor, as before; issue #148).
+  From larp's `crates/larp-gpu/src/draw.rs` and `host.rs` (0761c8d9, #6453, aptenstudio and
+  vanya890): draws, dispatches and drops counted per host list and added into the totals at the
+  list's close (`VICTORY_DRAW_COUNTS_PER_LIST`, on; `=0`: every draw bumps the totals; issue #151).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.

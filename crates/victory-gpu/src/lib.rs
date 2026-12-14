@@ -59,6 +59,8 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod drawcount;
 pub mod dxgi;
 #[cfg(windows)]
 pub mod external;

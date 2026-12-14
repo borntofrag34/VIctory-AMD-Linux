@@ -3984,6 +3984,28 @@ ReTerryDavis/ReVIctory PR #297 (Zalthor, `e02d950a`) with the `watch.rs` half of
 - **Measured here** (boat save by turns, `i111-batch.sh boat`, 3+3 whole runs, runs 1253-1258, 2026-12-08, RX 7900 GRE): café 63.4 -> 63.3 fps (p90 low 46.2 -> 46.3), pool 31.5 -> 32.1 (sd 1.9 off, the pool's usual spread; p90 low 23.3 -> 23.6), interview 91.6 -> 92.2, boat 51.5 -> 51.5: neutral. **The mechanism does not act here**: view ranges asked block by block a frame (medians) café 84-92 off / 81-95 on, pool 194-208 off / 193-208 on; answered by their bits unchanged (~280 / ~480); guards' wait unchanged. Why: `published()` answers by the bits only when *every* block of the range is published, and no range asked at the boat is ever clean whole (0 "by the guards whole" on both sides): each keeps an open or absent block, so publishing its other blocks changes no answer. In ReVIctory the gain went through their software table (`nothing_new_soft`, block by block), which we do not have.
 - **Verdict**: on by default (`VICTORY_PUBLISH_RANGE=0`: as before), at Carlos's word: idle at the boat save here and costs nothing measurable there, it may answer where a range asked does end clean whole (another scene, another machine). Car park with it on (runs 1268-1271): no error, the frame within the noise.
 
+## Draw counters per host list (`VICTORY_DRAW_COUNTS_PER_LIST`, issue #151)
+
+The totals of draws, dispatches and drops run on the host (`crate::draw::drawn`, `dispatched`,
+`take_dropped`) were bumped with a locked add at every draw, dispatch and drop: one cache line
+that every recording thread pulls back and forth, with `VICTORY_THIN=1` the eight
+`victory-list-N` threads (53,400 list calls a frame at the pool, 2.65 us each). Each host list
+now keeps its own counts on a 64-byte line of its own (a load and a store: one thread records a
+list at a time) and adds them into the totals when it closes, and at its reset or drop if it was
+not closed (`crates/victory-gpu/src/drawcount.rs`). Ported by hand from larp PR #6453
+(larpcity/larp `0761c8d9`, `crates/larp-gpu/src/draw.rs` and `host.rs`; their figure is a
+synthetic bench only). `VICTORY_DRAW_COUNTS_PER_LIST` is on; `=0`: every draw bumps the totals,
+as before. Read once, kept in each list when it is made: no draw reads it.
+
+What the readers see: the same totals, a list's counts from its close on. The present's readers
+(`frame_drew` for `VICTORY_JOIN_PARTS_DRAWS` and `VICTORY_FRAME_INTERVAL_DRAWS`, the capture's
+first world frame, `VICTORY_AB`'s draws, the frame line, the panel) already counted a list still
+being translated at the present into the frame after in part; now all of such a list goes into
+the frame after. Sums over frames are exact. Not measured in game yet: the series is
+`cd ~/.local/share/victory-watch && wc/turns.sh dpl 3 ~/Code/VIctory-7900XTX-v151d
+"VICTORY_DRAW_COUNTS_PER_LIST=0" ""` (boat save, pool and cafe, ray tracing on), expected neutral
+or a small gain in the list threads' time per call.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
