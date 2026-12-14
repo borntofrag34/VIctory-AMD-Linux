@@ -1091,3 +1091,13 @@ switch, to be measured at the pool by turns.
   lobomfz/VIctory-xmem `86b74851` (PR #1009), whose flag does not fall. On by default as it
   cannot change a priority the old way would have set. To compare:
   `VICTORY_STREAM_PRIORITY_ONCE=0` against unset.
+- **`VICTORY_VIEWS_COUNT`** (diagnostics builds, on; `=0`: not counted), a count, nothing
+  changes: the runtime keeps, for each physical page, the list of the addresses that show it, and
+  each view that goes is searched for in its page's list under the views' lock
+  (`inplace::views_gone`). The page the title shows where it has nothing is shown in more than
+  64 places (`MANY_VIEWS`); lobomfz/VIctory-xmem `8c5a1dbe` (PR #1009) makes such a list a set past
+  16 views (`CopyPageMappingsBatchX` fills: `job_map_ms` -5.3 % there). Every copies line (5 s)
+  now says `views of physical pages let go per frame (VICTORY_VIEWS_COUNT): <n> calls <ms> ms
+  (<ms> ms holding the views' lock), <n> pages' lists of views searched, <n> entries in them; the
+  longest list of views of one page <n> since the last line, <n> since the start`. A port of
+  `8c5a1dbe` only if the pool shows lists of hundreds and the calls' time is worth it.
