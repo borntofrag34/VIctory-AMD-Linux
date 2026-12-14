@@ -176,6 +176,16 @@ fn write(rva: usize, v: u64) {
     unsafe { (at(rva) as *mut u64).write_volatile(v) }
 }
 
+/// The title's counts as the allocator reads and writes them: the title's
+/// own globals under its lock ([`Locked`]), or a test's.
+trait Title {
+    fn used(&self) -> u64;
+    fn set_used(&self, v: u64);
+    fn budget(&self) -> u64;
+    fn starve(&self);
+    fn peak(&self);
+}
+
 /// The title's pager lock, held while this lives.
 struct Locked;
 
@@ -187,6 +197,9 @@ impl Locked {
         lock(at(LOCK));
         Locked
     }
+}
+
+impl Title for Locked {
     fn used(&self) -> u64 {
         read(USED)
     }
@@ -287,6 +300,9 @@ impl Buddy {
 
     /// A block of 2^`order` pages: the lowest free one that fits.
     fn take(&mut self, order: usize) -> Option<u32> {
+        if order > MAX_ORDER {
+            return None;
+        }
         let (mut k, at) =
             (order..=MAX_ORDER).filter_map(|k| Some((k, *self.free[k].first()?))).min_by_key(|&(_, at)| at)?;
         self.free[k].remove(&at);
@@ -298,6 +314,9 @@ impl Buddy {
     }
 
     fn give(&mut self, mut at: u32, mut order: usize) {
+        if order > MAX_ORDER {
+            return;
+        }
         while order < MAX_ORDER {
             let buddy = at ^ (1 << order);
             if !self.free[order].remove(&buddy) {
@@ -311,20 +330,29 @@ impl Buddy {
 }
 
 /// The order of the block for `bytes`: the power of two of pages that holds
-/// them.
+/// them (`MAX_ORDER + 1`, which no block has, past `MAX_ORDER`).
 fn order_for(bytes: u64) -> usize {
     let pages = bytes.div_ceil(PAGE as u64).max(1);
-    pages.next_power_of_two().trailing_zeros() as usize
+    pages
+        .checked_next_power_of_two()
+        .map_or(MAX_ORDER + 1, |p| (p.trailing_zeros() as usize).min(MAX_ORDER + 1))
 }
 
+/// `bytes` rounded up to 64 KiB, or None past `u64`.
+fn round64k_checked(bytes: u64) -> Option<u64> {
+    bytes.checked_add(0xFFFF).map(|n| n & !0xFFFF)
+}
+
+/// `bytes` rounded up to 64 KiB, the largest multiple past `u64` (never 0
+/// for a size that is not).
 fn round64k(bytes: u64) -> u64 {
-    bytes.wrapping_add(0xFFFF) & !0xFFFF
+    round64k_checked(bytes).unwrap_or(!0xFFFF)
 }
 
 /// The slots of a small chunk of `size` bytes; a chunk of no bytes takes
 /// one, so that its address is its own.
 fn slots_for(size: u64) -> u32 {
-    (size.wrapping_add(4095) >> 12).clamp(1, 16) as u32
+    size.checked_add(4095).map_or(16, |n| (n >> 12).clamp(1, 16) as u32)
 }
 
 /// Counts since the start, for the line said every few seconds.
@@ -400,13 +428,13 @@ impl State {
     }
 
     fn address(&self, page: u32) -> usize {
-        self.ar.a + page as usize * PAGE
+        self.ar.a.saturating_add((page as usize).saturating_mul(PAGE))
     }
 
     /// The arena page of `address`, if it lies in the arena (window A).
     fn page_of(&self, address: usize) -> Option<u32> {
         let off = address.checked_sub(self.ar.a)?;
-        let page = (off / PAGE) as u32;
+        let page = u32::try_from(off / PAGE).ok()?;
         (page < self.pages).then_some(page)
     }
 
@@ -455,9 +483,10 @@ impl State {
     /// A block that holds `bytes`, handed out as `kind`.
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         let order = order_for(bytes);
+        let rounded = round64k_checked(bytes).filter(|&n| n != 0);
+        let shown = rounded.filter(|_| order <= MAX_ORDER).and_then(|n| u32::try_from(n / PAGE as u64).ok())?;
         self.settle();
         let page = self.buddy.take(order)?;
-        let shown = (round64k(bytes) / PAGE as u64) as u32;
         self.blocks.insert(page, Block { order: order as u8, kind });
         self.shown(page, shown, kind == Kind::Gpu);
         Some(self.address(page))
@@ -471,7 +500,7 @@ impl State {
             breach(format_args!("{what}: {address:#x}+{bytes:#x} is no block handed out; nothing is given back"));
             return None;
         };
-        if b.kind != kind || (PAGE << b.order) < round64k(bytes) as usize {
+        if b.kind != kind || round64k_checked(bytes).is_none_or(|n| n == 0 || ((PAGE as u64) << b.order) < n) {
             breach(format_args!(
                 "{what}: {address:#x}+{bytes:#x} does not match the block handed out there ({:?}, {:#x} bytes); \
                  nothing is given back",
@@ -508,7 +537,7 @@ impl State {
     /// `n` slots (1 to 16) in a small page of the class, from a page that
     /// has them if any; a new page adds 64 KiB to the title's count, unless
     /// it stands at the budget.
-    fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<Result<usize, ()>> {
+    fn slots(&mut self, t: &impl Title, n: u32, gpu: bool) -> Option<Result<usize, ()>> {
         if n <= 15 {
             let found = (n as usize..=16).filter_map(|run| self.runs[usize::from(gpu)][run].first().copied()).min();
             if let Some(page) = found {
@@ -525,7 +554,7 @@ impl State {
         }
         self.settle();
         let page = self.buddy.take(0)?;
-        t.set_used(t.used() + PAGE as u64);
+        t.set_used(t.used().saturating_add(PAGE as u64));
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         // The title's small pages are mapped in both windows.
         self.shown(page, 1, true);
@@ -536,16 +565,17 @@ impl State {
     /// Gives back `n` slots from `address`: a page handed out as a one-page
     /// block becomes a small page first, all of its slots handed out; a small
     /// page emptied goes back, and takes 64 KiB from the title's count.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) {
+    fn unslot(&mut self, t: &impl Title, address: usize, n: u32, what: &str) {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
             return;
         };
-        let slot = ((address - self.address(page)) / SLOT) as u32;
-        if n == 0 || slot + n > 16 || !address.is_multiple_of(SLOT) {
+        let slot = address.checked_sub(self.address(page)).and_then(|off| u32::try_from(off / SLOT).ok());
+        let Some(slot) = slot.filter(|&s| n != 0 && address.is_multiple_of(SLOT) && s.checked_add(n).is_some_and(|e| e <= 16))
+        else {
             breach(format_args!("{what}: {n} slots from {address:#x} do not lie in one small page; nothing is given back"));
             return;
-        }
+        };
         if !self.small.contains_key(&page) {
             match self.blocks.get(&page) {
                 Some(b) if b.order == 0 => {
@@ -580,7 +610,7 @@ impl State {
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
         self.give(page, 0);
-        t.set_used(t.used().wrapping_sub(PAGE as u64));
+        t.set_used(t.used().saturating_sub(PAGE as u64));
         add(Count::SmallEmptied, 1);
     }
 }
@@ -602,6 +632,39 @@ enum HandOut {
     Refused,
     /// No room in the arena: the map goes the title's way.
     NoRoom,
+    /// The map's sizes overflow the estimate: refused, said, nothing counted.
+    Breach,
+}
+
+/// The title's estimate of a map before any hand-out: blocks by their 64
+/// KiB, the slots of the small chunks (4 KiB each, summed in 32 bits) by the
+/// 64 KiB pages they would fill together. None (said) when a size or a sum
+/// overflows, where the title's own arithmetic would wrap.
+fn estimate(sizes: impl Iterator<Item = u64>) -> Option<u64> {
+    let (mut slots, mut blocks) = (0u32, 0u64);
+    for s in sizes {
+        match s.checked_add(4095) {
+            Some(n) if n < 0x10000 => {
+                let Some(next) = slots.checked_add((n & 0xF000) as u32) else {
+                    breach(format_args!("a resource map's small-chunk estimate overflows; it is refused"));
+                    return None;
+                };
+                slots = next;
+            }
+            _ => {
+                let Some(next) = round64k_checked(s).and_then(|n| blocks.checked_add(n)) else {
+                    breach(format_args!("a resource map's chunk of {s:#x} bytes overflows its estimate; it is refused"));
+                    return None;
+                };
+                blocks = next;
+            }
+        }
+    }
+    let total = slots.checked_add(0xFFFF).and_then(|n| blocks.checked_add(u64::from(n & 0xFFFF_0000)));
+    if total.is_none() {
+        breach(format_args!("a resource map's total estimate overflows; it is refused"));
+    }
+    total
 }
 
 /// A map's hand-out from the arena: every chunk gets its memory (the
@@ -614,32 +677,38 @@ enum HandOut {
 /// the caller's for the call.
 unsafe fn alloc_map(map: *mut u8) -> HandOut {
     let t = Locked::take();
+    // SAFETY: the caller's.
+    let (r, told) = unsafe { hand_out(&t, map) };
+    drop(t);
+    if let Some((ar, told)) = told {
+        tell(&ar, &told);
+    }
+    r
+}
+
+/// [`alloc_map`] with the title's counts `t` held: what it did, and the
+/// ranges to tell the GPU side once the locks are given back.
+///
+/// # Safety
+/// As [`alloc_map`].
+#[allow(clippy::type_complexity)]
+unsafe fn hand_out(t: &impl Title, map: *mut u8) -> (HandOut, Option<(Arena, Vec<(usize, usize)>)>) {
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
-    // The title's estimate before any hand-out: blocks by their 64 KiB, the
-    // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
-    // KiB pages they would fill together.
-    let (mut slots, mut blocks) = (0u32, 0u64);
-    for i in 0..count {
-        let s = size(i);
-        if s.wrapping_add(4095) < 0x10000 {
-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
-        } else {
-            blocks = blocks.wrapping_add(round64k(s));
-        }
-    }
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
+    let Some(total) = estimate((0..count).map(size)) else {
+        return (HandOut::Breach, None);
+    };
+    if t.used().checked_add(total).is_none_or(|n| n > t.budget()) {
         t.starve();
         add(Count::RefusedBudget, 1);
-        return HandOut::Refused;
+        return (HandOut::Refused, None);
     }
     let mut g = state();
     let Some(st) = g.as_mut() else {
-        return HandOut::NoRoom;
+        return (HandOut::NoRoom, None);
     };
     let r = 'handing: {
         let mut done = 0;
@@ -648,7 +717,7 @@ unsafe fn alloc_map(map: *mut u8) -> HandOut {
             let s = size(i);
             let gpu = i >= virtuals;
             let at = if s < BIG {
-                match st.slots(&t, slots_for(s), gpu) {
+                match st.slots(t, slots_for(s), gpu) {
                     Some(Ok(at)) => Some(at),
                     Some(Err(())) => {
                         refused = true;
@@ -672,7 +741,7 @@ unsafe fn alloc_map(map: *mut u8) -> HandOut {
                 // SAFETY: as above.
                 let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
                 if s < BIG {
-                    st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
+                    st.unslot(t, at, slots_for(s), "a refused map's hand-out back");
                 } else {
                     let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                     let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
@@ -683,7 +752,7 @@ unsafe fn alloc_map(map: *mut u8) -> HandOut {
         for i in 0..count {
             let s = size(i);
             if s >= BIG {
-                t.set_used(t.used().wrapping_add(round64k(s)));
+                t.set_used(t.used().saturating_add(round64k(s)));
                 add(Count::Blocks, 1);
             } else {
                 add(Count::Slots, 1);
@@ -697,11 +766,7 @@ unsafe fn alloc_map(map: *mut u8) -> HandOut {
         HandOut::Done
     };
     let told = std::mem::take(&mut st.told);
-    let ar = st.ar;
-    drop(g);
-    drop(t);
-    tell(&ar, &told);
-    r
+    (r, Some((st.ar, told)))
 }
 
 /// The GPU side is told that the ranges hold new chunks, as a mapping of
@@ -735,6 +800,15 @@ fn tell(ar: &Arena, ranges: &[(usize, usize)]) {
 /// As [`alloc_map`].
 unsafe fn free_map(map: *mut u8) {
     let t = Locked::take();
+    // SAFETY: the caller's.
+    unsafe { give_back(&t, map) }
+}
+
+/// [`free_map`] with the title's counts `t` held.
+///
+/// # Safety
+/// As [`alloc_map`].
+unsafe fn give_back(t: &impl Title, map: *mut u8) {
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
         unsafe { (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned()) };
@@ -748,7 +822,7 @@ unsafe fn free_map(map: *mut u8) {
     let first_physical = virtuals;
     if kept != 0 && virtuals != 0 {
         let i = virtuals - 1;
-        trim(st, &t, field(i, 1) as usize, field(i, 2), kept);
+        trim(st, t, field(i, 1) as usize, field(i, 2), kept);
         virtuals -= 1;
     } else if kept != 0 {
         breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
@@ -757,15 +831,18 @@ unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            st.unslot(&t, at, slots_for(size), "a map's small chunk");
+            st.unslot(t, at, slots_for(size), "a map's small chunk");
             add(Count::Freed, 1);
             continue;
         }
-        let bytes = round64k(size);
+        let Some(bytes) = round64k_checked(size) else {
+            breach(format_args!("a map's chunk {at:#x}+{size:#x} has an overflowing size; nothing is given back"));
+            continue;
+        };
         if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
             continue;
         }
-        t.set_used(t.used().wrapping_sub(bytes));
+        t.set_used(t.used().saturating_sub(bytes));
         add(Count::Freed, 1);
     }
 }
@@ -774,10 +851,11 @@ unsafe fn free_map(map: *mut u8) {
 /// the 64 KiB pages past the kept slots' go back (and leave the title's
 /// count), and the kept slots' last page becomes a small page whose slots
 /// past them go back.
-fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
+fn trim(st: &mut State, t: &impl Title, at: usize, size: u64, kept: u16) {
     add(Count::Trims, 1);
     let keep = (u64::from(kept) << 12).wrapping_add(0xFFFF) & 0x1FFF_0000;
-    let gone = (size.wrapping_add(4095) & !0xFFFF).wrapping_sub(keep);
+    // None when the size overflows or keeps more than it has.
+    let gone = size.checked_add(4095).and_then(|n| (n & !0xFFFF).checked_sub(keep));
     if size >= BIG {
         let Some(page) = st.page_of(at).filter(|&p| st.address(p) == at) else {
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
@@ -787,7 +865,7 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
             return;
         };
-        if b.order != 0 || gone != 0 {
+        if b.order != 0 || gone != Some(0) {
             // The title's trim writer trims chunks of at most 64 KiB, which
             // are one page.
             breach(format_args!(
@@ -798,12 +876,16 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
             return;
         }
         if kept & 0xF != 0 {
-            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim");
+            let Some(from) = at.checked_add(usize::from(kept) << 12) else {
+                breach(format_args!("a trim of {at:#x} to {kept} slots overflows the address; nothing is given back"));
+                return;
+            };
+            st.unslot(t, from, 16 - u32::from(kept & 0xF), "a trim");
         }
         return;
     }
     // A chunk of slots: the slots past the kept ones go back.
-    if gone != 0 {
+    if gone != Some(0) {
         breach(format_args!(
             "a trim of the small chunk {at:#x}+{size:#x} to {kept} slots, which the title's release would mishandle; \
              its slots past those go back"
@@ -811,7 +893,11 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
+        let Some(from) = at.checked_add(usize::from(kept) << 12) else {
+            breach(format_args!("a trim of the small chunk {at:#x} to {kept} slots overflows the address; nothing is given back"));
+            return;
+        };
+        st.unslot(t, from, n - u32::from(kept), "a trim of a small chunk");
     }
 }
 
@@ -845,7 +931,7 @@ extern "system" fn alloc_map_entry(cmds: usize, map: *mut u8) -> u64 {
         // SAFETY: the title's map, alive for the call.
         match unsafe { alloc_map(map) } {
             HandOut::Done => return 1,
-            HandOut::Refused => return 0,
+            HandOut::Refused | HandOut::Breach => return 0,
             HandOut::NoRoom => add(Count::TitleWay, 1),
         }
     }
@@ -1101,6 +1187,155 @@ pub unsafe fn install_asked(base: usize, size: usize, retail: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    /// The title's counts, a test's.
+    struct Fake {
+        used: Cell<u64>,
+        budget: Cell<u64>,
+        starved: Cell<bool>,
+    }
+
+    impl Title for Fake {
+        fn used(&self) -> u64 {
+            self.used.get()
+        }
+        fn set_used(&self, v: u64) {
+            self.used.set(v);
+        }
+        fn budget(&self) -> u64 {
+            self.budget.get()
+        }
+        fn starve(&self) {
+            self.starved.set(true);
+        }
+        fn peak(&self) {}
+    }
+
+    fn fake(budget: u64) -> Fake {
+        Fake { used: Cell::new(0), budget: Cell::new(budget), starved: Cell::new(false) }
+    }
+
+    /// The tests that open the (one) arena state take turns.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// An arena of `pages` pages at a made-up address: nothing is read or
+    /// written there, only counted.
+    fn open_test(pages: usize) -> std::sync::MutexGuard<'static, ()> {
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let ar = Arena { a: 0x10_0000_0000, b: 0x20_0000_0000, len: pages * PAGE, handle: 0, offset: 0 };
+        *state() = Some(State::new(ar));
+        serial
+    }
+
+    /// A resource map of these virtual then physical chunk sizes.
+    fn map_of(virtuals: &[u64], physicals: &[u64]) -> Vec<u8> {
+        let mut map = vec![0u8; 16 + 24 * (virtuals.len() + physicals.len())];
+        map[0] = virtuals.len() as u8;
+        map[1] = physicals.len() as u8;
+        for (i, &s) in virtuals.iter().chain(physicals).enumerate() {
+            map[16 + 24 * i + 16..16 + 24 * i + 24].copy_from_slice(&s.to_le_bytes());
+        }
+        map
+    }
+
+    fn breaches() -> u64 {
+        COUNTS[Count::Breaches as usize].load(Relaxed)
+    }
+
+    fn live() -> (usize, usize) {
+        state().as_ref().map_or((0, 0), |st| (st.blocks.len(), st.small.len()))
+    }
+
+    #[test]
+    fn rounding_orders_and_slots_do_not_wrap() {
+        assert_eq!(round64k_checked(0), Some(0));
+        assert_eq!(round64k_checked(1), Some(PAGE as u64));
+        assert_eq!(round64k_checked(u64::MAX - 0xFFFF), Some(u64::MAX - 0xFFFF));
+        assert_eq!(round64k_checked(u64::MAX - 0xFFFE), None);
+        assert_eq!(round64k(u64::MAX), !0xFFFF);
+        assert_eq!(order_for((PAGE as u64) << MAX_ORDER), MAX_ORDER);
+        assert_eq!(order_for(((PAGE as u64) << MAX_ORDER) + 1), MAX_ORDER + 1);
+        assert_eq!(order_for(u64::MAX), MAX_ORDER + 1);
+        assert_eq!(slots_for(61441), 16);
+        assert_eq!(slots_for(u64::MAX), 16);
+        let mut b = Buddy::new(8);
+        assert_eq!(b.take(MAX_ORDER + 1), None);
+        b.give(0, MAX_ORDER + 1);
+        assert_eq!(b.take(3), Some(0));
+    }
+
+    #[test]
+    fn an_overflowing_estimate_is_refused_and_counts_nothing() {
+        let _serial = open_test(4);
+        let t = fake(2 * PAGE as u64);
+        let before = breaches();
+        for mut map in [
+            map_of(&[u64::MAX], &[]),
+            map_of(&[0x8000_0000_0001_0000, 0x8000_0000_0000_0000], &[]),
+            map_of(&[0xFFFF_FFFF_FFFF_0000], &[SLOT as u64]),
+        ] {
+            // SAFETY: a map of ours, alive for the call.
+            let (r, told) = unsafe { hand_out(&t, map.as_mut_ptr()) };
+            assert!(matches!(r, HandOut::Breach) && told.is_none());
+        }
+        assert_eq!(breaches(), before + 3);
+        assert_eq!((t.used(), t.starved.get(), live()), (0, false, (0, 0)));
+
+        // A size that fits the arithmetic but not `used + total`: refused for
+        // the budget (starved), not wrapped under it.
+        t.used.set(PAGE as u64);
+        let mut huge = map_of(&[0xFFFF_FFFF_FFFF_0000], &[]);
+        // SAFETY: as above.
+        assert!(matches!(unsafe { hand_out(&t, huge.as_mut_ptr()) }.0, HandOut::Refused));
+        assert_eq!((t.used(), t.starved.get(), live(), breaches()), (PAGE as u64, true, (0, 0), before + 3));
+
+        // A map that fits is handed out.
+        t.used.set(0);
+        let mut ok = map_of(&[PAGE as u64], &[]);
+        // SAFETY: as above.
+        assert!(matches!(unsafe { hand_out(&t, ok.as_mut_ptr()) }.0, HandOut::Done));
+        assert_eq!((t.used(), live()), (PAGE as u64, (1, 0)));
+        // SAFETY: as above, handed out.
+        unsafe { give_back(&t, ok.as_mut_ptr()) };
+        assert_eq!((t.used(), live(), breaches()), (0, (0, 0), before + 3));
+    }
+
+    #[test]
+    fn used_never_wraps_and_a_trim_address_is_checked() {
+        let _serial = open_test(4);
+        let t = fake(4 * PAGE as u64);
+        let before = breaches();
+        let mut block = map_of(&[PAGE as u64], &[]);
+        let mut small = map_of(&[], &[SLOT as u64]);
+        // SAFETY: maps of ours, alive for the calls.
+        unsafe {
+            assert!(matches!(hand_out(&t, block.as_mut_ptr()).0, HandOut::Done));
+            assert!(matches!(hand_out(&t, small.as_mut_ptr()).0, HandOut::Done));
+        }
+        assert_eq!(t.used(), 2 * PAGE as u64);
+        // Counted under what is given back: 0, not a wrap to near 2^64.
+        t.used.set(PAGE as u64 / 2);
+        // SAFETY: as above, handed out.
+        unsafe { give_back(&t, block.as_mut_ptr()) };
+        assert_eq!(t.used(), 0);
+        // SAFETY: as above.
+        unsafe { give_back(&t, small.as_mut_ptr()) };
+        assert_eq!((t.used(), live(), breaches()), (0, (0, 0), before));
+
+        // A trim at the top of the address space is said, not wrapped (and
+        // does not panic).
+        let mut g = state();
+        let st = g.as_mut().expect("the test's arena");
+        trim(st, &t, usize::MAX - 100, 2 * SLOT as u64, 1);
+        assert_eq!(breaches(), before + 2);
+        let mut bad = map_of(&[u64::MAX], &[]);
+        bad[16 + 8..16 + 16].copy_from_slice(&(st.ar.a as u64).to_le_bytes());
+        drop(g);
+        // SAFETY: as above.
+        unsafe { give_back(&t, bad.as_mut_ptr()) };
+        assert_eq!((t.used(), live(), breaches()), (0, (0, 0), before + 3));
+    }
 
     #[test]
     fn the_buddy_takes_the_lowest_block_and_merges_back() {

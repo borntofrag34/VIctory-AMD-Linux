@@ -318,6 +318,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   the `StreamPager` table of `crates/larp-game/src/hooks.rs`: the pager's resource maps served
   from an arena of its windows that is mapped once, its hand-out, release and span encoding
   replaced whole and the title's pager kept for the mip levels (`VICTORY_PAGER_ARENA`, on; issue #138).
+  From its streamed pager's bounds and counter arithmetic (308ebaca, #6541, ExzoTikStyle): the
+  arena's sizes, rounding and orders checked or saturating, a map whose estimate overflows refused,
+  the title's used count never wrapping, a trim's address checked (issue #138).
   From `record_jobs` in its `crates/larp-gpu/src/rt.rs`: the top-level structures of one title
   call built back to back, every instance pass first into its own part of the buffers, one
   barrier, then every build with its own part of the scratch buffer (`VICTORY_HWRT_TLAS_BATCH`,

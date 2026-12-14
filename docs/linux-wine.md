@@ -5009,3 +5009,15 @@ loss, no amdgpu timeout. **Not checked:** the cost in fps (not measured; the cha
 view write, no extra card work beyond the wider ranges), an off run the same day (the squares were seen on the build
 before it), whether the fog's own list was among the widened views (no per-program counter), larp #2998 (the same
 fault fixed in the program itself, padding lanes kept from taking a list slot; not needed with the margin).
+
+### The pager arena's arithmetic hardened (issue #138, not measured in game yet, 2026-12-14)
+
+The arena that serves the title's resource maps (`VICTORY_PAGER_ARENA`, `crates/victory-hle/src/pager_arena.rs`) took
+the title's chunk sizes in wrapping arithmetic: a corrupt size could wrap the map's estimate under the budget test,
+and the title's used count could wrap below zero at a release. Ported by hand from gamingwithhomie/larp 308ebaca
+(PR #6541, "Harden streamed pager bounds and counter arithmetic"; no common history): the estimate, the 64 KiB
+rounding and the block order are checked (`order_for` bounded, the buddy refuses an order past its largest), a map
+whose estimate overflows is refused and said as a broken invariant with nothing counted, the used count saturates
+both ways, and a trim's address is checked. No switch: the results are the same for every size that does not
+overflow. larp's memory-order part is not taken (our arena is published through a `OnceLock`), nor its commit and
+`VirtualAlloc` code (larp only). Unit tests only so far (`cargo xwin test -p victory-hle pager`, under Wine).
