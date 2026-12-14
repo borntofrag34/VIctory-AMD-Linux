@@ -1122,4 +1122,43 @@ switch is read once a run. The static samplers of shader code are decoded from t
 words (their bias stored in the shader cache) and do not go through this; their own secondary
 bias (bits 14-19 of word 2) is still left out. To judge: the same save and settings with and
 without `VICTORY_SECONDARY_BIAS=1`, at the prison and on the shores, by eye (texture sharpness),
-with the log's bias pairs at hand.
+with the log's bias pairs at hand. Done on 2026-12-14: the title writes word 12 = -1.585 at the
+boat save; the films with `=1` came out 2-9 % sharper (Laplacian), and Carlos, watching both runs
+on his sea-shore save, preferred the picture without it: left off.
+
+## Processor-side switches for the pool (issue #148; 2026-12-14)
+
+Leads from other lines for what larp does differently on the processor side, each behind a
+switch, to be measured at the pool by turns.
+
+- **`VICTORY_DSTORAGE_WORKERS=<n>`** (1 to 64; unset: 4, or one per logical processor when
+  fewer; `=0`: one per logical processor, 24 here, as before): how many DirectStorage workers
+  start. At the pool they compete with the list threads (142 ms of processor time a frame);
+  iceboerg00/larp-amd 4.7 (`5414ec2a`, `LARP_DSTORAGE_WORKERS`) starts at most 4. The log's
+  `dstorage: workers` line gives the count started. Measured (series dsw, boat save by turns,
+  ray tracing on, 3 runs a side, filmed, `=4` against 24): pool 38.7 -> 39.4 fps (p90 low
+  28.4 -> 28.8), its slowest 8 s 36.6 -> 37.9, café 59.4 -> 59.8, interview 83.0 -> 83.2 with
+  its p90 low 65.2 -> 69.8 in each round; the films' sharpness by 10 s windows alike (no late
+  textures). On by default since then.
+- **`VICTORY_STREAM_PRIORITY_ONCE`** (on; `=0`: as before): the thread that maps a batch of
+  pages (`XMemMapPhysicalPagesScatter`, the many-page mapper of tile mappings) asked its own
+  priority at every batch, to lift it from below normal (`VICTORY_STREAM_PRIORITY`); that is a
+  wineserver round trip, and the pool maps 590 blocks and unmaps 380 a frame (#111). Now a thread
+  asks once, and again only after the title has set a priority since (every `SetThreadPriority`
+  of the title goes through ours and counts), so a thread the title lowers again is lifted again
+  at its next batch, as before; our own threads set theirs once, when they start. After
+  lobomfz/VIctory-xmem `86b74851` (PR #1009), whose flag does not fall. On by default as it
+  cannot change a priority the old way would have set. Measured (series spo, the same protocol,
+  `=0` against on): pool 40.3 -> 40.1 fps, café 60.3 -> 60.6, the pool's slowest 8 s 36.8 ->
+  37.9: neutral, kept on (a wineserver round trip less a batch).
+- **`VICTORY_VIEWS_COUNT`** (diagnostics builds, on; `=0`: not counted), a count, nothing
+  changes: the runtime keeps, for each physical page, the list of the addresses that show it, and
+  each view that goes is searched for in its page's list under the views' lock
+  (`inplace::views_gone`). The page the title shows where it has nothing is shown in more than
+  64 places (`MANY_VIEWS`); lobomfz/VIctory-xmem `8c5a1dbe` (PR #1009) makes such a list a set past
+  16 views (`CopyPageMappingsBatchX` fills: `job_map_ms` -5.3 % there). Every copies line (5 s)
+  now says `views of physical pages let go per frame (VICTORY_VIEWS_COUNT): <n> calls <ms> ms
+  (<ms> ms holding the views' lock), <n> pages' lists of views searched, <n> entries in them; the
+  longest list of views of one page <n> since the last line, <n> since the start`. Read in the
+  dsw runs at the boat save: 15-89 calls a frame, 0.01-0.07 ms, the longest list 9 views since
+  the start: `8c5a1dbe` not ported.

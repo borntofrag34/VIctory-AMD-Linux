@@ -279,7 +279,8 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   tight alignment, pipeline loads that no longer wait for each other, a pixel program's kill
   as a discard, FSR's exposure switches, the light volume of particles bounded, the
   checkerboard resolve of the indirect light told apart (PR #864, Tommie Hansen, after
-  ReTerryDavis/ReVIctory b1d65e8).
+  ReTerryDavis/ReVIctory b1d65e8), the streaming thread's priority asked once and not at every
+  mapping batch (86b74851, PR #1009, chefulano; `VICTORY_STREAM_PRIORITY_ONCE`).
 - **[TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay)**: descriptor heap fixes, the
   clean test of a range by words, pipeline stream bounds, XAsync's state, host lists landed
   by a helper thread.
@@ -328,7 +329,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   probe given a texture computer of one byte and one mip (`VICTORY_XG_1D_PROBE`, on; issue #135).
   From larp-amd 4.7's `crates/larp-gpu/src/sampler.rs` (5414ec2a, after SousaTrashBin/larp
   6827d49): the console sampler's secondary level bias (word 12, the title's upscaler's) added to
-  its level bias (`VICTORY_SECONDARY_BIAS=1`, off; issue #66).
+  its level bias (`VICTORY_SECONDARY_BIAS=1`, off; issue #66). From iceboerg00/larp-amd's
+  `dstorage.rs` (5414ec2a, `LARP_DSTORAGE_WORKERS`): at most 4 DirectStorage workers
+  (`VICTORY_DSTORAGE_WORKERS`; `=0`: one per logical processor, as before; issue #148).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.
