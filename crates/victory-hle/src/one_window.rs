@@ -1,6 +1,22 @@
 //! The streaming pager's two windows made one (`VICTORY_PAGER_ONE_WINDOW=1`,
-//! off by default while it is measured), the first step of the pager's port
-//! from gamingwithhomie/larp; issue #138.
+//! off by default), the first step of the pager's port from
+//! gamingwithhomie/larp; issue #138.
+//!
+//! **It does not work as it stands: the title ends 1.5 s in** (its own
+//! breakpoint at title+0x23d8f03, an archive's object not made). With the
+//! title's own allocator kept, one window is not enough for it: an
+//! archive's 592-byte header read to 0x581760900 (where its small
+//! allocations' page lies in every run) is written over by a 49,520-byte
+//! read the title placed at 0x581760000 (at 0x581820000 without the
+//! switch), and the header read back has no `RPF9`; seen with the
+//! request trace (`VICTORY_DSTORAGE_TRACE=2`) and probes at the archive's
+//! construction (title+0xfc2540, +0x1fb2600). Each part left out alone
+//! (the two places below, the copies' pages left as they are, every
+//! window B mapping dropped, the streamed chunks' hooks) the title ends
+//! the same. Which path of the allocator hands the page out twice was not
+//! traced: larp replaces the allocator whole (`pager_alloc_map`,
+//! `pager_free_map`, `pager_span_encode`, `readback_dest` beside
+//! `pager_init`), and that is the next step.
 //!
 //! The title's pager hands streamed resources address ranges in two windows
 //! of 24 GiB, A for the CPU and B for the GPU, and maps its pool's physical
