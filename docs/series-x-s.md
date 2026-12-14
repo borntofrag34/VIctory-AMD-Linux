@@ -1070,3 +1070,56 @@ out): nothing to gain there. Compacted-size requests: ~3 a frame.
 
 The café and the interview ahead in each round, the pool in two of three; films alike, no line
 from the card.
+
+## The record guard kills type-0x1a records only (`VICTORY_RECORD_GUARD_ANY_TYPE=1`: as before; issue #135 point 1; 2026-12-14)
+
+The record guard (`VICTORY_RECORD_GUARD`, on) hooks the pusher of the title's type-0x1a records and,
+before a push takes a set past 0xFF00 bytes, kills the set's oldest live records and compacts it.
+It killed the oldest live records of any type down to 0x8000 bytes. A set can hold other types too
+(other systems' records, which the title's compaction drops as dead or duplicate as usual), so it
+now kills type-0x1a records only, the oldest first, and counts the other types' bytes as kept, as
+gamingwithhomie/larp db0d228a (#6203, `LARP_RECORD_SET_GUARD`) does. When the other types alone
+pass 0x8000 bytes the kills stop at room for the push under 0xFF00, and when they pass even that,
+at room for it under 0xFFE0 (the most a set holds before its 16-bit capacity wraps); a set of
+other types only is compacted and nothing of it killed. The check after the remedy takes that room
+as its bound. `VICTORY_RECORD_GUARD_ANY_TYPE=1`: any type down to 0x8000, as before.
+
+Preventive: the guard has never acted here (the fullest set seen held 0x8010 bytes in 29 min of
+play in town; which types it held is not logged), so no run tells the two apart; unit tests on
+mixed sets (larp's cases: a mixed set, other types past 0x8000, other types past 0xFF00, other
+types only). larp's table of the set's owners by thread and its lock around the remedy are not
+taken.
+
+## The title's 1D tiling probe given a texture computer (`VICTORY_XG_1D_PROBE`, on; issue #135 point 2; 2026-12-14)
+
+gamingwithhomie/larp #6242: the title asks `XGCreateTextureComputer` for a 1x1 1D texture with no
+format (0) and no mips (0), in the 64 KiB display mode (layout 0x10a), flags 0x300000, and calls
+the computer's 64 KiB tiling (slot 0x50) without looking at the result; we refused it
+(`E_INVALIDARG`, the pointer not written), so the title would call through a pointer it never got
+(larp: a crash at +0x344283 about 19 s in). As larp 342140d2 (#6248): that exact description gets
+a computer of a one-byte element (`R8_UNORM`) and one mip, its mode kept, said once in the log;
+any other description is as before (a unit test: the probe tiles in one 64 KiB tile; width 2,
+format 0xFFFFFFFF or one mip are still refused). `=0`: refused, as before. Preventive: never seen
+here.
+
+## The console sampler's secondary level bias (`VICTORY_SECONDARY_BIAS=1`, off; issue #66 point 2; 2026-12-14)
+
+The console's sampler description (`CreateSamplerX`, 27 words) has two level biases: word 11
+(`LOD_BIAS`) and word 12 (`LOD_BIAS_SEC`, -2 to 1.9375), both added to the computed level on the
+console. We took word 11 alone. iceboerg00/larp-amd 4.7 (5414ec2a, `LARP_SECONDARY_BIAS`, on there;
+from SousaTrashBin/larp 6827d49) reads the title's upscaler bias in word 12 (about -1.58 at two
+thirds of the output, -2 at half): without it textures are sampled for the render size, not the
+output's, so they come out softer. With the switch the host sampler's bias is word 11 plus word
+12 (the second held to its field's range, a word that is no number taken as 0, the sum to the
+host's -16 to 15.99). Off by default: it changes the picture, to be judged by eye. Each new pair
+of the two words (the first 16) is said in the log, with the switch off too ("samplers: the
+title's level biases", `first`, `second`, `host`), which says whether the title writes word 12 at
+all.
+
+No cache keeps a sampler made the other way: a view keeps the title's 27 words (the view table
+and its lock-free copy store words), the host sampler is made from them when the view is, and the
+switch is read once a run. The static samplers of shader code are decoded from the shader's own
+words (their bias stored in the shader cache) and do not go through this; their own secondary
+bias (bits 14-19 of word 2) is still left out. To judge: the same save and settings with and
+without `VICTORY_SECONDARY_BIAS=1`, at the prison and on the shores, by eye (texture sharpness),
+with the log's bias pairs at hand.
