@@ -1277,3 +1277,20 @@ two at six), no hang, no line from the card. Left at five: unset, the title is u
 looked at: the recording threads' own times at the pool, and the town driven by hand, where the
 frame may wait on the processor more.
 
+## The title's asynchronous compute off by default (`VICTORY_TITLE_ASYNC_COMPUTE=1`: on, as the title has it; issue #148; 2026-12-14)
+
+The store of 1 at title+0x19f4f78 stores 0 (see issue #111 above, where it was tried with ray
+tracing off at the car park and found slower): the title records its lighting and other compute
+work in the drawing queue's lists instead of a second queue that waits on the first's fences.
+With ray tracing on, at the boat save, five recording threads, filmed, by turns, three rounds
+(series asy), fps (p90 low) per round:
+
+| | pool | café | interview |
+|---|---|---|---|
+| on, as the title has it | 35.2, 31.1, 41.3 (23.0, 18.5, 29.5) | 60.6, 61.2, 61.1 | 85.6, 85.6, 86.4 (70.7, 71.5, 68.2) |
+| off | 40.3, 33.8, 39.4 (29.6, 19.7, 28.2) | 61.6, 62.1, 62.4 | 88.0, 88.2, 88.2 (65.3, 65.1, 65.9) |
+
+The café and the interview ahead in every round, the pool in two of three (the other sessions'
+load moved it most); the interview's p90 low lower in every round. Off by default at Carlos's
+word. More recording threads (`VICTORY_RECORDING_THREADS`) turn it off in any case.
+
