@@ -7832,6 +7832,8 @@ mod tests {
         );
     }
 
+    // (`TEST_HOST_WAVE` is a Windows test's)
+    #[cfg(windows)]
     #[test]
     fn lift_cached_gta6_rt_shaders() {
         // (A run's `pipelines/known-shaders.bin`, named by `VICTORY_KNOWN_SHADERS`; skipped without.)

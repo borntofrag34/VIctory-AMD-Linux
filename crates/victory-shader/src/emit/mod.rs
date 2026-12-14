@@ -3383,11 +3383,7 @@ mod barycentric_tests {
         ];
         for (mask, shader) in shaders {
             let shader = shader.unwrap_or_else(|e| panic!("mask {mask}: {e}"));
-            if let Ok(mut v) =
-                validator::Validator::load(validator::Validator::default_path().as_deref())
-            {
-                v.validate(&mut shader.dxil.clone()).unwrap();
-            }
+            validate(&shader);
         }
         // Masks whose lanes differ stay refused: a pixel program has no
         // console lane numbers to pick their bits by.
