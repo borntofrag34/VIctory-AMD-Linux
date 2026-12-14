@@ -1081,3 +1081,13 @@ switch, to be measured at the pool by turns.
   (142 ms of processor time a frame); iceboerg00/larp-amd 4.7 (`5414ec2a`,
   `LARP_DSTORAGE_WORKERS`) starts at most 4. The log's `dstorage: workers` line gives the count
   started. To compare: `VICTORY_DSTORAGE_WORKERS=4` against unset (or `=24`).
+- **`VICTORY_STREAM_PRIORITY_ONCE`** (on; `=0`: as before): the thread that maps a batch of
+  pages (`XMemMapPhysicalPagesScatter`, the many-page mapper of tile mappings) asked its own
+  priority at every batch, to lift it from below normal (`VICTORY_STREAM_PRIORITY`); that is a
+  wineserver round trip, and the pool maps 590 blocks and unmaps 380 a frame (#111). Now a thread
+  asks once, and again only after the title has set a priority since (every `SetThreadPriority`
+  of the title goes through ours and counts), so a thread the title lowers again is lifted again
+  at its next batch, as before; our own threads set theirs once, when they start. After
+  lobomfz/VIctory-xmem `86b74851` (PR #1009), whose flag does not fall. On by default as it
+  cannot change a priority the old way would have set. To compare:
+  `VICTORY_STREAM_PRIORITY_ONCE=0` against unset.

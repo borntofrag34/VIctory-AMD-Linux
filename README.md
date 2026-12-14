@@ -279,7 +279,8 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   tight alignment, pipeline loads that no longer wait for each other, a pixel program's kill
   as a discard, FSR's exposure switches, the light volume of particles bounded, the
   checkerboard resolve of the indirect light told apart (PR #864, Tommie Hansen, after
-  ReTerryDavis/ReVIctory b1d65e8).
+  ReTerryDavis/ReVIctory b1d65e8), the streaming thread's priority asked once and not at every
+  mapping batch (86b74851, PR #1009, chefulano; `VICTORY_STREAM_PRIORITY_ONCE`).
 - **[TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay)**: descriptor heap fixes, the
   clean test of a range by words, pipeline stream bounds, XAsync's state, host lists landed
   by a helper thread.
