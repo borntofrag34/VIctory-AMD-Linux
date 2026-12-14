@@ -1384,3 +1384,53 @@ fn both_host_waves_observe_the_lds_flag_after_the_join() {
     }
     eprintln!("all 14 flag dispatches passed on a 32-lane hardware adapter");
 }
+
+/// xmem PR #1115's readback (6a629a7a, delacor; issue #68): 128 threads in two console
+/// waves of 64; `s16 = 1; if (t == s0) { s16 = 2 }`, the join restoring EXEC, every thread
+/// storing s16. On the console the scalar arm runs for the whole wave holding thread s0:
+/// that wave's 64 threads store 2, the other wave's 1 (none for s0 = 255).
+#[test]
+fn execz_numeric_scalar_join_keeps_the_console_waves_value() {
+    let words = [
+        0xBE90_0381, // s_mov_b32 s16, 1
+        0x7D84_0000, // v_cmp_eq_u32 vcc, s0, v0
+        0xBE94_246A, // s_and_saveexec_b64 s[20:21], vcc
+        0xBF88_0001, // s_cbranch_execz over the next
+        0xBE90_0382, // s_mov_b32 s16, 2
+        0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+        0x7E0A_0210, // v_mov_b32 v5, s16
+        0x340C_0082, // v_lshlrev_b32 v6, 2, v0
+        0xE070_1000,
+        0x8002_0506, // buffer_store_dword v5, v6, s[8:11], 0 offen
+    ];
+    let native = native_of(&words, true, 128);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let container = crate::dxbc::build(&[]);
+    let c = crate::dxbc::Container::parse(&container).unwrap();
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let Some((64, _)) = host.translation_caps() else {
+        eprintln!("no 64-lane hardware device; not run");
+        return;
+    };
+    let was = lower::TEST_HOST_WAVE.replace(Some(64));
+    let shader = super::emit(&c, &native, &p, &st, &io, &res);
+    lower::TEST_HOST_WAVE.set(was);
+    let shader = shader.expect("emit");
+    for selected in [0u32, 32, 64, 127, 255] {
+        let Some(out) = whole_uav(&shader, [selected, 0], 128) else {
+            return;
+        };
+        for (lane, &word) in out.iter().enumerate() {
+            let expected = 1 + u32::from(lane as u32 / 64 == selected / 64);
+            assert_eq!(word, expected, "thread s0 = {selected}, read by thread {lane}");
+        }
+    }
+    eprintln!("EXECZ scalar lanes verified on {}", host.adapter_name().unwrap_or_default());
+}

@@ -279,7 +279,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   tight alignment, pipeline loads that no longer wait for each other, a pixel program's kill
   as a discard, FSR's exposure switches, the light volume of particles bounded, the
   checkerboard resolve of the indirect light told apart (PR #864, Tommie Hansen, after
-  ReTerryDavis/ReVIctory b1d65e8).
+  ReTerryDavis/ReVIctory b1d65e8). In the translator: a skip over a numeric scalar that is
+  read after its join taken wave-wide, as the console takes it, in programs without a group
+  barrier (`scalar_execz_splits`, PR #1115, 6a629a7a, delacor, from larp #4114; issue #68).
 - **[TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay)**: descriptor heap fixes, the
   clean test of a range by words, pipeline stream bounds, XAsync's state, host lists landed
   by a helper thread.

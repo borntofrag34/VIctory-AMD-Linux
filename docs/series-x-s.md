@@ -1148,3 +1148,10 @@ larp #5980; 2: blocks the entry does not reach left by `ir::build`, `thread_edge
 second forms, xmem bf0cb2a7; 3: inline floats in 64-bit operands and in 16-bit integer
 operations, xmem #1072 and #1088; 4: `image_sample_d` with A16 and `_g16` samples, xmem #1102),
 and were not ported, by #68's rule (a count of 0 is noted and the lead stops there).
+
+Lead 5 as ported: in a compute program without `s_barrier`, the skips 5a finds are taken
+wave-wide from the first try (`widen` from those branches), so the arm's scalar code runs for
+the whole console wave once a lane enters, as on the console; where that does not translate,
+the per-lane form as before. `VICTORY_WAVE_WIDE=0` turns it off; a console wave run as two
+host waves goes this way only with `VICTORY_WAVE_WIDE=1` (the form with group barriers in
+branches). Lead 6: `VICTORY_NORM_SPLIT`, below.
