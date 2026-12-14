@@ -46,6 +46,9 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 # libdeflate's C files with cc; no network, no processes): whole-buffer inflate for DirectStorage
 # (VICTORY_DSTORAGE_LIBDEFLATE=1, off by default).
 libdeflater = "=1.26.1"
+# x86-64 decoder (MIT), for the title's arrays moved and its setters detoured when it is given
+# more recording threads (`VICTORY_RECORDING_THREADS`, issue #148), as larp decodes them.
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).

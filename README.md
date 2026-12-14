@@ -348,9 +348,21 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   list's close (`VICTORY_DRAW_COUNTS_PER_LIST`, on; `=0`: every draw bumps the totals; issue #151). In the translator, from larp: a normalized buffer code's
   quotient as `fma(f, hi, f * lo)` with `f * hi` exact, in place of integer divisions
   (`VICTORY_NORM_SPLIT`, on; #5515, fd9ea6be, Vezlin1; issue #68).
+  From larp's `apps/larp/src/subrender.rs`, `crates/larp-game/src/subrender.rs`
+  and `subrender_table.rs`, and its loader's `relocate.rs`, `replay.rs`, `after.rs` and
+  `detour.rs` (86f734ef4f): more recording threads than the title's five, its 52 arrays by
+  thread moved with room behind them, its 100 setters run again for the added threads, the
+  objects with arrays by thread made longer, async compute off
+  (`VICTORY_RECORDING_THREADS`, the title's five unless set; issue #148); the `auto` count by logical processors after
+  [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) 5f7d73b9.
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.
+- **[Edynu/larp-amd-rdna](https://github.com/Edynu/larp-amd-rdna)**: guards for more recording
+  threads (e8a86d35f, 790d789bf, 03205382c): a phase moved to the front only while the title's
+  spare command-buffer tokens are 16 or more, a push onto the full ring of 128 render jobs waits
+  for room instead of dropping the job (`VICTORY_PHASE_QUEUE_WAIT`, on), and the chunk-making
+  call timed (`VICTORY_CHUNK_TIMES=1`, off); issue #149.
 - **[dankxylese/leotux](https://github.com/dankxylese/leotux)** (Yoshi-233, AscilCH, davuts,
   Fibrak): gfx10 decoder fixes, the compare of `s_min`/`s_max`, title memory compared by words
   with AVX2, the wait for new card memory's mapping taken once.

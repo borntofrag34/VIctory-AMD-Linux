@@ -1210,3 +1210,70 @@ cache keys on `=0`. Measured on 2026-12-14: the three `normalized_*` tests pass 
 (RADV) with the split and with `=0`; boat save by turns, ray tracing on, filmed, warm caches,
 `=0` against on, 6 rounds (series nrm 2-4 and nrn): pool 40.8 -> 41.0 fps (p90 low 29.9 ->
 30.3), café 61.3 -> 61.0, interview 86.1 -> 85.6, the films alike: neutral, on.
+
+## Guards for more recording threads (`VICTORY_PHASE_QUEUE_WAIT`, on; `VICTORY_CHUNK_TIMES`, off; issue #149; 2026-12-14)
+
+After Edynu/larp-amd-rdna (e8a86d35f, 790d789bf, 03205382c), whose phase order froze the frame
+with more recording threads. Three guards in `crates/victory-hle/src/phase_times.rs`, every
+byte they rely on compared with the image first:
+
+- The heavy-phase-first order (`VICTORY_PHASE_ORDER`) reads the title's spare command-buffer
+  tokens (the word +0x9c3d7ec that `cmd_chunk_new` reads at +0x49ed) at each take, and moves no
+  job while fewer than 16 are left: a moved job that finds no chunk waits for one the jobs behind
+  it hold. The least seen, the moves left out, the ring's highest count and the full waits are
+  written with the order's line every minute.
+- A push onto the ring of 128 render jobs (+0x9c3ba30, count +0x9c3be50) found full by the
+  title's three checks (+0x43c3155, +0x43c3b46, +0x43c3c7c) drops the job in the title; here the
+  check calls a stub that lets go of the ring's lock, yields, sleeps 1 ms after 64 turns and takes
+  the lock again until there is room (`VICTORY_PHASE_QUEUE_WAIT`, on; `=0` leaves the drop). A
+  line says when the ring passes 96, 112 and 120 jobs.
+- `VICTORY_CHUNK_TIMES=1` (off): every call of `cmd_chunk_new` timed on its thread, with the
+  spare tokens at its entry, written with the order's line.
+
+At the boat save, ray tracing on, 5, 6 and 8 threads (the runs of the next section): the spare
+tokens fell to 6 to 12 in every run, with five threads as with eight; no move was left out (none
+was due then); the ring held 77 jobs at most and was never full. The guards are on in every run
+below, on both sides.
+
+## More recording threads than the title's five (`VICTORY_RECORDING_THREADS`; issue #148; 2026-12-14)
+
+The title records its render phases' lists on five threads (`frame_subrender_worker_main`),
+and some fifty static arrays have an element per thread, addressed by an index byte in the
+thread's TLS block. larp starts eight, and its eight against five were about 3.5 fps of its lead
+at the boat save's pool on this machine (47.7 -> 51.2 fps). Its form is ported here as it is
+(`crates/victory-loader/src/recording_threads.rs` and the loader's `relocate.rs`, `replay.rs`,
+`after.rs`, `detour.rs`): the 52 arrays moved near the image with room behind them and every
+instruction that addresses one aimed there (each array's count of instructions compared with
+the table), the 100 setters that change the five elements detoured to run again for the added
+threads, the objects with arrays by thread made longer, the contexts' slot mask, the rank
+bounds, the waiter's tag and the index byte given widened, and the count patched last; a step
+that fails leaves the count at five. Async compute is turned off by the title's own switch, as
+larp does: its contexts would need more track slots than the title has. The retail build only.
+
+`VICTORY_RECORDING_THREADS`: unset or `5`, the title's five; `6` to `8`; `auto`, 8 from 24
+logical processors, 6 from 20, else 5 (after lobomfz/VIctory-xmem 5f7d73b9, where eight on 16
+were worse). The guards above (issue #149) come first. With more threads, the minute line of
+the phase order also gives the count and how many times the setters ran again.
+
+Boat save, ray tracing on, filmed, by turns; fps (p90 low), each round's numbers:
+
+| | pool | café | interview |
+|---|---|---|---|
+| 5 threads, async compute off | 40.5, 40.4 (30.3, 29.7) | 61.5, 62.0 | 88.0, 88.5 |
+| 8 threads | 39.4, 39.2 (27.9, 28.4) | 61.1, 61.9 | 87.5, 88.2 |
+| 5 threads, async compute off | 39.6, 40.4 (28.9, 30.2) | 61.0, 62.0 | 87.9, 88.0 |
+| 6 threads | 40.2, 39.9 (29.8, 28.2) | 61.8, 62.1 | 87.8, 88.9 |
+
+Eight threads lose about 1 fps at the pool (its p90 low 2 fps) in both rounds, six change
+nothing; the café and the interview do not move. The pool is held by the card here (99-100 % in
+the films' overlay), and so is not the recording. Against the title as it is (5 threads, async
+compute on), one round: pool 36.6 -> 29.1, café 59.3 -> 61.4, interview 82.9 -> 87.0. What
+moves the café and the interview is async compute off, the same switch alone, five threads, three
+rounds (`VICTORY_TITLE_ASYNC_COMPUTE=0`): pool 35.9 (23.7) -> 37.8 (25.8), ahead in two rounds
+of three; café 61.0 -> 62.0 and interview 85.9 -> 88.1, ahead in all three, but the interview's
+p90 low 70.1 -> 65.4 in all three. Films alike. VRAM (sysfs): at most 14.2 GiB with eight
+threads, 13.6 with five, the median 11.5 for both. Eight loads with more threads (six at eight,
+two at six), no hang, no line from the card. Left at five: unset, the title is untouched. Not
+looked at: the recording threads' own times at the pool, and the town driven by hand, where the
+frame may wait on the processor more.
+
