@@ -1070,3 +1070,22 @@ out): nothing to gain there. Compacted-size requests: ~3 a frame.
 
 The café and the interview ahead in each round, the pool in two of three; films alike, no line
 from the card.
+
+## The record guard kills type-0x1a records only (`VICTORY_RECORD_GUARD_ANY_TYPE=1`: as before; issue #135 point 1; 2026-12-14)
+
+The record guard (`VICTORY_RECORD_GUARD`, on) hooks the pusher of the title's type-0x1a records and,
+before a push takes a set past 0xFF00 bytes, kills the set's oldest live records and compacts it.
+It killed the oldest live records of any type down to 0x8000 bytes. A set can hold other types too
+(other systems' records, which the title's compaction drops as dead or duplicate as usual), so it
+now kills type-0x1a records only, the oldest first, and counts the other types' bytes as kept, as
+gamingwithhomie/larp db0d228a (#6203, `LARP_RECORD_SET_GUARD`) does. When the other types alone
+pass 0x8000 bytes the kills stop at room for the push under 0xFF00, and when they pass even that,
+at room for it under 0xFFE0 (the most a set holds before its 16-bit capacity wraps); a set of
+other types only is compacted and nothing of it killed. The check after the remedy takes that room
+as its bound. `VICTORY_RECORD_GUARD_ANY_TYPE=1`: any type down to 0x8000, as before.
+
+Preventive: the guard has never acted here (the fullest set seen held 0x8010 bytes in 29 min of
+play in town; which types it held is not logged), so no run tells the two apart; unit tests on
+mixed sets (larp's cases: a mixed set, other types past 0x8000, other types past 0xFF00, other
+types only). larp's table of the set's owners by thread and its lock around the remedy are not
+taken.
