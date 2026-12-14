@@ -324,6 +324,11 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.
+- **[Edynu/larp-amd-rdna](https://github.com/Edynu/larp-amd-rdna)**: guards for more recording
+  threads (e8a86d35f, 790d789bf, 03205382c): a phase moved to the front only while the title's
+  spare command-buffer tokens are 16 or more, a push onto the full ring of 128 render jobs waits
+  for room instead of dropping the job (`VICTORY_PHASE_QUEUE_WAIT`, on), and the chunk-making
+  call timed (`VICTORY_CHUNK_TIMES=1`, off); issue #149.
 - **[dankxylese/leotux](https://github.com/dankxylese/leotux)** (Yoshi-233, AscilCH, davuts,
   Fibrak): gfx10 decoder fixes, the compare of `s_min`/`s_max`, title memory compared by words
   with AVX2, the wait for new card memory's mapping taken once.

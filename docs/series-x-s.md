@@ -1070,3 +1070,23 @@ out): nothing to gain there. Compacted-size requests: ~3 a frame.
 
 The café and the interview ahead in each round, the pool in two of three; films alike, no line
 from the card.
+
+## Guards for more recording threads (`VICTORY_PHASE_QUEUE_WAIT`, on; `VICTORY_CHUNK_TIMES`, off; issue #149; 2026-12-14)
+
+After Edynu/larp-amd-rdna (e8a86d35f, 790d789bf, 03205382c), whose phase order froze the frame
+with more recording threads. Three guards in `crates/victory-hle/src/phase_times.rs`, every
+byte they rely on compared with the image first:
+
+- The heavy-phase-first order (`VICTORY_PHASE_ORDER`) reads the title's spare command-buffer
+  tokens (the word +0x9c3d7ec that `cmd_chunk_new` reads at +0x49ed) at each take, and moves no
+  job while fewer than 16 are left: a moved job that finds no chunk waits for one the jobs behind
+  it hold. The least seen, the moves left out, the ring's highest count and the full waits are
+  written with the order's line every minute.
+- A push onto the ring of 128 render jobs (+0x9c3ba30, count +0x9c3be50) found full by the
+  title's three checks (+0x43c3155, +0x43c3b46, +0x43c3c7c) drops the job in the title; here the
+  check calls a stub that lets go of the ring's lock, yields, sleeps 1 ms after 64 turns and takes
+  the lock again until there is room (`VICTORY_PHASE_QUEUE_WAIT`, on; `=0` leaves the drop). A
+  line says when the ring passes 96, 112 and 120 jobs.
+- `VICTORY_CHUNK_TIMES=1` (off): every call of `cmd_chunk_new` timed on its thread, with the
+  spare tokens at its entry, written with the order's line.
+

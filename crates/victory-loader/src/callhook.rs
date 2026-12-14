@@ -335,6 +335,38 @@ pub unsafe fn call_returning(site: usize, target: usize, value: u64, before: Opt
     unsafe { write_code(site, &call) }
 }
 
+/// Puts `stub` (position-independent code of ours that ends in `ret` and
+/// leaves every register the title's code at `site` still needs) within
+/// reach of `site` and writes a call to it over the instructions `old` there
+/// (whole instructions, five bytes or more; the rest of them become `nop`s).
+/// The stub does what `old` did, or what stands for it. Refuses (and changes
+/// nothing) if the bytes at `site` are not `old`. (After gamingwithhomie/larp
+/// `larp_loader::call_stub`, by way of Edynu/larp-amd-rdna 03205382c.)
+///
+/// # Safety
+/// `site` is mapped title code that no thread runs yet, whose bytes `old`
+/// are whole instructions that no branch enters but at their first; `stub`
+/// may run in their place.
+pub unsafe fn call_stub(site: usize, old: &[u8], stub: &[u8]) -> Result<()> {
+    if old.len() < 5 {
+        bail!("{} bytes have no room for a call", old.len());
+    }
+    if stub.is_empty() {
+        bail!("an empty stub");
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(site as *const u8, old.len()) };
+    if found != old {
+        bail!("bytes at {site:#x} are {found:02x?}, expected {old:02x?}");
+    }
+    let at = place(site, stub)?;
+    let mut new = vec![0x90; old.len()];
+    new[0] = 0xE8;
+    new[1..5].copy_from_slice(&rel32(site + 5, at)?);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(site, &new) }
+}
+
 /// The address of a stub that calls `after` (see the module); one per
 /// routine, made once. `near_to` is the entry it will serve: the room for
 /// thunks and stubs goes near it when this is the first code placed, so the
@@ -591,6 +623,32 @@ mod tests {
         ORIGINAL.store(original, Ordering::Relaxed);
         assert_eq!(f(21), 43);
         assert_eq!(f(5), 11);
+    }
+
+    #[test]
+    fn a_call_stub_stands_for_the_instructions_it_covers() {
+        // mov eax, ecx; add eax, 0x11223344 (5); nop; nop; ret: arg + 0x11223344.
+        let code = [0x89, 0xC8, 0x05, 0x44, 0x33, 0x22, 0x11, 0x90, 0x90, 0xC3];
+        let page = code_page(four as *const () as usize, &code);
+        // SAFETY: our executable page with that one-argument Win64 routine.
+        let f: extern "C" fn(u32) -> u32 = unsafe { std::mem::transmute(page) };
+        assert_eq!(f(1), 0x1122_3345);
+        // lea eax, [rcx + 7]; ret: the stub adds 7 in place of the five bytes and the two nops.
+        let stub = [0x8D, 0x41, 0x07, 0xC3];
+        // Other bytes: refused, nothing changed.
+        // SAFETY: our page, not running.
+        assert!(unsafe { call_stub(page + 2, &[0x05, 0x44, 0x33, 0x22, 0x12], &stub) }.is_err());
+        assert_eq!(f(1), 0x1122_3345);
+        // Fewer than five bytes: refused.
+        // SAFETY: as above.
+        assert!(unsafe { call_stub(page + 7, &[0x90, 0x90], &stub) }.is_err());
+        // SAFETY: our page, not running; the stub leaves what the code after it needs (eax).
+        unsafe { call_stub(page + 2, &code[2..9], &stub) }.unwrap();
+        // SAFETY: our page, just written.
+        let now = unsafe { std::slice::from_raw_parts((page + 2) as *const u8, 8) };
+        assert_eq!((now[0], &now[5..]), (0xE8, &[0x90, 0x90, 0xC3][..]));
+        assert_eq!(f(1), 8);
+        assert_eq!(f(35), 42);
     }
 
     #[test]
