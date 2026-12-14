@@ -425,6 +425,25 @@ fn tx_copy_on() -> bool {
     *ON.get_or_init(|| !std::env::var_os("VICTORY_HWRT_TX_COPY").is_some_and(|v| v == "0"))
 }
 
+/// Diagnostics: stamps around the structures' builds (`VICTORY_RT_STAMPS=1`,
+/// `crate::host::rtstamps`), the second at the end of the scope that holds it.
+#[cfg(feature = "diagnostics")]
+struct BuildStamps<'a>(&'a HostList, Option<usize>, usize, &'static str);
+
+#[cfg(feature = "diagnostics")]
+impl<'a> BuildStamps<'a> {
+    fn new(list: &'a HostList, key: usize, name: &'static str) -> Self {
+        BuildStamps(list, crate::host::rtstamps::before(&list.list), key, name)
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for BuildStamps<'_> {
+    fn drop(&mut self) {
+        crate::host::rtstamps::after(&self.0.list, self.1, crate::host::rtstamps::Kind::Builder, self.2, self.3);
+    }
+}
+
 /// Masks console build flags to PC-valid `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS`.
 fn pc_build_flags(flags: u32, want_compaction: bool) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
     // PC bits: ALLOW_UPDATE(0x1) | ALLOW_COMPACTION(0x2) | PREFER_FAST_TRACE(0x4)
@@ -2323,6 +2342,8 @@ impl HwRtManager {
 
     fn execute_blas_batch(&self, list: &HostList, builds: &[OwnedBuild]) {
         let _span = crate::timeline::span("hwrt: BLAS batch");
+        #[cfg(feature = "diagnostics")]
+        let _stamps = BuildStamps::new(list, 1, "hwrt: bottom-level builds");
         let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
             return;
         };
@@ -2827,6 +2848,8 @@ impl HwRtManager {
             }
         }
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let _stamps = BuildStamps::new(list, 2, "hwrt: top-level builds");
         let want_compaction = b.postbuild.iter().any(|&(_, kind)| kind == 0);
         let mut flags = pc_build_flags(b.flags, want_compaction);
         let uav_barrier = D3D12_RESOURCE_BARRIER {

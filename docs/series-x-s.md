@@ -982,3 +982,34 @@ Boat save, ray tracing on: 58-61 hash passes over 75-78 pieces a frame at the ca
 No fps either way: one-group passes were not what holds the pool's card. The films of both sides are
 alike at 16 moments from the prison to the boat; no line from the card in 6 runs. On by default as a
 change that acts at no cost. Not checked: ray tracing off, the town.
+
+## The pool's card time split, ours against larp's (issue #148; 2026-12-14)
+
+Boat save, ray tracing on, the pool (143-157 s). On the same driver (the system's RADV 26.3.1 on both sides,
+`VICTORY_RADV_KEEP_CHUNKS=0` on ours, runs bs1; fdinfo): ours 36.7 fps, the graphics engine 83 % busy, 22.6 ms of
+card a frame; larp 86f734 49.8 fps, 93 %, 18.7 ms. About 3.9 ms more card work a frame, and the card idle about
+4.6 ms a frame against 1.4.
+
+`VICTORY_RT_STAMPS=1` now also stamps the structures' builds and our own lists (diagnostics builds): a pair of
+timestamps around each bottom-level batch, each top-level build, each prelude (textures sent up, twins, states),
+each list that sends card copies up and hashes them, and each compare (runs bv1, bw1; the stamps slow the run, the
+shares hold):
+
+| at the pool, per frame | ours | larp (`LARP_CARD_TIMES=1`) |
+|---|---|---|
+| structures' builds | 1.0-2.2 ms (4-5 top-level 0.6-0.8, bottom-level 0.2-1.6) | 0.96 ms |
+| card copies sent up and hashed | 0.25-0.34 ms in 8-11 lists | |
+| preludes | 0.15-0.41 ms in 64-81 lists | texture uploads 0.18, mip handles' copies 0.25 |
+| compares of card copies | about 0.12 ms in 14 lists | |
+
+So our own lists are well under 1 ms of the 3.9, the builds about 0.6 ms more than larp's; the rest is the title's
+own work as translated. Our stamps are a pair around every dispatch, larp's a mark where the kind of work changes,
+so their figures by program do not compare: that needs the same measure on both sides. Two ways of sending our
+bytes up that were tried the same day did not gain, as this says they could not much: `VICTORY_UP_QUEUE=1` (the
+card copies' bytes on the copy queue; pool 38.6 -> 38.5 fps, cafe 60.6 -> 60.0) and larp's placed chunks taken once
+(branch `finals`, not merged; pool 38.8 -> 38.0).
+
+The submitting thread prepares a pool frame in about 12 ms (larp: 3), mostly beside the card's work: the card waits
+for it about 2 ms a frame by the frame line's clock. Its largest part is the refreshes of copies (about 5.4 ms: write
+watch askings over about 7.6 GB of title memory a frame for about 27 MB found written, 11.7 ms on all threads;
+waiting for the guards' lock 8.3 ms and changing protections 5.5 ms, all threads).
