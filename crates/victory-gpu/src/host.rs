@@ -6117,6 +6117,26 @@ impl Host {
                 }
             }
         }
+        // With `card_hash_lazy`: the pieces each copy's compare will look
+        // at (its declared and looked ranges), whose hash is made now if it
+        // is older than their bytes; a copy sent nothing now is listed too,
+        // for the pieces sent before and not hashed since.
+        let lazy = crate::shadow::card_hash_lazy();
+        let wanted = |shadow: &Arc<crate::shadow::Shadow>| -> Vec<crate::shadow::CardSpan> {
+            declared
+                .iter()
+                .filter(|(s, _)| Arc::ptr_eq(s, shadow))
+                .flat_map(|(_, ranges)| ranges.iter().filter_map(|&(from, to)| shadow.card_span(from, to)))
+                .chain(looked.iter().filter(|l| Arc::ptr_eq(&l.0, shadow)).filter_map(|l| shadow.card_span(l.1, l.1 + l.2)))
+                .collect()
+        };
+        if lazy {
+            for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
+                if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) && shadow.card_hash_due(&wanted(shadow)) {
+                    dirty.push((shadow.clone(), Vec::new()));
+                }
+            }
+        }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         let mut up = None;
@@ -6236,6 +6256,21 @@ impl Host {
                         };
                         // The same pieces in fewer passes (`rehash_runs`).
                         let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        // With `card_hash_lazy`: what was sent is marked, and
+                        // of what the compare looks at, the marked pieces are
+                        // hashed (a copy hashed whole is unmarked whole).
+                        let runs = if !lazy {
+                            runs
+                        } else if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                            shadow.card_hash_fresh();
+                            runs
+                        } else {
+                            shadow.card_hash_stale(&runs);
+                            shadow.card_hash_take(&wanted(shadow))
+                        };
+                        if runs.is_empty() {
+                            continue;
+                        }
                         let pieces = runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>();
                         CARD_PASSES[1].fetch_add(pieces, Ordering::Relaxed);
                         let pass = CardPass {

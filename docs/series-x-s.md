@@ -954,3 +954,31 @@ threads; the title's write faults stay (138 a frame, 115 of them in virtual chun
 are not from the views' reach. It holds
 only if no root view reads past the chunk it starts in. Not checked: the town, the boat scene's
 end on film, a machine with fewer threads.
+
+## Hashes of the card's copies made when a compare needs them (`VICTORY_CARD_HASH_LAZY`, on; issue #148; 2026-12-14)
+
+A host copy in the card's memory that shaders were once declared to write keeps a hash of each
+64 KiB piece of its card side; after a submission's lists, a pass of ours hashes the pieces the
+submission declared and flags those whose hash changed, which is what the shaders wrote. Every
+piece sent up to such a copy was hashed again in the list ahead of the submission, a pass of one
+group per run of pieces, whether or not a compare would ever look at it. With the switch a piece
+sent up is only marked, and the marked pieces a submission's compare will look at (its declared
+and looked ranges) are hashed in the list ahead of it, sent now or earlier; a copy hashed whole is
+unmarked whole. The hashes the compare reads are those of the bytes the lists start from, as
+before. `=0`: every piece sent is hashed again, as before.
+
+Boat save, ray tracing on: 58-61 hash passes over 75-78 pieces a frame at the café become 17 over
+17-18, and 111-136 over 133-166 at the pool become 28-44 over 32-49. (A timing run,
+`VICTORY_GPU_TIMING=1`, counts 655 at the pool: it is not a measure of normal frames.)
+
+| boat save, ray tracing on, 3 runs a side by turns, filmed; fps (p90 low) | `=0` | on |
+|---|---|---|
+| café | 60.6 (51.7) | 60.3 (51.5) |
+| interview | 85.1 (64.7) | 84.6 (66.6) |
+| pool | 38.1, 39.2, 38.9: 38.7 (29.2) | 38.6, 38.6, 38.6: 38.6 (28.6) |
+| pool, slowest 8 s | 37.5 | 37.8 |
+| boat | 51.5 (47.4) | 51.4 (47.2) |
+
+No fps either way: one-group passes were not what holds the pool's card. The films of both sides are
+alike at 16 moments from the prison to the boat; no line from the card in 6 runs. On by default as a
+change that acts at no cost. Not checked: ray tracing off, the town.
