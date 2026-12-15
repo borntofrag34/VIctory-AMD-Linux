@@ -1218,6 +1218,44 @@ fn keep_replaced_on(list: &HostList, old: &Arc<HostAs>) {
     KEPT_REPLACED[usize::from(old.kind == AsKind::Tlas)].fetch_add(1, Ordering::Relaxed);
 }
 
+/// `VICTORY_HWRT_TLAS_RECHECK` (on; `=0`: as before), issue #165: a slot's view
+/// of a TLAS is checked once more after the slot is noted as one
+/// ([`crate::descriptor`]'s `recheck_tlas_slot`, after lobomfz/VIctory-xmem PR
+/// #1239, part 1). A TLAS made again in a larger buffer between the reading of
+/// its address for the view ([`tlas_for_descriptor`]) and the slot's noting
+/// had its views made again without that slot, which kept the old buffer's
+/// address until the title wrote the descriptor again. Counted in
+/// [`TLAS_VIEWS_REMADE`].
+pub(crate) fn tlas_recheck() -> bool {
+    crate::toggled!("VICTORY_HWRT_TLAS_RECHECK")
+}
+
+/// [`tlas_recheck`]: views of a TLAS made again by the check.
+static TLAS_VIEWS_REMADE: AtomicU64 = AtomicU64::new(0);
+
+/// [`tlas_recheck`] made a slot's view again.
+pub(crate) fn note_tlas_view_remade() {
+    TLAS_VIEWS_REMADE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// [`TLAS_VIEWS_REMADE`] (tests).
+#[cfg(test)]
+pub(crate) fn tlas_views_remade() -> u64 {
+    TLAS_VIEWS_REMADE.load(Ordering::Relaxed)
+}
+
+/// A TLAS made at `console_va` (not built) as a build of `list` makes it
+/// (tests): its views noted are made again; its buffer.
+#[cfg(test)]
+pub(crate) fn new_test_tlas(list: &HostList, console_va: u64) -> ID3D12Resource {
+    let mgr = manager().expect("HwRtManager");
+    let size = mgr.as_map.read().unwrap().get(&console_va).map_or(4096, |e| e.size * 2);
+    mgr.alloc_or_reuse_as(console_va, AsKind::Tlas, size, false, 0, 0, Vec::new(), 0, false, list)
+        .expect("a TLAS")
+        .buffer
+        .clone()
+}
+
 /// A BLAS no sampled TLAS named and nothing built or refitted for this long is let
 /// go (its build kept, so it is built again if a TLAS names it later);
 /// `VICTORY_HWRT_IDLE_S`, default 30 s, 0: never (and no sampling).
@@ -1816,6 +1854,11 @@ impl HwRtManager {
         if kind == AsKind::Blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
         } else {
+            if tlas_recheck() {
+                // Pairs with the fence of `HostHeap::recheck_tlas_slot`: the new
+                // TLAS is in the map before the slots are read.
+                std::sync::atomic::fence(Ordering::SeqCst);
+            }
             crate::descriptor::refresh_tlas_views(console_va, entry.gpu_va, &entry.buffer);
         }
         Some(entry)
@@ -3630,6 +3673,7 @@ impl HwRtManager {
             vertices_nan = GUARDED[0].load(Ordering::Relaxed),
             kept_replaced_blas = KEPT_REPLACED[0].load(Ordering::Relaxed),
             kept_replaced_tlas = KEPT_REPLACED[1].load(Ordering::Relaxed),
+            tlas_views_remade = TLAS_VIEWS_REMADE.load(Ordering::Relaxed),
             frame = crate::frame::current(),
             live_as = live,
             live_mb,

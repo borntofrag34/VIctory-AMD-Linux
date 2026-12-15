@@ -4996,15 +4996,21 @@ impl HostHeap {
 
     /// Notes or forgets slot `index` as one that holds a view of the ray-tracing
     /// structure at title address `console_va` (hardware ray tracing only).
+    /// Called with the slot's `made` lock held, just after its view was made.
     fn note_tlas_slot(&self, index: u32, console_va: Option<u64>) {
-        use std::sync::atomic::Ordering::{Acquire, Release};
+        use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
         if let Some(va) = console_va {
             if !crate::hwrt::requested() {
                 return;
             }
-            let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
-            slots.insert(index, va);
-            self.has_tlas_slots.store(true, Release);
+            {
+                let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+                slots.insert(index, va);
+                self.has_tlas_slots.store(true, SeqCst);
+            }
+            if crate::hwrt::tlas_recheck() {
+                self.recheck_tlas_slot(index, va);
+            }
         } else if self.has_tlas_slots.load(Acquire) {
             let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
             slots.remove(&index);
@@ -5014,10 +5020,48 @@ impl HostHeap {
         }
     }
 
+    /// [`crate::hwrt::tlas_recheck`] (xmem PR #1239, part 1): slot `index`'s
+    /// view of the structure at `console_va` was made from the host TLAS found
+    /// before the slot was noted. If the TLAS was made again in another buffer
+    /// in between, [`HostHeap::refresh_tlas`] did not see the slot and the view
+    /// would name the old buffer until the title writes the descriptor again:
+    /// the view is made again from the TLAS there now. The slot holds what it
+    /// views ([`HostHeap::keep`]), so the buffer it holds tells which TLAS it
+    /// was made from. (The `SeqCst` fence pairs with the one before
+    /// `refresh_tlas_views` in `hwrt.rs`.)
+    fn recheck_tlas_slot(&self, index: u32, console_va: u64) {
+        use windows::core::Interface;
+        if self.sampler || index >= self.count || !crate::hwrt::active() {
+            return;
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let Some((host_va, kept)) = crate::hwrt::tlas_for_descriptor(console_va) else {
+            return;
+        };
+        let shown = self.kept_raw[index as usize].load(std::sync::atomic::Ordering::Acquire);
+        if shown == Interface::as_raw(&kept) as usize {
+            return;
+        }
+        let Some(host) = host() else { return };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: host_va },
+            },
+        };
+        // SAFETY: a slot of our heap (its `made` lock held by the caller) and a live host structure.
+        unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
+        self.put(index);
+        self.keep(index, Some(kept));
+        crate::hwrt::note_tlas_view_remade();
+    }
+
     /// Makes again every slot that shows the structure at title address
     /// `console_va`: the host top level built there is now at `host_va`.
     pub(crate) fn refresh_tlas(&self, console_va: u64, host_va: u64, kept: &ID3D12Resource) {
-        if self.sampler || !self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) {
+        if self.sampler || !self.has_tlas_slots.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         let matching: Vec<u32> = {
@@ -7184,6 +7228,53 @@ mod tests {
         assert_eq!(with_margin(0, 7200, 4, 7200 * 4), 7200);
         assert_eq!(with_margin(0, 0, 4, 1 << 16), 0);
         assert_eq!(with_margin(10, 7200, 4, 7200 * 4), 7200);
+    }
+
+    /// A TLAS made again in a new buffer between the reading of its address for
+    /// a slot's view and the slot's noting (the window `refresh_tlas` cannot
+    /// see): the check after the noting makes the view again from the new one,
+    /// once; a slot that shows the TLAS there now is left alone.
+    #[test]
+    #[ignore = "needs a card with DXR 1.1 (the CI's runner has none): --ignored"]
+    fn a_tlas_view_made_before_its_tlas_moved_is_made_again_at_its_noting() {
+        use windows::core::Interface;
+        // SAFETY: the tests run on one thread; read once by `hwrt::requested`.
+        unsafe { std::env::set_var("VICTORY_HWRT", "1") };
+        let Some(host) = host() else { return };
+        if !crate::hwrt::active() || !crate::hwrt::tlas_recheck() {
+            return;
+        }
+        let Some(heap) = HostHeap::new(false, 8).map(Box::new) else { return };
+        const VA: u64 = 0x5500_0000;
+        let srv = |host_va: u64| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: host_va },
+            },
+        };
+        let held = heap.made.lock(1);
+        // The view made from what is there first (our empty TLAS), as `make_twinned` makes it.
+        let (first_va, first) = crate::hwrt::tlas_for_descriptor(VA).expect("a TLAS");
+        // SAFETY: a slot of the heap and a live structure.
+        unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv(first_va)), heap.at(1)) };
+        heap.put(1);
+        heap.keep(1, Some(first.clone()));
+        // Meanwhile the TLAS is made at VA (this heap's slots not noted yet).
+        let list = host.new_list().expect("new_list");
+        let made = crate::hwrt::new_test_tlas(&list, VA);
+        assert_ne!(made.as_raw(), first.as_raw());
+        let remade = crate::hwrt::tlas_views_remade();
+        heap.note_tlas_slot(1, Some(VA));
+        assert_eq!(heap.kept_in(1).map(|r| r.as_raw()), Some(made.as_raw()), "the view made again from the new TLAS");
+        assert_eq!(crate::hwrt::tlas_views_remade(), remade + 1);
+        // Noted again while it shows the TLAS there: nothing made.
+        heap.note_tlas_slot(1, Some(VA));
+        assert_eq!(crate::hwrt::tlas_views_remade(), remade + 1);
+        drop(held);
+        heap.note_tlas_slot(1, None);
+        heap.keep(1, None);
     }
 
     /// A heap that goes takes its queued flips and held-back slots with it, and no other
