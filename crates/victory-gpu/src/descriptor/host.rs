@@ -1461,7 +1461,7 @@ impl TextureQueue {
     ///   first 3D frames).
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        Self::in_order(self.from_index(frame, true).0, max)
+        Self::in_order(self.due_from_index(frame, true).0, max)
     }
 
     /// The slots due at `frame`, for [`TextureQueue::in_order`]: a walk of
@@ -1478,7 +1478,7 @@ impl TextureQueue {
     /// [`TextureQueue::census`] say, from the front of `by_due` alone (in
     /// the order of their due frame, not of their slot: `in_order` sorts
     /// them by their write's number, each its own).
-    fn from_index(&self, frame: u64, want: bool) -> (Due, [u64; 5]) {
+    fn due_from_index(&self, frame: u64, want: bool) -> (Due, [u64; 5]) {
         let mut due = Due::default();
         let mut c = [self.slots.len() as u64, 0, self.kinds[0], self.kinds[1], 0];
         for entry in self.by_due.range(..=DueEntry::key(frame, u32::MAX)) {
@@ -2743,7 +2743,7 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             laps.lap(0);
             if index {
-                let found = textures.from_index(frame, max > 0);
+                let found = textures.due_from_index(frame, max > 0);
                 #[cfg(feature = "diagnostics")]
                 laps.lap(1);
                 found
@@ -8480,10 +8480,10 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
             [a, b]
         };
         let check = |q: &TextureQueue, at: u64, what: &str| {
-            let (due, census) = q.from_index(at, true);
+            let (due, census) = q.due_from_index(at, true);
             assert_eq!(census, q.census(at), "{what}");
             assert_eq!(by_slot(due.clone()), q.all_due(at), "{what}");
-            assert_eq!(q.from_index(at, false).1, census, "{what}");
+            assert_eq!(q.due_from_index(at, false).1, census, "{what}");
             for max in [0, 1, 7, 100, 4096] {
                 assert_eq!(TextureQueue::in_order(due.clone(), max), TextureQueue::in_order(q.all_due(at), max), "{what}");
             }
@@ -8529,15 +8529,15 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let frame = u64::from(DueEntry::WIDE) + 99;
         q.written(9, frame - 5, frame, false);
         let write = u64::from(u32::MAX) + 1;
-        let (due, census) = q.from_index(frame, true);
+        let (due, census) = q.due_from_index(frame, true);
         assert_eq!(due, [vec![], vec![(frame - 5, 9, write)]]);
         assert_eq!(census, [1, 1, 0, 0, 5]);
         q.partly(9, write, frame, 4096);
-        let (due, census) = q.from_index(frame, true);
+        let (due, census) = q.due_from_index(frame, true);
         assert_eq!(due, [vec![(frame - 5, 9, write)], vec![]]);
         assert_eq!(census, [1, 1, 0, 1, 5]);
         q.done(9, write);
-        assert_eq!(q.from_index(frame, false).1, [0; 5]);
+        assert_eq!(q.due_from_index(frame, false).1, [0; 5]);
         assert!(q.by_due.is_empty() && q.kinds == [0, 0]);
     }
 
