@@ -370,6 +370,38 @@ pub(crate) fn bounded_root_srvs() -> bool {
     *ON.get_or_init(|| !crate::switch::on("VICTORY_ROOT_SRV_DIRECT"))
 }
 
+/// Whether a stage's list words (`victory_shader::emit::SLOT_TABLES`,
+/// `VICTORY_INDEX_TABLES`) are a root view at the start of the scratch chunk
+/// they lie in, not a table of one view of it: one read of the heap fewer
+/// before a word (`VICTORY_LISTS_ROOT=1`; off; issue #148). Such a read has
+/// no view's size to stop it: the shader clamps the word's place to the
+/// chunk (`victory_shader::emit::LIST_WORDS`), whose size the host keeps
+/// (`crate::host::SCRATCH_CHUNK`, `HostList::scratch_in_whole_chunk`).
+pub(crate) fn lists_root() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_LISTS_ROOT");
+        tracing::info!(on, "list words through a root view (VICTORY_LISTS_ROOT)");
+        on
+    })
+}
+
+const _: () = assert!(crate::host::SCRATCH_CHUNK == victory_shader::emit::LIST_WORDS as u64 * 4);
+
+/// Dwords of a root signature with `params` (D3D12's limit is 64): a
+/// constant each, a table 1, a root view 2.
+pub(crate) fn root_cost(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
+    params
+        .iter()
+        .map(|p| match p.ParameterType {
+            // SAFETY: the union's member the type names.
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+            _ => 2,
+        })
+        .sum()
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -383,8 +415,8 @@ pub(crate) struct Stage {
     pub(crate) root_uavs: Vec<(u8, u32)>,
     /// The root parameter of its list words (`victory_shader::emit::SLOT_TABLES`,
     /// `VICTORY_INDEX_TABLES`): its tables of views are read as lists
-    /// (`crate::draw::State::index_tables`). Always a one-view table: the view's
-    /// size bounds the reads.
+    /// (`crate::draw::State::index_tables`). A one-view table, whose view's size
+    /// bounds the reads; a root view with [`lists_root`].
     pub(crate) lists: Option<u32>,
 }
 
@@ -546,6 +578,21 @@ impl HostPipeline {
                     // Ours too, but bounded whatever the switch: the list words of
                     // tables read as lists (`SLOT_TABLES`), apart from the title's views.
                     let lists = !uav && kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == victory_shader::emit::SLOT_TABLES;
+                    if lists && lists_root() {
+                        stage.lists = Some(params.len() as u32);
+                        params.push(D3D12_ROOT_PARAMETER1 {
+                            ParameterType: kind,
+                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                    ShaderRegister: u32::from(slot),
+                                    RegisterSpace: ROOT_CBV_SPACE,
+                                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                },
+                            },
+                            ShaderVisibility: visibility,
+                        });
+                        continue;
+                    }
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && (!ours && bounded_root_srvs() || lists) {
                         // A one-view table: the view's size bounds the
                         // reads (and a root UAV's writes), which a root
@@ -614,6 +661,17 @@ impl HostPipeline {
                 });
             }
             bound.push(stage);
+        }
+        let cost = root_cost(&params);
+        if cost > 64 {
+            tracing::warn!(cost, ?shaders, "host root signature past 64 dwords");
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            static MOST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if MOST.fetch_max(cost, std::sync::atomic::Ordering::Relaxed) < cost {
+                tracing::info!(cost, ?shaders, "host root signature: the most dwords so far");
+            }
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
@@ -1556,5 +1614,53 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+}
+
+#[cfg(test)]
+mod root_cost_tests {
+    use super::*;
+
+    fn constants(n: u32) -> D3D12_ROOT_PARAMETER1 {
+        D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: n },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        }
+    }
+
+    fn table() -> D3D12_ROOT_PARAMETER1 {
+        D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 0, pDescriptorRanges: std::ptr::null() },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        }
+    }
+
+    fn root_srv() -> D3D12_ROOT_PARAMETER1 {
+        D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: u32::from(victory_shader::emit::SLOT_TABLES),
+                    RegisterSpace: ROOT_CBV_SPACE,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        }
+    }
+
+    /// A constant costs a dword, a table 1, a root view 2: the list words as a root view
+    /// (`VICTORY_LISTS_ROOT`) cost one dword more than as a table.
+    #[test]
+    fn a_root_cost_counts_constants_tables_and_root_views() {
+        assert_eq!(root_cost(&[]), 0);
+        assert_eq!(root_cost(&[constants(13), table(), root_srv()]), 16);
+        assert_eq!(root_cost(&[constants(13), table(), table()]) + 1, root_cost(&[constants(13), table(), root_srv()]));
     }
 }

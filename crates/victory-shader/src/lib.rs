@@ -90,7 +90,11 @@ pub mod structure;
 /// block, `bitcode::opt::FIXED`, `VICTORY_LISTS_FIXED`, on, keyed when off;
 /// counted on 0x4c00_0017: off 0 of 25,694 came out different, on 2,372 do;
 /// 195 refused either way.)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_0018;
+/// (0x4c00_0019: a read of the lists is at a word place clamped to the chunk
+/// they lie in, `emit::LIST_WORDS`, for `VICTORY_LISTS_ROOT`'s root view;
+/// counted on 0x4c00_0018: off 0 of 25,694 came out different, on 2,663 do;
+/// 195 refused either way.)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_0019;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

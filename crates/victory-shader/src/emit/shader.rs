@@ -38,8 +38,16 @@ pub const SLOT_TLAS_MAX: u8 = 251;
 /// `dword / 32 + k`. The host binds it as a table of one raw view, whose size
 /// bounds the reads (past it a read gives 0, slot 0); every word read goes
 /// through the clamps a slot does ([`view_heap_limit`], the raw twins'), so a
-/// wrong word reads a wrong view of the heap, never past it.
+/// wrong word reads a wrong view of the heap, never past it. With
+/// `VICTORY_LISTS_ROOT=1` the host binds it as a root view at the start of
+/// a scratch chunk of [`LIST_WORDS`] words instead: the word's place is
+/// clamped to that chunk ([`LIST_WORDS`]) in the shader whatever the host
+/// binds, so a read stays in the chunk.
 pub const SLOT_TABLES: u8 = 252;
+/// The words of the scratch chunk the lists ([`SLOT_TABLES`]) lie in, from
+/// its start: the shader reads word `min(place, LIST_WORDS - 1)`. The
+/// host's scratch chunks are this size (`victory-gpu`'s checks it).
+pub const LIST_WORDS: u32 = 1 << 20;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -300,6 +308,13 @@ pub fn with_index_lists<T>(on: bool, f: impl FnOnce() -> T) -> T {
     let out = f();
     INDEX_LISTS.with(|l| l.set(before));
     out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The reads of the lists of the module this thread wrote last, and those clamped
+    /// to [`LIST_WORDS`] (`bitcode::Module::lists_reads`).
+    pub(crate) static LISTS_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// See [`with_index_lists`].
@@ -1225,6 +1240,8 @@ impl Shader {
         }
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
+        #[cfg(test)]
+        LISTS_READS.set(self.m.lists_reads());
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());

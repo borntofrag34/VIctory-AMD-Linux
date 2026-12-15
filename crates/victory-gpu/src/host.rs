@@ -2462,7 +2462,9 @@ impl Drop for Scratch {
     }
 }
 
-const SCRATCH_CHUNK: u64 = 4 << 20;
+/// (The lists of tables read through a root view, `VICTORY_LISTS_ROOT`, lie in a chunk of
+/// this size, which the shader's clamp of a word's place, `LIST_WORDS`, keeps reads in.)
+pub(crate) const SCRATCH_CHUNK: u64 = 4 << 20;
 /// A list's first chunk when the chunks are shared ([`scratch_pool`]): most
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
@@ -9743,9 +9745,26 @@ impl HostList {
         Some((buffer, gpu, data))
     }
 
+    /// [`HostList::scratch_held`] in a chunk of [`SCRATCH_CHUNK`] bytes, never
+    /// a list's small first one nor a buffer of its own: the chunk, the offset
+    /// in it and the CPU pointer. For reads bounded by that size from the
+    /// chunk's start (`VICTORY_LISTS_ROOT`).
+    pub(crate) fn scratch_in_whole_chunk(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        if len > SCRATCH_CHUNK {
+            return None;
+        }
+        self.scratch_in(len, true)
+    }
+
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
     /// pointer.
     fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        self.scratch_in(len, false)
+    }
+
+    /// [`HostList::scratch_at`], with `whole` in a chunk of [`SCRATCH_CHUNK`]
+    /// bytes ([`HostList::scratch_in_whole_chunk`]).
+    fn scratch_in(&self, len: u64, whole: bool) -> Option<(ID3D12Resource, u64, *mut u8)> {
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
@@ -9757,11 +9776,13 @@ impl HostList {
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
-        while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].1 {
+        while s.current < s.chunks.len()
+            && (s.used + len > s.chunks[s.current].1 || whole && s.chunks[s.current].1 != SCRATCH_CHUNK)
+        {
             (s.current, s.used) = (s.current + 1, 0);
         }
         if s.current == s.chunks.len() {
-            let size = if scratch_pool() && s.chunks.is_empty() && len <= SCRATCH_FIRST {
+            let size = if !whole && scratch_pool() && s.chunks.is_empty() && len <= SCRATCH_FIRST {
                 SCRATCH_FIRST
             } else {
                 SCRATCH_CHUNK

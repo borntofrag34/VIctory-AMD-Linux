@@ -1265,6 +1265,39 @@ impl Module {
 }
 
 #[cfg(test)]
+impl Module {
+    /// The raw reads of the lists in the module ([`Module::reads_lists`]), and how many
+    /// of them read at `min(place, LIST_WORDS - 1) * 4`: (reads, clamped).
+    pub(crate) fn lists_reads(&self) -> (usize, usize) {
+        let mut out = (0, 0);
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                if !self.reads_lists(i) {
+                    continue;
+                }
+                out.0 += 1;
+                let clamped = || -> Option<bool> {
+                    let Op::Call(_, args) = &self.insts[i as usize].op else { return None };
+                    let V::Inst(at) = *args.get(2)? else { return None };
+                    let Op::Bin(Bin::Shl, place, two) = self.insts[at as usize].op else { return None };
+                    let V::Inst(m) = place else { return None };
+                    let Op::Call(f, umin) = &self.insts[m as usize].op else { return None };
+                    let last = u64::from(crate::emit::LIST_WORDS - 1);
+                    Some(
+                        self.int_k(two)?.1 == 2
+                            && self.funcs[*f as usize].name == "dx.op.binary.i32"
+                            && self.int_k(*umin.first()?)?.1 == 40
+                            && self.int_k(*umin.get(2)?)?.1 == last,
+                    )
+                };
+                out.1 += usize::from(clamped().unwrap_or(false));
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

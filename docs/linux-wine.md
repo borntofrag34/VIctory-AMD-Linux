@@ -5423,3 +5423,17 @@ clean-up now takes a read of the lists as a value without an effect (`bitcode::o
 does, so a read of the same place in a block above gives it. `VICTORY_LISTS_FIXED=0` reads them each time as before
 (in the shader cache's key when off). Counted at 0x4c00_0017: with the list form on, 2,372 of the 2,663 programs that
 read lists change; off, none.
+
+### List words through a root view (VICTORY_LISTS_ROOT=1, off; issue #148, 2026-12-15)
+
+Card marks of the list form put its loss on the card: about 0.75 ms a frame at the café and the interview and 1.4 ms at
+the pool, which neither the lists' scratch in card memory (`VICTORY_SCRATCH_IN_CARD`) nor reading each word once
+(`VICTORY_LISTS_FIXED`) moved. What is left is the chain before a table's first access. The off form reads the
+descriptor at a slot the user data gives. The list form first reads the descriptor of the list view (a table of one
+view), then the word, then the descriptor the word names. With `VICTORY_LISTS_ROOT=1` the list words are a root view
+instead, set at the start of the scratch chunk they lie in (`HostList::scratch_in_whole_chunk`, a chunk of
+`SCRATCH_CHUNK` bytes, never a list's small first one), which takes the view's read out of the chain. A root view has
+no size to stop a read, so the shader clamps every word's place to the chunk, `min(place, LIST_WORDS - 1)` with
+`LIST_WORDS` the chunk's words, whatever the host binds: a wrong place reads a word of the same chunk, and that word
+still goes through the clamps of a slot. The host never lists words past `LIST_WORDS` from the chunk's start. The root
+view costs the stage's root signature 2 dwords where the table took 1.

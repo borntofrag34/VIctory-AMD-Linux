@@ -405,6 +405,29 @@ fn a_compute_programs_tables_are_read_as_lists_only_when_asked() {
     }
 }
 
+/// Every read of the lists is at a word place clamped to the chunk they lie in
+/// (`LIST_WORDS`), whether the host binds them as a table of one view or as a
+/// root view (`VICTORY_LISTS_ROOT`), which has no size of its own.
+#[test]
+fn a_read_of_the_lists_stays_in_their_chunk() {
+    use super::shader::{LISTS_READS, with_index_lists};
+    let load = [
+        0xF408_0201u32, // s_load_dwordx4 s[8:11], s[2:3], 0
+        0xFA00_0000,
+        0xE030_0004, // buffer_load_dword v5, off, s[8:11], 0 offset:4
+        0x8002_0500,
+        0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+        0xBE84_0380, // s_mov_b32 s4, 0
+    ];
+    let words = [TABLE, &load, STORE].concat();
+    build(&words, (4, 0)).expect("translates");
+    assert_eq!(LISTS_READS.get(), (0, 0), "no lists, no reads of them");
+    with_index_lists(true, || build(&words, (4, 0))).expect("translates with lists");
+    let (reads, clamped) = LISTS_READS.get();
+    assert!(reads > 0, "the lists are read");
+    assert_eq!(clamped, reads, "each read clamped");
+}
+
 /// A buffer picked from the heap by the program is no table's entry: only the
 /// table it stores through is read as a list, and the heap's slot is as before.
 #[test]

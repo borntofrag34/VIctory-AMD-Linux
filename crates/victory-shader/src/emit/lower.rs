@@ -9172,6 +9172,12 @@ impl<'a> Lower<'a> {
             return index;
         }
         let c = self.cur;
+        // In the chunk the lists lie in, whatever the host binds
+        // (`dx.op.binary` UMin, as the strides' place is clamped).
+        let i32t = self.s.t.i32;
+        let last = self.s.m.i32(super::shader::LIST_WORDS - 1);
+        let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        self.s.m.tag(index, Tag::Clamp);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, index, two);
         let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);

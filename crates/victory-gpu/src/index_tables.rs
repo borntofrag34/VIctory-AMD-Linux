@@ -48,6 +48,21 @@ pub(super) fn direct_len(n: u32, first: u32, count: u32) -> u32 {
     n.max(DIRECT_WORDS).min(count.saturating_sub(first)).max(1)
 }
 
+/// Whether `n` words from word `place` of a scratch chunk lie in the words the shader reads
+/// of a chunk from its start (`victory_shader::emit::LIST_WORDS`, a whole chunk).
+pub(super) fn in_chunk(place: u32, n: u32) -> bool {
+    place.checked_add(n).is_some_and(|end| end <= victory_shader::emit::LIST_WORDS)
+}
+
+/// What a stage's list words are bound as ([`State::index_tables`]).
+pub(super) enum Bound {
+    /// A table of one view of the chunk they lie in.
+    Table(D3D12_GPU_DESCRIPTOR_HANDLE),
+    /// A root view at the start of the whole chunk they lie in
+    /// (`crate::pipeline::host::lists_root`).
+    Root(u64),
+}
+
 /// What a list keeps for its list words ([`State::index_tables`]).
 #[derive(Default)]
 pub(super) struct Lists {
@@ -81,8 +96,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         count::bound(began, words.as_ref().map(|w| w.1.len()));
         match words {
-            Some((handle, listed)) => {
+            Some((Bound::Table(handle), listed)) => {
                 self.set_root_table(list, compute, param, handle);
+                listed
+            }
+            Some((Bound::Root(gpu), listed)) => {
+                self.set_root_srv(list, compute, param, gpu);
                 listed
             }
             None => {
@@ -94,7 +113,7 @@ impl State {
     }
 
     /// The words of every table of views the stage reads, written into the list's scratch:
-    /// the handle of the list view and each table's user-data dword. None: no view heap, a
+    /// what to bind ([`Bound`]) and each table's user-data dword. None: no view heap, a
     /// table unset or outside it, or no room.
     fn list_words(
         &mut self,
@@ -102,7 +121,7 @@ impl State {
         t: &Translated,
         made: &Few<(u8, u32), 16>,
         compute: bool,
-    ) -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, Few<(u8, u32), 16>)> {
+    ) -> Option<(Bound, Few<(u8, u32), 16>)> {
         if self.tables_gone {
             // (A list that ran and records again: its views were given back.)
             self.lists.views.clear();
@@ -156,10 +175,25 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         count::add(count::WORDS, u64::from(total));
-        let (buffer, gpu, data) = list.scratch_held(u64::from(total.max(1)) * 4)?;
+        let bytes = u64::from(total.max(1)) * 4;
+        let root = crate::pipeline::host::lists_root();
+        // Through a root view: in a whole chunk, from whose start the shader's clamp keeps
+        // the reads in it.
+        let (buffer, gpu, data) = if root {
+            let (buffer, at, data) = list.scratch_in_whole_chunk(bytes)?;
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
+            (buffer, gpu, data)
+        } else {
+            list.scratch_held(bytes)?
+        };
         // SAFETY: a live buffer.
         let base = unsafe { buffer.GetGPUVirtualAddress() };
         let mut place = u32::try_from((gpu - base) / 4).ok()?;
+        if root && !in_chunk(place, total) {
+            once!("list words past their chunk: the dispatch is dropped");
+            return None;
+        }
         // SAFETY: `total` words of upload memory the list holds, aligned on 256 bytes.
         let words = unsafe { std::slice::from_raw_parts_mut(data.cast::<u32>(), total as usize) };
         let mut listed = Few::default();
@@ -171,6 +205,10 @@ impl State {
             at += len as usize;
             listed.push((slot, list_dword(place)?));
             place = place.checked_add(len)?;
+        }
+        if root {
+            // (The list holds its scratch chunks until it is reset.)
+            return Some((Bound::Root(base), listed));
         }
         // The chunk's view: one a chunk and list.
         let chunk = buffer.as_raw() as usize;
@@ -192,7 +230,7 @@ impl State {
                 index
             }
         };
-        Some((host.gpu_handle(index), listed))
+        Some((Bound::Table(host.gpu_handle(index)), listed))
     }
 
     /// Entries of the table in root parameter `slot` that the shader reads, as
@@ -288,7 +326,54 @@ mod count {
 
 #[cfg(test)]
 mod tests {
-    use super::{direct_len, list_dword, word};
+    use super::{direct_len, in_chunk, list_dword, word};
+
+    #[test]
+    fn list_words_through_a_root_view_stay_in_the_words_the_shader_reads() {
+        let words = victory_shader::emit::LIST_WORDS;
+        assert_eq!(u64::from(words) * 4, crate::host::SCRATCH_CHUNK);
+        assert!(in_chunk(0, 1));
+        assert!(in_chunk(0, words));
+        assert!(in_chunk(words - 64, 64));
+        assert!(!in_chunk(words - 63, 64));
+        assert!(!in_chunk(u32::MAX, 1));
+    }
+
+    /// The root view of list words is set at the start of a chunk of the size the shader
+    /// clamps to, even when the list's first chunk is a small one: the words lie there,
+    /// from its start. In a process of its own: it makes the host device.
+    #[test]
+    fn list_words_through_a_root_view_lie_in_a_whole_chunk() {
+        const CHILD: &str = "VICTORY_TEST_LISTS_ROOT_CHUNK";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            eprintln!("list chunk test skipped: no D3D12 device");
+            return;
+        };
+        let list = host.new_list().expect("a host list");
+        // A few bytes first: with shared chunks, a small one.
+        let (small, _) = list.scratch(64).expect("scratch");
+        let whole = crate::host::SCRATCH_CHUNK;
+        for len in [256u64, 64 << 10, whole] {
+            let (buffer, at, data) = list.scratch_in_whole_chunk(len).expect("a whole chunk");
+            assert!(!data.is_null());
+            // SAFETY: a live buffer.
+            let (width, base) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
+            assert_eq!(width, whole, "len {len}");
+            assert!(at + len <= whole, "len {len} at {at}");
+            assert!(in_chunk((at / 4) as u32, (len / 4) as u32));
+            assert!(small < base || small >= base + whole, "not the small first chunk");
+        }
+        assert!(list.scratch_in_whole_chunk(whole + 1).is_none());
+    }
 
     #[test]
     fn a_tables_dword_is_its_first_words_place_times_32() {
