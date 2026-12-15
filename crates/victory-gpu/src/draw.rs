@@ -83,13 +83,6 @@ struct TableGroup {
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
-    /// Making the table anew does for its readers all that a walk of it
-    /// (`State::tables`, a known table walked again) would do: no indexed
-    /// entries, no unordered view, and every entry the walk goes through is
-    /// on a descriptor of its own, the one the making finds for it
-    /// ([`TableGroup::entry`]). Such a table is ready for the reader that
-    /// made it (`VICTORY_READY_AT_MAKING`).
-    ready_at_making: bool,
 }
 
 impl TablePlan {
@@ -113,7 +106,6 @@ impl TablePlan {
                 non_cbv_entries: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
-                ready_at_making: false,
             })
             .collect();
         for &u in used.iter().filter(|u| u.root == RootType::Table) {
@@ -137,12 +129,6 @@ impl TablePlan {
             has_cbv[usize::from(group.slot)] = group.has_cbv;
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
-            group.ready_at_making = group.indexed.is_empty()
-                && !group.has_uav
-                && group.non_cbv_entries.iter().all(|u| {
-                    u.table_offset_dwords % 8 == 0
-                        && group.entry(u.table_offset_dwords / 8).is_some_and(|first| first.kind == u.kind)
-                });
         }
         let direct = used
             .iter()
@@ -802,14 +788,6 @@ impl Drop for State {
 }
 
 impl State {
-    /// The fresh tables of the list that are ready for some reader at the
-    /// list's epoch `epoch`, and of those how many readers each is ready for
-    /// (tests).
-    #[cfg(test)]
-    pub(crate) fn tables_ready_at(&self, epoch: u64) -> Vec<u8> {
-        self.fresh_tables.values().filter(|t| t.epoch == epoch && t.ready_len > 0).map(|t| t.ready_len).collect()
-    }
-
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -4947,13 +4925,6 @@ impl State {
             // records as they are then (KaynVI 45f70fb0, a 0xc0000005 after
             // this warning; VICTORY_FORGET_VIEWLESS=0 keeps it).
             let mut forget = false;
-            // Ready for this reader once made ([`ready_at_making`]): whether
-            // the entries read the depth target it only tests, as a walk notes.
-            let mark = ready_once() && selected.is_empty() && group.ready_at_making && ready_at_making();
-            let depth_before = TESTED_DEPTH.get();
-            if mark {
-                TESTED_DEPTH.set((depth_before.0, false));
-            }
             part!(parts, MK_SLOTS);
             part_of!(let entry = MK_OTHER);
             // The whole range: a shader may index past the entries its
@@ -5144,16 +5115,6 @@ impl State {
             table_batch.finish_into(&mut self.kept_dynamic);
             if forget && crate::toggled!("VICTORY_FORGET_VIEWLESS") {
                 self.fresh_tables.remove(&key);
-            }
-            if mark {
-                let depth = TESTED_DEPTH.get().1;
-                TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
-                if !forget && let Some(known) = self.fresh_tables.get_mut(&key) {
-                    known.epoch = list.epoch();
-                    known.ready[0] = reader;
-                    known.ready_len = 1;
-                    known.ready_depth = u8::from(depth);
-                }
             }
             made.push((slot, first * 32));
             part!(parts, TG_NEW);
@@ -6123,17 +6084,6 @@ fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
 }
 
-/// Whether a table made anew is ready for the reader that made it, as a
-/// walk of it would leave it (`VICTORY_READY_AT_MAKING`, on; `0`: its first
-/// reuse walks it, as before). The making goes through every entry a walk
-/// goes through and makes it readable for that reader
-/// ([`TableGroup::ready_at_making`]): 5,300 walks a frame at the pool of the
-/// boat save were this reader's first reuse of a table it had just made
-/// (issue #148).
-fn ready_at_making() -> bool {
-    crate::toggled!("VICTORY_READY_AT_MAKING")
-}
-
 /// A hash of records' words: 64 bits, two multiplications a record. (The
 /// standard library's took 3 % of the recording threads' time.)
 #[derive(Default)]
@@ -6513,44 +6463,6 @@ mod tests {
             assert_eq!(group.snapshot_slots(count).collect::<Vec<_>>(), expected);
         }
         assert_eq!(group.entry(64), Some(&used[0]));
-    }
-
-    /// A table is ready for the reader that made it only where the making
-    /// goes through every entry a walk of it goes through, as that walk
-    /// would (`VICTORY_READY_AT_MAKING`): not with an unordered view or an
-    /// indexed entry (the walk is not the ready-once one), nor with an
-    /// entry off a descriptor's start or a second declaration of another
-    /// kind on a descriptor (the making reads each descriptor once, as its
-    /// first declaration says).
-    #[test]
-    fn a_table_is_ready_at_its_making_only_where_the_making_walks_it_whole() {
-        use super::{ResourceType, RootIndexedView, RootType, TablePlan, UsedResource};
-        let entry = |kind, offset| UsedResource {
-            kind,
-            slot: 3,
-            root: RootType::Table,
-            table_offset_dwords: offset,
-            lower_bound: 0,
-            stride: 0,
-            dwords: 8,
-            user_data: 0,
-        };
-        let ready = |used: &[UsedResource], indexed: &[RootIndexedView]| TablePlan::new(used, indexed).groups[0].ready_at_making;
-        let (cbv, srv) = (entry(ResourceType::Cbv, 0), entry(ResourceType::Srv, 8));
-        assert!(ready(&[cbv, srv, entry(ResourceType::Srv, 24)], &[]), "constant buffer and shader views");
-        assert!(ready(&[cbv], &[]), "a constant buffer alone");
-        assert!(ready(&[cbv, srv, srv], &[]), "the same view declared twice");
-        assert!(!ready(&[cbv, srv, entry(ResourceType::Uav, 16)], &[]), "an unordered view");
-        assert!(!ready(&[cbv, entry(ResourceType::Srv, 4)], &[]), "an entry off a descriptor's start");
-        assert!(!ready(&[cbv, entry(ResourceType::Srv, 0)], &[]), "a shader view on the constant buffer's descriptor");
-        let indexed = RootIndexedView {
-            table_slot: 3,
-            constant_slot: 0,
-            constant_dword: 0,
-            byte_offset: 0,
-            shift: 5,
-        };
-        assert!(!ready(&[cbv, srv], &[indexed]), "an indexed entry");
     }
 
     #[test]
