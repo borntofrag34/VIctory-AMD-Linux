@@ -9147,6 +9147,24 @@ pub(crate) fn with_listed_view_by_words<R>(recording: u64, words: [u32; 3], f: i
     })
 }
 
+/// As [`with_listed_view_by_words`], with the entry's index and what is
+/// known of it in `recording` (for a walk that leaves an entry made readable
+/// at this epoch already, as a making does: `crate::draw::State::tables`).
+pub(crate) fn with_listed_by_words<R>(recording: u64, words: [u32; 3], f: impl FnOnce(u32, Listed, &View) -> R) -> Option<R> {
+    if recording == 0 || words[0] != super::VIEW_TAG {
+        return None;
+    }
+    let key = list_view_key(words);
+    LIST_VIEWS.with(|views| {
+        let views = views.borrow();
+        let views = views.as_ref().filter(|v| v.recording == recording)?;
+        let (fk, fi) = views.fast[ListViews::fast_slot(key)];
+        let idx = if fi != u32::MAX && fk == key { fi } else { *views.index.get(&key)? };
+        let entry = views.entries.get(idx as usize)?;
+        (entry.recording == recording).then(|| f(idx, entry.listed, &entry.view))
+    })
+}
+
 /// Notes what is known of entry `entry_idx` in `recording` (O(1) direct index).
 pub(crate) fn note_listed_at(recording: u64, entry_idx: u32, listed: Listed) {
     LIST_VIEWS.with(|views| {

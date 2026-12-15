@@ -1329,7 +1329,11 @@ pub(crate) mod part {
     pub(crate) const MK_READABLE: usize = 26;
     pub(crate) const MK_OTHER: usize = 27;
     pub(crate) const MK_TITLE: usize = 28;
-    pub(super) const COUNT: usize = 29;
+    pub(crate) const WK_LOOKUP: usize = 29;
+    pub(crate) const WK_READABLE: usize = 30;
+    pub(crate) const WK_SKIPPED: usize = 31;
+    pub(crate) const WK_END: usize = 32;
+    pub(super) const COUNT: usize = 33;
     pub(super) const NAMES: [&str; COUNT] = [
         "pipeline lookup and checks",
         "copies of the arguments and count found (find_any), signature",
@@ -1360,6 +1364,10 @@ pub(crate) mod part {
         "made readable (readable: states, refreshes named)",
         "the rest of an entry (records read, empty entries, mirrors)",
         "the title's slot of a cached entry (tabled, mirrored, noted)",
+        "a walk: an entry's view found (list's cache, or the record read)",
+        "a walk: an entry made readable (readable)",
+        "a walk: an entry left, ready at this epoch already",
+        "a walk: after its entries (indexed entries, readers noted)",
     ];
 }
 
@@ -1880,6 +1888,7 @@ fn parts_lines(frames: f64) {
         ("binds", part::BIND_SETUP..=part::BIND_END),
         ("descriptor tables", part::TABLES_SETUP..=part::TABLES_GROUPS),
         ("fresh groups", part::TG_KEY..=part::TG_NEW),
+        ("walks", part::WK_LOOKUP..=part::WK_END),
     ] {
         let first = *range.start();
         if all.iter().all(|k| k[first][0] == 0.0) {

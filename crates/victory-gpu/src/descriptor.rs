@@ -2255,6 +2255,83 @@ mod tests {
         }
     }
 
+    /// A walk of a known table leaves what a making or a walk of the same
+    /// recording made readable at this epoch already, and notes what it made
+    /// readable itself (`VICTORY_WALK_ENTRY_READY`): a table made by one
+    /// plan and walked by another at the same epoch moves nothing; once the
+    /// epoch moved, a walk makes the entry readable again and notes it at the
+    /// new epoch (with the switch at 0 the walk notes nothing: the test fails).
+    #[cfg(windows)]
+    #[test]
+    fn a_walk_leaves_what_the_making_made_readable_at_this_epoch() {
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let list = device.new_list().expect("a host list");
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 4,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let none = Placement { address: 0, size: 0 };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, none, &mut h), S_OK);
+        let title = heap(h);
+        let (s0, s1) = (title.handle(0).unwrap(), title.handle(1).unwrap());
+        // A constant buffer view in the first slot and a raw view of a
+        // placed buffer in the second, over memory the host copies.
+        let memory = [0u64; 64];
+        let address = memory.as_ptr() as u64;
+        let key = memory.as_ptr() as usize;
+        crate::shadow::register(key, address, 512);
+        create_cbv(std::ptr::null(), &[address as u32, (address >> 32) as u32, 256, 0], s0);
+        let resource = [1, 0, 0, 0, 512, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        let mut words = [0u32; 16];
+        words[..10].copy_from_slice(&[10, 1, 5768, 0, 0, 0, 64, 0, 0, 0]);
+        (words[10], words[11]) = (address as u32, (address >> 32) as u32);
+        create_placed_srv(std::ptr::null(), &resource, &words, s1);
+        // SAFETY: a descriptor slot of the heap.
+        let record = unsafe { (s1 as *const [u32; 3]).read_unaligned() };
+        let entry = |kind, offset| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: offset,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 1,
+        };
+        // Four stages' plans reading the same table the same way: four readers.
+        let plans: Vec<_> = (0..4)
+            .map(|_| crate::draw::TablePlan::new(&[entry(ResourceType::Cbv, 0), entry(ResourceType::Srv, 8)], &[]))
+            .collect();
+        let mut state = crate::draw::State::default();
+        state.set_heaps(&[h]);
+        state.set_table(true, 1, s0);
+        let made = state.tables(&list, &plans[0], &[], true);
+        assert!(made.iter().all(|&(_, at)| at != u32::MAX), "the table found dynamic slots");
+        let epoch = list.epoch();
+        assert_eq!(state.listed_ready(record), Some((epoch, 0, false)), "made readable at its making");
+        // Another plan at the same epoch: the same table, and nothing moves.
+        assert_eq!(&state.tables(&list, &plans[1], &[], true)[..], &made[..], "the same table");
+        assert_eq!(list.epoch(), epoch, "nothing moved by the walk");
+        assert_eq!(state.listed_ready(record), Some((epoch, 0, false)), "still ready at that epoch");
+        // Something changed in the list: a walk makes the entry readable
+        // again, and notes it.
+        list.changed_something();
+        let moved = list.epoch();
+        assert_eq!(&state.tables(&list, &plans[2], &[], true)[..], &made[..], "the same table");
+        assert_eq!(state.listed_ready(record), Some((moved, 0, false)), "noted ready at the new epoch by the walk");
+        assert_eq!(&state.tables(&list, &plans[3], &[], true)[..], &made[..], "the same table");
+        assert_eq!(list.epoch(), moved, "nothing moved by the next walk");
+        drop(state);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        crate::shadow::unregister(key, address);
+    }
+
     #[test]
     fn heaps_hold_count_descriptors_from_their_start() {
         let null = std::ptr::null();
