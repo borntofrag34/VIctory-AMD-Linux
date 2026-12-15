@@ -5459,3 +5459,13 @@ Two diagnostics that split the list form's loss. Both are off and change nothing
   card's caches; the clean-up joins the reads of word 0, so a program pays the chain once. `VICTORY_LISTS_PROBE=2`
   reads word `index & 63` instead, a word of each entry's own, as many reads as the list form. Both are in the shader
   cache's key.
+
+Measured (2026-12-15, card marks, boat save, ray tracing on, one run a side; two off runs of the same tree differed by
+0.00 and 0.02 ms), marked card time a frame against off at the café and the interview: the signature alone +0.04 and
++0.05 ms (`pba1-sig`), probe 1 +0.24 and +0.24 (`pba1-probe`), probe 2 +0.34 and +0.41 (`pbb1-probe2`), the list form
++1.04 and +0.95 (`pbb1-on`). The signature and its bind cost nothing. The dependent reads themselves, as many as the
+list form makes but on words that stay put, cost a third to two fifths of the loss. The rest, about 0.55 to 0.7 ms, comes
+with the words being written anew at every bind: the same reads cost that much more when each dispatch reads words no
+earlier dispatch read. The 26.3.1 RADV invalidates the card's L2 at every barrier after shader writes to a buffer
+(`radv_src_access_flush`: no image, so never coherent), so a fresh word likely comes from memory each time. That is a
+likely reason, not checked.
