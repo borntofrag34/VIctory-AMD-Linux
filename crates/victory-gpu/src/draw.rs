@@ -4936,9 +4936,15 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
+            #[cfg(feature = "diagnostics")]
+            let at = crate::copystat::sub_since(crate::copystat::finer::SLOTS_TAKEN, &parts, 0);
             self.fresh_tables.insert(key, FreshTable::new(first, part));
             #[cfg(feature = "diagnostics")]
+            let at = crate::copystat::sub_since(crate::copystat::finer::SLOTS_NOTED, &parts, at);
+            #[cfg(feature = "diagnostics")]
             crate::copystat::table_made(key.0 ^ (u64::from(key.1) << 52) ^ key.2.rotate_left(29), group.has_cbv);
+            #[cfg(feature = "diagnostics")]
+            let at = crate::copystat::sub_since(crate::copystat::finer::SLOTS_COUNTED, &parts, at);
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
@@ -4958,6 +4964,8 @@ impl State {
                     }
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            let at = crate::copystat::sub_since(crate::copystat::finer::SLOTS_TITLE, &parts, at);
             let list_views = crate::descriptor::host::list_views();
             let dynamic_view_fast = crate::toggled!("VICTORY_DYNAMIC_VIEW_FAST");
             if self.recording == 0 {
@@ -4975,6 +4983,8 @@ impl State {
             // records as they are then (KaynVI 45f70fb0, a 0xc0000005 after
             // this warning; VICTORY_FORGET_VIEWLESS=0 keeps it).
             let mut forget = false;
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::sub_since(crate::copystat::finer::SLOTS_BEGIN, &parts, at);
             part!(parts, MK_SLOTS);
             part_of!(let entry = MK_OTHER);
             // The whole range: a shader may index past the entries its
@@ -5013,6 +5023,8 @@ impl State {
                                     host.dynamic_word(index, Some(v));
                                 });
                             }
+                            #[cfg(feature = "diagnostics")]
+                            crate::copystat::sub_since(crate::copystat::finer::WRITE_CACHED, &parts, 0);
                             part!(parts, MK_DESCRIPTORS);
                             let kind = used
                                 .map(|u| u.kind)
@@ -5041,57 +5053,47 @@ impl State {
                             }
                             part!(parts, MK_READABLE);
                             #[cfg(feature = "diagnostics")]
-                            let mut title_class = crate::copystat::title::CACHED_NONE;
+                            let mut class = crate::copystat::finer::CACHED_NONE;
                             if let Some(title) = title_first
                                 && listed.texture
                                 && listed.tabled != Some((title + k, kind.is_some()))
                             {
                                 listed.tabled = Some((title + k, kind.is_some()));
                                 #[cfg(feature = "diagnostics")]
-                                let before_tabled = parts.since();
+                                let at = parts.since();
                                 host.texture_slot_tabled(title + k, kind.is_some());
                                 #[cfg(feature = "diagnostics")]
-                                crate::copystat::title_class(
-                                    crate::copystat::title::CACHED_FIRST_TABLED,
-                                    parts.since().saturating_sub(before_tabled),
-                                    recording,
-                                    0,
-                                    false,
-                                    [0; 3],
-                                );
+                                let at = crate::copystat::sub_since(crate::copystat::finer::TABLED_ALONE, &parts, at);
                                 if kind.is_some() {
                                     #[cfg(feature = "diagnostics")]
-                                    let (before_mirror, shown) = (parts.since(), host.shows_record(title + k, handle));
+                                    let shown = host.shows_record(title + k, handle);
                                     host.mirror_after(list, title + k, handle);
                                     #[cfg(feature = "diagnostics")]
-                                    crate::copystat::title_class(
-                                        if shown { crate::copystat::title::MIRROR_SHOWN } else { crate::copystat::title::MIRROR_MADE },
-                                        parts.since().saturating_sub(before_mirror),
-                                        recording,
-                                        0,
-                                        false,
-                                        [0; 3],
+                                    crate::copystat::sub_since(
+                                        if shown { crate::copystat::finer::MIRROR_SHOWN } else { crate::copystat::finer::MIRROR_MADE },
+                                        &parts,
+                                        at,
                                     );
                                 }
                                 #[cfg(feature = "diagnostics")]
                                 {
-                                    title_class = crate::copystat::title::CACHED_FIRST;
+                                    class = crate::copystat::finer::CACHED_TABLED;
                                 }
                             } else if title_first.is_some() && listed.texture {
                                 #[cfg(feature = "diagnostics")]
                                 {
-                                    title_class = crate::copystat::title::CACHED_KNOWN;
+                                    class = crate::copystat::finer::CACHED_KNOWN;
                                 }
                             }
                             if was != (listed.ready, listed.tabled) {
                                 crate::descriptor::host::note_listed_at(recording, entry_idx, listed);
                                 #[cfg(feature = "diagnostics")]
-                                if title_class != crate::copystat::title::CACHED_FIRST {
-                                    title_class = crate::copystat::title::CACHED_NOTED;
+                                if class != crate::copystat::finer::CACHED_TABLED {
+                                    class = crate::copystat::finer::CACHED_NOTED;
                                 }
                             }
                             #[cfg(feature = "diagnostics")]
-                            crate::copystat::title_class(title_class, parts.since(), recording, title_first.unwrap_or(0) + k, kind.is_some(), words);
+                            crate::copystat::sub_since(class, &parts, 0);
                             part!(parts, MK_TITLE);
                             continue;
                         }
@@ -5166,6 +5168,8 @@ impl State {
                             Some(shown) => host.make_at(index, &shown),
                             None => host.make_at(index, &view),
                         }
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::sub_since(crate::copystat::finer::WRITE_MADE, &parts, 0);
                         part!(parts, MK_DESCRIPTORS);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
@@ -5181,7 +5185,7 @@ impl State {
                         // place as the texture pass would have made it,
                         // for a shader that picks it by index all the same.
                         #[cfg(feature = "diagnostics")]
-                        let mut title_class = crate::copystat::title::MADE_NONE;
+                        let mut class = crate::copystat::finer::MADE_NONE;
                         if let Some(title) = title_first
                             && crate::descriptor::host::is_texture_view(&view)
                         {
@@ -5191,11 +5195,11 @@ impl State {
                             }
                             #[cfg(feature = "diagnostics")]
                             {
-                                title_class = crate::copystat::title::MADE_FIRST;
+                                class = crate::copystat::finer::MADE_TABLED;
                             }
                         }
                         #[cfg(feature = "diagnostics")]
-                        crate::copystat::title_class(title_class, parts.since(), recording, title_first.unwrap_or(0) + k, kind.is_some(), words);
+                        crate::copystat::sub_since(class, &parts, 0);
                         part!(parts, MK_TITLE);
                     }
                     None => {
@@ -5210,10 +5214,14 @@ impl State {
             }
             part_of!(parts, entry);
             table_batch.finish_into(&mut self.kept_dynamic);
+            #[cfg(feature = "diagnostics")]
+            let at = crate::copystat::sub_since(crate::copystat::finer::END_FLUSH, &parts, 0);
             if forget && crate::toggled!("VICTORY_FORGET_VIEWLESS") {
                 self.fresh_tables.remove(&key);
             }
             made.push((slot, first * 32));
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::sub_since(crate::copystat::finer::END_REST, &parts, at);
             part!(parts, TG_NEW);
         }
         part!(parts, TABLES_GROUPS);

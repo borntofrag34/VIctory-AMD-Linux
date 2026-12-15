@@ -5034,7 +5034,9 @@ impl HostHeap {
 
     /// Whether title slot `index` shows the view of the record at `handle`
     /// already, as [`HostHeap::mirror`]'s quick path finds it
-    /// (`VICTORY_QUICK_MIRROR`): nothing to make there again.
+    /// (`VICTORY_QUICK_MIRROR`): nothing to make there again. (Diagnostics:
+    /// the mirror counted by path, issue #148.)
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn shows_record(&self, index: u32, handle: u64) -> bool {
         if index >= self.count || !quick_mirror() {
             return false;
@@ -8980,6 +8982,8 @@ fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
         });
         fill_ranges(step, copies.iter().map(|c| c.0), &mut to_starts, &mut to_sizes);
         fill_ranges(step, copies.iter().map(|c| c.1), &mut from_starts, &mut from_sizes);
+        #[cfg(feature = "diagnostics")]
+        let started = crate::clock::Instant::now();
         // SAFETY: slots of our view heaps and non-shader-visible CPU descriptor heaps;
         // equal total descriptor count on both sides.
         unsafe {
@@ -8993,6 +8997,8 @@ fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             );
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::sub(crate::copystat::finer::END_COPY, copies.len() as u64, started.elapsed().as_nanos() as u64);
     }
     if !retired.is_empty() {
         crate::host::retire_resources(retired.drain(..));

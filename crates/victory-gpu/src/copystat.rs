@@ -1416,11 +1416,8 @@ struct Local {
     listed: [[u64; 3]; listed::COUNT],
     /// [`listed_switch`]: per way, switches, entries held then.
     switches: [[u64; 2]; listed::SWITCHES],
-    /// [`title_class`]: per class of the title's slot part, entries and ns.
-    title: [[u64; 2]; title::COUNT],
-    /// [`title_class`]: (recording, title slot, read, record words) last seen,
-    /// direct-mapped: what comes again in the same list.
-    title_seen: [(u64, u32, u32, u32); title::SLOTS],
+    /// [`sub`]: per finer part of a table's making, entries and ns.
+    sub: [[u64; 2]; finer::COUNT],
 }
 
 impl Local {
@@ -1466,7 +1463,7 @@ impl Local {
                 }
             }
         }
-        for (all, own) in TITLE.iter().zip(&mut self.title) {
+        for (all, own) in FINER.iter().zip(&mut self.sub) {
             for (all, own) in all.iter().zip(own.iter_mut()) {
                 if *own != 0 {
                     all.fetch_add(std::mem::take(own), Relaxed);
@@ -1497,8 +1494,7 @@ fn with_local(f: impl FnOnce(&mut Local)) {
                 args: false,
                 listed: [[0; 3]; listed::COUNT],
                 switches: [[0; 2]; listed::SWITCHES],
-                title: [[0; 2]; title::COUNT],
-                title_seen: [(0, 0, 0, 0); title::SLOTS],
+                sub: [[0; 2]; finer::COUNT],
             })
         });
         f(l);
@@ -1750,95 +1746,111 @@ pub(crate) mod listed {
     ];
 }
 
-/// The classes of the part "the title's slot of a cached entry" of a table's
-/// making (issue #148, `VICTORY_CALL_KINDS=1`): what an entry did there, and
-/// whether the same title slot with the same view and the same read came in
-/// the same list already (a table of other words over the same slots, or the
-/// same slots made again).
-pub(crate) mod title {
+/// Finer parts of a table's making (issue #148, `VICTORY_CALL_KINDS=1`):
+/// what an entry did in the part "the title's slot of a cached entry", and
+/// the parts "slots taken", "descriptors written" and "after its entries"
+/// cut finer. (Names without ':' or ';': the line's separators.)
+pub(crate) mod finer {
     /// A cached entry: no title slot, or not a texture view.
     pub(crate) const CACHED_NONE: u8 = 0;
     /// A cached entry, noted already for this slot and read: only checked.
     pub(crate) const CACHED_KNOWN: u8 = 1;
     /// A cached entry whose ready mark only changed: noted.
     pub(crate) const CACHED_NOTED: u8 = 2;
-    /// A cached entry tabled and mirrored, first time in this list.
-    pub(crate) const CACHED_FIRST: u8 = 3;
-    /// A cached entry tabled and mirrored, the same slot, view and read again in this list.
-    pub(crate) const CACHED_AGAIN: u8 = 4;
-    /// An entry made: a texture view tabled and mirrored, first time in this list.
-    pub(crate) const MADE_FIRST: u8 = 5;
-    /// An entry made: the same slot, view and read again in this list.
-    pub(crate) const MADE_AGAIN: u8 = 6;
+    /// A cached entry tabled and mirrored.
+    pub(crate) const CACHED_TABLED: u8 = 3;
+    /// An entry made: a texture view tabled and mirrored.
+    pub(crate) const MADE_TABLED: u8 = 4;
     /// An entry made: no title slot, or not a texture view.
-    pub(crate) const MADE_NONE: u8 = 7;
-    /// Of [`CACHED_FIRST`]: the time of `texture_slot_tabled` alone.
-    pub(crate) const CACHED_FIRST_TABLED: u8 = 8;
-    /// Of [`CACHED_FIRST`] read: the mirror found the slot showing the record already.
-    pub(crate) const MIRROR_SHOWN: u8 = 9;
-    /// Of [`CACHED_FIRST`] read: the mirror made the slot (another view, or none).
-    pub(crate) const MIRROR_MADE: u8 = 10;
-    pub(crate) const COUNT: usize = 11;
-    pub(super) const SLOTS: usize = 1024;
+    pub(crate) const MADE_NONE: u8 = 5;
+    /// Of [`CACHED_TABLED`]: the time of `texture_slot_tabled` alone.
+    pub(crate) const TABLED_ALONE: u8 = 6;
+    /// Of [`CACHED_TABLED`] read: the mirror found the slot showing the record already.
+    pub(crate) const MIRROR_SHOWN: u8 = 7;
+    /// Of [`CACHED_TABLED`] read: the mirror made the slot (another view, or none).
+    pub(crate) const MIRROR_MADE: u8 = 8;
+    /// Slots: the known table not found, the dynamic slots taken.
+    pub(crate) const SLOTS_TAKEN: u8 = 9;
+    /// Slots: the table noted in `fresh_tables`.
+    pub(crate) const SLOTS_NOTED: u8 = 10;
+    /// Slots: the diagnostics count of tables made (`table_made`).
+    pub(crate) const SLOTS_COUNTED: u8 = 11;
+    /// Slots: the title's slots marked a table's (`slot_tabled_range`).
+    pub(crate) const SLOTS_TITLE: u8 = 12;
+    /// Slots: switches, the recording, `copies_begin`.
+    pub(crate) const SLOTS_BEGIN: u8 = 13;
+    /// Writes: a cached entry's word.
+    pub(crate) const WRITE_CACHED: u8 = 14;
+    /// Writes: a made entry's word and view.
+    pub(crate) const WRITE_MADE: u8 = 15;
+    /// After the entries: `finish_into` (`copies_flush`).
+    pub(crate) const END_FLUSH: u8 = 16;
+    /// Of [`END_FLUSH`]: `CopyDescriptors` (entries: the descriptors copied).
+    pub(crate) const END_COPY: u8 = 17;
+    /// After the entries: the rest (`forget`, `made`).
+    pub(crate) const END_REST: u8 = 18;
+    pub(crate) const COUNT: usize = 19;
     pub(super) const NAMES: [&str; COUNT] = [
-        "cached, nothing (not a texture or no title slot)",
-        "cached, its slot noted already (checked only)",
-        "cached, only its ready mark noted",
-        "cached, tabled and mirrored, first in the list",
-        "cached, tabled and mirrored, again in the list",
-        "made, tabled and mirrored, first in the list",
-        "made, tabled and mirrored, again in the list",
-        "made, nothing (not a texture or no title slot)",
-        "of cached first: texture_slot_tabled alone",
-        "of cached first read: mirror, the slot shows the record already",
-        "of cached first read: mirror, the slot made again",
+        "title, cached, nothing (not a texture or no title slot)",
+        "title, cached, its slot noted already (checked only)",
+        "title, cached, only its ready mark noted",
+        "title, cached, tabled and mirrored",
+        "title, made, tabled and mirrored",
+        "title, made, nothing (not a texture or no title slot)",
+        "title, of cached tabled, texture_slot_tabled alone",
+        "title, of cached tabled read, mirror, the slot shows the record already",
+        "title, of cached tabled read, mirror, the slot made again",
+        "slots, known table not found, dynamic slots taken",
+        "slots, noted in fresh_tables",
+        "slots, diagnostics count table_made",
+        "slots, title slots marked (slot_tabled_range)",
+        "slots, switches, recording, copies_begin",
+        "writes, a cached entry's word",
+        "writes, a made entry's word and view",
+        "end, finish_into (copies_flush)",
+        "end, of it CopyDescriptors (descriptors)",
+        "end, the rest (forget, made)",
     ];
 }
 
-/// [`title::NAMES`]: entries, ns.
-static TITLE: [[AtomicU64; 2]; title::COUNT] = [const { [const { AtomicU64::new(0) }; 2] }; title::COUNT];
+/// [`finer::NAMES`]: entries, ns.
+static FINER: [[AtomicU64; 2]; finer::COUNT] = [const { [const { AtomicU64::new(0) }; 2] }; finer::COUNT];
 
-/// An entry's title part took `class` ([`title`]) and `ns` (from the part's
-/// start, without this count). For the tabled classes, `again` is worked out
-/// here from (recording, slot, read, record words).
+/// `n` entries of finer part `class` ([`finer`]) took `ns`.
 #[inline]
-pub(crate) fn title_class(class: u8, ns: u64, recording: u64, slot: u32, read: bool, words: [u32; 3]) {
+pub(crate) fn sub(class: u8, n: u64, ns: u64) {
     if !kinds_on() {
         return;
     }
     with_local(|l| {
-        let class = match class {
-            title::CACHED_FIRST | title::MADE_FIRST => {
-                let key = (recording, slot, u32::from(read), words[1] ^ words[2].rotate_left(16));
-                let at = (slot as usize ^ (recording as usize).wrapping_mul(0x9e37_79b9)) % title::SLOTS;
-                if l.title_seen[at] == key {
-                    if class == title::CACHED_FIRST { title::CACHED_AGAIN } else { title::MADE_AGAIN }
-                } else {
-                    l.title_seen[at] = key;
-                    class
-                }
-            }
-            other => other,
-        };
-        let c = &mut l.title[usize::from(class).min(title::COUNT - 1)];
-        c[0] += 1;
+        let c = &mut l.sub[usize::from(class).min(finer::COUNT - 1)];
+        c[0] += n;
         c[1] += ns;
     });
 }
 
-/// The line of [`TITLE`], per frame.
-fn title_line(frames: f64) {
-    let n = TITLE.each_ref().map(|c| c.each_ref().map(|v| v.swap(0, Relaxed) as f64));
+/// [`sub`] of one entry, timed from `at` (ns of `parts` since its last mark)
+/// to now; returns now.
+#[inline]
+pub(crate) fn sub_since(class: u8, parts: &Parts, at: u64) -> u64 {
+    let now = parts.since();
+    sub(class, 1, now.saturating_sub(at));
+    now
+}
+
+/// The line of [`FINER`], per frame.
+fn finer_line(frames: f64) {
+    let n = FINER.each_ref().map(|c| c.each_ref().map(|v| v.swap(0, Relaxed) as f64));
     if n.iter().all(|c| c[0] == 0.0) {
         return;
     }
-    let by: Vec<String> = title::NAMES
+    let by: Vec<String> = finer::NAMES
         .iter()
         .zip(&n)
         .map(|(name, c)| format!("{name}: {:.0} ({:.2} ms, {:.0} ns each)", c[0] / frames, c[1] / 1e6 / frames, c[1] / c[0].max(1.0)))
         .collect();
     tracing::info!(
-        "title slots of tables made anew per frame (VICTORY_CALL_KINDS, all threads, entries): {}",
+        "tables made anew by finer part per frame (VICTORY_CALL_KINDS, all threads, entries): {}",
         by.join("; ")
     );
 }
@@ -2256,7 +2268,7 @@ pub(crate) fn log(frames: f64) {
     kinds_line(frames);
     parts_lines(frames);
     listed_line(frames);
-    title_line(frames);
+    finer_line(frames);
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
