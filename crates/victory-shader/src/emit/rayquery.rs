@@ -23,8 +23,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use super::super::bitcode::Module;
 use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
-use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
+use super::{Bin, Cast, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
 use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
@@ -6865,6 +6866,96 @@ fn only_feeds_loop(ir: &IrIndex<'_>, start: Value, loop_blocks: &HashSet<usize>)
 // DXIL `RayQuery` Emission inside `Lower`
 // ---------------------------------------------------------------------------
 
+/// The farthest from 0 a coordinate of a traced ray's origin or direction may lie (issue #166
+/// point 2, as ka1qux/clancy-larp 34c733f0 has it): no infinity and no NaN is within it.
+const RAY_REACH: f32 = 1e10;
+/// A direction with no coordinate farther than this from 0 goes nowhere.
+const RAY_STILL: f32 = 1e-20;
+
+/// `tmin` when it is a constant a host query may be given as it is: `+0` or above (not `-0`,
+/// not a NaN). Most sites: [`TMin::Zero`].
+fn tmin_in_rule(m: &Module, tmin: V) -> Option<f32> {
+    m.float_k(tmin).filter(|k| *k >= 0.0 && k.is_sign_positive())
+}
+
+/// The chain of the trace's guard, in block `c`: an `i32` that is 1 when the ray may be given
+/// to a host query and 0 when its lane must miss, and the t min to give it.
+fn ray_ok(m: &mut Module, c: usize, origin: [V; 3], dir: [V; 3], tmin: V, tmax: V) -> (V, V) {
+    let one = m.i32(1);
+    let zero = m.i32(0);
+    let mut ok = one;
+    // No NaN in t min or t max, and t min not past t max. The compare is ordered (false for a
+    // NaN) and reads the two as they came: it is what sees a NaN t min, whatever is made of
+    // t min below.
+    let ordered = m.cmp(c, pred::OGE, tmax, tmin);
+    ok = m.select(c, ordered, ok, zero);
+    // Issue #166 point 1 (after larp #3586 and #4550; `VICTORY_HWRT_TMIN_CLAMP=0`: not done).
+    // A host query wants 0 <= t min <= t max: D3D12 leaves a negative t min undefined and
+    // Vulkan forbids it, as it does a negative t max. Done on the bits and not with float
+    // compares: those may take a subnormal for 0 (RADV's do), and a compiler may make a float
+    // maximum of a compare and a select, which can give `-0` back.
+    let tmin = if super::super::hw_rt_tmin_clamp() {
+        let i32t = m.int(32);
+        let (lo_bits, lo) = if let Some(k) = tmin_in_rule(m, tmin) {
+            // The fast path: nothing to clamp, the constant goes as it is.
+            (m.i32(k.to_bits()), tmin)
+        } else {
+            // Read as an unsigned integer, +0 up to +infinity is 0 up to infinity's bits; a
+            // negative t min, `-0` and every NaN lie above and become `+0`. (The NaN's lane
+            // misses all the same: the ordered compare above refused it.)
+            let bits = m.cast(c, Cast::Bitcast, tmin, i32t);
+            let inf = m.i32(f32::INFINITY.to_bits());
+            let from_zero = m.cmp(c, pred::IULE, bits, inf);
+            let lo_bits = m.select(c, from_zero, bits, zero);
+            let f32t = m.float();
+            (lo_bits, m.cast(c, Cast::Bitcast, lo_bits, f32t))
+        };
+        // The order once more, AFTER the clamp: a ray from -5 to -1 passed the compare above
+        // and must not be traced from 0 to -1. Read as signed integers, the bits of `+0` and
+        // above order as their floats do, and a negative t max lies below them all: refused,
+        // but for `-0`, the same end as `+0`.
+        let hi_bits = m.cast(c, Cast::Bitcast, tmax, i32t);
+        let neg_zero = m.i32((-0.0f32).to_bits());
+        let hi_is_neg_zero = m.cmp(c, pred::EQ, hi_bits, neg_zero);
+        let hi_key = m.select(c, hi_is_neg_zero, zero, hi_bits);
+        let in_order = m.cmp(c, pred::SLE, lo_bits, hi_key);
+        ok = m.select(c, in_order, ok, zero);
+        lo
+    } else {
+        tmin
+    };
+    if super::super::hw_rt_ray_finite() {
+        // Issue #166 point 2 (after ka1qux/clancy-larp 34c733f0; `VICTORY_HWRT_RAY_FINITE=0`:
+        // the `else` below, as before). Every coordinate of the origin and of the direction
+        // inside ±`RAY_REACH`: both compares are ordered, so a NaN fails them as an infinity
+        // does.
+        let (reach, back) = (m.f32(RAY_REACH.to_bits()), m.f32((-RAY_REACH).to_bits()));
+        for x in origin.into_iter().chain(dir) {
+            let under = m.cmp(c, pred::OLT, x, reach);
+            ok = m.select(c, under, ok, zero);
+            let over = m.cmp(c, pred::OGT, x, back);
+            ok = m.select(c, over, ok, zero);
+        }
+        // And a direction that goes somewhere: one coordinate at least past `RAY_STILL`, to
+        // either side (a ray that goes nowhere divides by zero at every box).
+        let (still, still_back) = (m.f32(RAY_STILL.to_bits()), m.f32((-RAY_STILL).to_bits()));
+        let mut goes = zero;
+        for x in dir {
+            let forth = m.cmp(c, pred::OGT, x, still);
+            goes = m.select(c, forth, one, goes);
+            let backwards = m.cmp(c, pred::OLT, x, still_back);
+            goes = m.select(c, backwards, one, goes);
+        }
+        ok = m.bin(c, Bin::And, ok, goes);
+    } else {
+        for x in origin.into_iter().chain(dir) {
+            let number = m.cmp(c, pred::OGE, x, x);
+            ok = m.select(c, number, ok, zero);
+        }
+    }
+    (ok, tmin)
+}
+
 impl<'a> Lower<'a> {
     /// Emits DXIL `RayQuery` code for the lifted query whose header is `header_block`.
     pub(super) fn emit_ray_query(&mut self, header_block: usize) -> Result<(), Stop> {
@@ -6983,13 +7074,18 @@ impl<'a> Lower<'a> {
         let (instance_mask, origin, dir, tmin, tmax) = if super::super::hw_rt_ray_guard() {
             let one = self.s.m.i32(1);
             let zero = self.s.m.i32(0);
-            let mut ok = one;
-            let ordered = self.s.m.cmp(entry_blk, pred::OGE, tmax, tmin);
-            ok = self.s.m.select(entry_blk, ordered, ok, zero);
-            for x in origin.into_iter().chain(dir) {
-                let number = self.s.m.cmp(entry_blk, pred::OGE, x, x);
-                ok = self.s.m.select(entry_blk, number, ok, zero);
+            if why_enabled() {
+                let (clamp, finite) = (super::super::hw_rt_tmin_clamp(), super::super::hw_rt_ray_finite());
+                let from = match (clamp, tmin_in_rule(&self.s.m, tmin)) {
+                    (false, _) => "as it is",
+                    (true, Some(_)) => "a constant in the rule",
+                    (true, None) => "clamped",
+                };
+                let within = if finite { "finite and moving" } else { "numbers" };
+                eprintln!("  HWRT-RAY Q{qidx} at {offset:#x}: t min {from}, origin and direction {within}");
             }
+            // (issue #166: what the chain tests, and the t min it gives, are `ray_ok`'s)
+            let (ok, tmin) = ray_ok(&mut self.s.m, entry_blk, origin, dir, tmin, tmax);
             let valid = self.s.m.cmp(entry_blk, pred::EQ, ok, one);
             let f0 = self.s.m.f32(0.0f32.to_bits());
             let f1 = self.s.m.f32(1.0f32.to_bits());
@@ -7818,6 +7914,222 @@ mod tests {
         assert_eq!(obj_to_world_op(true), 186);
         assert_eq!(obj_to_world_op(false), 187);
         crate::emit::TEST_RQ_GETTERS.set(was);
+    }
+
+    /// The guard's fast path (issue #166 point 1) takes a constant t min that is `+0` or above,
+    /// given as a float or as the cast of its bits, and nothing else.
+    #[test]
+    fn a_constant_t_min_in_the_rule_is_told_from_the_others() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let (i32t, f32t) = (m.int(32), m.float());
+        for (bits, in_rule) in [
+            (0.0f32.to_bits(), true),
+            (0.25f32.to_bits(), true),
+            (1, true), // the least subnormal
+            (f32::INFINITY.to_bits(), true),
+            ((-0.0f32).to_bits(), false),
+            ((-1.0f32).to_bits(), false),
+            (0x8000_0001, false),
+            (f32::NAN.to_bits(), false),
+            (0xFFC0_0000, false),
+        ] {
+            let as_float = m.f32(bits);
+            assert_eq!(tmin_in_rule(&m, as_float).map(f32::to_bits), in_rule.then_some(bits), "{bits:#x}");
+            let as_bits = m.i32(bits);
+            let cast = m.cast(b, Cast::Bitcast, as_bits, f32t);
+            assert_eq!(tmin_in_rule(&m, cast).map(f32::to_bits), in_rule.then_some(bits), "cast {bits:#x}");
+        }
+        // (a value that is no constant)
+        let read = m.phi(b, i32t);
+        let value = m.cast(b, Cast::Bitcast, read, f32t);
+        assert_eq!(tmin_in_rule(&m, value), None);
+    }
+
+    /// What [`ray_ok`] must answer for a ray given as bits (t min, t max, origin, direction):
+    /// 1 or 0, and the bits of the t min to trace. `None` for the first where the answer is
+    /// the host's: with the clamp off the two ends are only compared as floats, and a host may
+    /// take a subnormal end for 0.
+    #[cfg(windows)]
+    fn ray_ok_wanted(clamp: bool, finite: bool, ray: [u32; 8]) -> (Option<u32>, u32) {
+        let f = ray.map(f32::from_bits);
+        let (tmin, tmax) = (f[0], f[1]);
+        let (ends, t) = if clamp {
+            let lo = if ray[0] <= f32::INFINITY.to_bits() { ray[0] } else { 0 };
+            let (lo_key, hi_key) = (lo as i32, if ray[1] == (-0.0f32).to_bits() { 0 } else { ray[1] as i32 });
+            (Some(!tmin.is_nan() && !tmax.is_nan() && lo_key <= hi_key), lo)
+        } else {
+            let flushed = |x: f32| if x.is_subnormal() { 0.0 } else { x };
+            let (exact, flush) = (tmax >= tmin, flushed(tmax) >= flushed(tmin));
+            ((exact == flush).then_some(exact), ray[0])
+        };
+        let (origin_and_dir, dir) = (&f[2..], &f[5..]);
+        let coords = if finite {
+            origin_and_dir.iter().all(|&x| x < RAY_REACH && x > -RAY_REACH)
+                && dir.iter().any(|&d| d > RAY_STILL || d < -RAY_STILL)
+        } else {
+            origin_and_dir.iter().all(|x| !x.is_nan())
+        };
+        (if coords { ends.map(u32::from) } else { Some(0) }, t)
+    }
+
+    /// A compute program that runs [`ray_ok`] on the eight dwords of its user data (t min,
+    /// t max, origin, direction; `tmin_k`: that constant for t min instead) and stores the
+    /// answer and the t min's bits in the raw buffer of view slot 0.
+    #[cfg(windows)]
+    fn ray_ok_program(tmin_k: Option<f32>) -> crate::emit::HostShader {
+        use crate::emit::bitcode::Attr;
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        s.user_data = 8;
+        let b = s.entry;
+        let user_data = s.user_data_handle();
+        let mut f = Vec::new();
+        for row in 0..2 {
+            let r = s.m.i32(row);
+            let loaded = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[user_data, r]);
+            for col in 0..4 {
+                let v = s.m.extract(b, loaded, col);
+                f.push(s.m.cast(b, Cast::Bitcast, v, s.t.f32));
+            }
+        }
+        let tmin = tmin_k.map_or(f[0], |k| s.m.f32(k.to_bits()));
+        let (ok, t) = ray_ok(&mut s.m, b, [f[2], f[3], f[4]], [f[5], f[6], f[7]], tmin, f[1]);
+        let t_bits = s.m.cast(b, Cast::Bitcast, t, s.t.i32);
+        let zero = s.m.i32(0);
+        let out = s.heap_handle(b, zero, false, false, (11 | 0x1000, 0));
+        let (undef, two, align) = (s.m.undef(s.t.i32), s.m.i8(3), s.m.i32(4));
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[out, zero, undef, ok, t_bits, undef, undef, two, align],
+        );
+        s.m.terminate(b, Term::Ret);
+        crate::emit::HostShader {
+            stage: HwStage::Cs,
+            dxil: s.finish(),
+            user_data: (0..8)
+                .map(|n| crate::emit::UserData { index: n, slot: 0, root: RootType::Constants, dword: n })
+                .collect(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            tlas_srvs: Vec::new(),
+        }
+    }
+
+    /// The guard's chain run on the card (issue #166), with each of its two parts on and off,
+    /// t min read or a constant: a t min below `+0` or `-0` traced from `+0`, the two ends in
+    /// order after that (subnormal ends too), no NaN, and with point 2 an origin and a
+    /// direction within reach and a direction that goes somewhere.
+    #[cfg(windows)]
+    #[test]
+    fn the_guards_chain_answers_on_the_card() {
+        use crate::emit::host::{Dispatch, Host, Root, View};
+        let _one = crate::emit::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no card; skipped");
+            return;
+        };
+        let (z, nz, inf, nan) = (0.0f32.to_bits(), (-0.0f32).to_bits(), f32::INFINITY.to_bits(), f32::NAN.to_bits());
+        let (ninf, sub, nsub) = (f32::NEG_INFINITY.to_bits(), 1u32, 0x8000_0001u32);
+        let b = f32::to_bits;
+        // (t min, t max) over a plain origin and direction
+        let ends = |tmin: u32, tmax: u32| [tmin, tmax, b(1.0), b(2.0), b(3.0), z, z, b(1.0)];
+        // an origin and a direction over plain ends
+        let from = |o: [u32; 3], d: [u32; 3]| [z, b(100.0), o[0], o[1], o[2], d[0], d[1], d[2]];
+        let plain = [b(1.0), b(2.0), b(3.0)];
+        let cases: Vec<(&str, [u32; 8])> = vec![
+            ("plain", ends(z, b(100.0))),
+            ("a t min above 0", ends(b(0.5), b(100.0))),
+            ("a negative t min", ends(b(-1.0), b(100.0))),
+            ("t min -0", ends(nz, b(100.0))),
+            ("t min -infinity", ends(ninf, b(1.0))),
+            ("a negative subnormal t min", ends(nsub, b(1.0))),
+            ("both ends negative", ends(b(-5.0), b(-1.0))),
+            ("a NaN t min", ends(nan, b(100.0))),
+            ("a NaN t min with its sign set", ends(0xFFC0_0000, b(100.0))),
+            ("a NaN t max", ends(z, nan)),
+            ("a NaN t max with its sign set", ends(z, 0xFFC0_0000)),
+            ("t min past t max", ends(b(2.0), b(1.0))),
+            ("t min at t max", ends(b(1.0), b(1.0))),
+            ("t max infinite", ends(z, inf)),
+            ("both ends infinite", ends(inf, inf)),
+            ("t max -0", ends(z, nz)),
+            ("both ends -0", ends(nz, nz)),
+            ("a negative t max", ends(z, b(-1.0))),
+            ("a negative t min past a negative t max", ends(b(-1.0), b(-5.0))),
+            ("subnormal ends", ends(sub, sub)),
+            ("subnormal ends in order", ends(sub, 2)),
+            ("subnormal ends the wrong way round", ends(2, sub)),
+            ("a negative subnormal t max", ends(z, nsub)),
+            ("an infinite origin", from([inf, b(2.0), b(3.0)], [z, z, b(1.0)])),
+            ("an origin at -infinity", from([b(1.0), b(2.0), ninf], [z, z, b(1.0)])),
+            ("a NaN origin", from([b(1.0), nan, b(3.0)], [z, z, b(1.0)])),
+            ("an origin at the reach", from([b(RAY_REACH), b(2.0), b(3.0)], [z, z, b(1.0)])),
+            ("an origin inside the reach", from([b(-9.9e9), b(2.0), b(3.0)], [z, z, b(1.0)])),
+            ("an infinite direction", from(plain, [z, ninf, z])),
+            ("a NaN direction", from(plain, [z, z, nan])),
+            ("a direction past the reach", from(plain, [b(-2e10), z, z])),
+            ("no direction", from(plain, [z, z, z])),
+            ("no direction, -0", from(plain, [nz, nz, nz])),
+            ("a direction too short", from(plain, [b(1e-21), b(-1e-21), z])),
+            ("a subnormal direction", from(plain, [sub, z, nsub])),
+            ("a short direction that goes", from(plain, [z, b(-1e-19), z])),
+        ];
+        let was = crate::emit::TEST_RAY_GUARD.get();
+        let (mut ran, mut hosts) = (0, std::collections::BTreeSet::new());
+        for (clamp, finite) in [(true, true), (true, false), (false, true), (false, false)] {
+            crate::emit::TEST_RAY_GUARD.set(Some((clamp, finite)));
+            for tmin_k in [None, Some(0.0f32), Some(0.25), Some(-0.0), Some(-1.0)] {
+                let mut shader = ray_ok_program(tmin_k);
+                if let Ok(mut v) = crate::emit::validator::Validator::load(
+                    crate::emit::validator::Validator::default_path().as_deref(),
+                ) {
+                    v.validate(&mut shader.dxil).expect("dxil.dll validation");
+                }
+                let (root, pso) = host.compute_pipeline(&shader).expect("the chain's pipeline");
+                for &(name, mut ray) in &cases {
+                    if let Some(k) = tmin_k {
+                        ray[0] = k.to_bits();
+                    }
+                    let out = host
+                        .dispatch(
+                            &root,
+                            &pso,
+                            &Dispatch {
+                                roots: vec![(0, Root::Constants(ray.to_vec()))],
+                                views: &[View::RawUav(4)],
+                                samplers: &[],
+                                groups: [1, 1, 1],
+                            },
+                        )
+                        .expect("a dispatch");
+                    let (got_ok, got_t) = (out[0][0], out[0][1]);
+                    let (want_ok, want_t) = ray_ok_wanted(clamp, finite, ray);
+                    let what = format!("{name}, clamp {clamp}, finite {finite}, t min {tmin_k:?}");
+                    match want_ok {
+                        Some(want) => assert_eq!(got_ok, want, "{what}: ok"),
+                        // (the host's answer: which it is, for the record)
+                        None => {
+                            assert!(got_ok <= 1, "{what}: ok {got_ok}");
+                            hosts.insert(format!("{name}: {got_ok}"));
+                        }
+                    }
+                    assert_eq!(got_t, want_t, "{what}: t min {got_t:#x}");
+                    ran += 1;
+                }
+            }
+        }
+        crate::emit::TEST_RAY_GUARD.set(was);
+        eprintln!("RAY-OK: {ran} rays; with the clamp off, the host's own answers: {hosts:?}");
     }
 
     #[test]
