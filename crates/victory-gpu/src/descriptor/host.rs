@@ -1306,9 +1306,9 @@ fn texq_index() -> (bool, bool) {
     static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
     let (on, ab) = *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_TEXQ_INDEX").is_none_or(|v| v != "0");
-        (on, crate::ab::bit("VICTORY_TEXQ_INDEX").is_some())
+        (on, crate::ab_pick("VICTORY_TEXQ_INDEX").is_some())
     });
-    if ab { (true, crate::ab::pick("VICTORY_TEXQ_INDEX").unwrap_or(on)) } else { (on, on) }
+    if ab { (true, crate::ab_pick("VICTORY_TEXQ_INDEX").unwrap_or(on)) } else { (on, on) }
 }
 
 /// The queue of title slots whose texture view waits to be brought up to
