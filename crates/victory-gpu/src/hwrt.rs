@@ -203,6 +203,39 @@ fn blas_refit_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_REFIT").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_HWRT_REHYDRATE_FLAGS` (on unless `0`, issue #148): a rehydrated
+/// bottom level is built with the title's own build flags, `PERFORM_UPDATE`
+/// left out, as larp builds them (`rt.rs`, `rehydrated`); `0`: with
+/// `PREFER_FAST_TRACE` alone, whatever the title asked, as before. The
+/// title's flags seen are logged, each the first time.
+fn rehydrate_flags() -> bool {
+    crate::toggled!("VICTORY_HWRT_REHYDRATE_FLAGS")
+}
+
+/// The build flags of a rehydrated bottom level whose description carries
+/// `title` ([`rehydrate_flags`]).
+fn rehydrated_build_flags(title: u32) -> u32 {
+    const FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    const PERFORM_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+    static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < 16 && !seen.contains(&title) {
+            seen.push(title);
+            tracing::info!(
+                flags = format_args!("{title:#x}"),
+                kept = rehydrate_flags(),
+                "hwrt: a rehydrate's build flags, as the title gives them (VICTORY_HWRT_REHYDRATE_FLAGS)"
+            );
+        }
+    }
+    if rehydrate_flags() {
+        title & 0x3F & !PERFORM_UPDATE
+    } else {
+        FAST_TRACE
+    }
+}
+
 /// Queries the host D3D12 device's DXR raytracing tier.
 pub(crate) fn raytracing_tier(device: &ID3D12Device) -> D3D12_RAYTRACING_TIER {
     let mut opts5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
@@ -3878,7 +3911,7 @@ pub fn rehydrate_batched2(
             source_va: 0,
             is_tlas: false,
             is_rehydrate: true,
-            flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32,
+            flags: rehydrated_build_flags(d.inputs.flags),
             num_descs: d.inputs.num_descs,
             instance_descs_va: 0,
             geometries,
