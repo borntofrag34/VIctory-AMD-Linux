@@ -301,6 +301,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   `LARP_MESH_EXACT`), through VictoryX-dev/Revive's port of them: a mesh program's own vertex and
   primitive counts, read from its allocation request, given to the host in place of the declared
   maxima (`VICTORY_MESH_EXACT`, on; `=0`: the maxima; issue #151).
+  From larp 86f734ef4f's `crates/larp-gpu/src/cardzones.rs` (`LARP_CARD_TIMES`): the card's time
+  marked with one timestamp wherever the kind of work changes, in diagnostics builds
+  (`VICTORY_CARD_MARKS=1`, off; issue #148).
 - **[VictoryX-dev/Revive](https://github.com/VictoryX-dev/Revive)** (Szabolcs05): the port of
   larp-amd's exact mesh output counts ours follows, without larp-amd's report buffer (PR #138,
   70b5a4b).

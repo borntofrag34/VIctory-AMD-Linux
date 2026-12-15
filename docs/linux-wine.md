@@ -5206,3 +5206,46 @@ tree's diag build made at the pull request's head): `cd ~/.local/share/victory-w
 ~/Code/VIctory-7900XTX-v150 "VICTORY_RQ_GETTERS=0" ""`, then Carlos's eye on the film (reflections and ray-traced
 shadows of instanced objects) and issue #149 point 3's stability series (6+ runs a side, `card-faults.sh`), before
 #149's witness series.
+
+### Interpolation pairs kept in hardware where a first half's register is only overwritten (`VICTORY_INTERP_PAIRS`, on; issue #148, 2026-12-15)
+
+**What was slow.** At the boat save's pool the heaviest kind of card work is the deferred mesh family (mesh
+`b7a81f5b96f4ca93` with pixel `43e24028d4a1faef` and its siblings): 0.85 ms a frame here against 0.21 ms in larp
+(`VICTORY_CARD_MARKS=1`, issue #148). Its pixel programs read two of their attribute rows per vertex: every pair
+of those rows weighed by hand from three `attributeAtVertex` reads and `SV_Barycentrics`, rows declared
+`nointerpolation`, where larp's translation of the same program interpolates them in hardware (22 `loadInput`,
+against our 17 and 21 per-vertex reads; after the change: 22 and none).
+
+**Why.** Every write of a VGPR in our IR also reads the register's old value: the console keeps it in the lanes
+outside EXEC (`ir.rs`). The rule of 15cc76c39f (`io.rs`) takes a first half of an interpolation
+(`v_interp_p1_f32`, `v_interp_p1ll_f16`) for one read as data, which must keep `P0 + i * P10`, when anything but its
+own second half reads its value; one such half makes its whole row per vertex (`lower.rs`, `per_vertex`). The
+console compiler reuses a first half's register as soon as its pair is done, so each reuse counted as a read.
+
+**The change.** `io::raise_structured` is given the program's structure (`structure.rs`). The old value of a
+register an instruction only overwrites no longer counts as a read of a first half when no lane can keep the
+first half's value through that write: the write has no guard (every lane that reaches it runs it), or it has the
+guard the first half ran under, in the same block (the lanes it leaves out never had the value). Operand reads
+(`ir::operand_reads`), phis, and overwrites under a narrower guard still count, so every case 15cc76c39f protects
+(a first half with no second half, one copied before its pair completes, one carried through a phi) stays per
+vertex; its tests pass unchanged, and four new ones in `io.rs` pin both sides. The four translation paths of
+`emit` and `victory translate` pass the structure; `io::raise` keeps the old reading. `VICTORY_INTERP_PAIRS=0`:
+as before (read once; in the shader cache's key when off). `TRANSLATOR_VERSION` 0x4c00_0016 (0x4c00_0015: the
+same without the guard rule, counted, never run).
+
+**Count** (whole archive, `VICTORY_HWRT=1 VICTORY_KILL_CONTINUE=1 VICTORY_PORT_CBV=1`, over the base's cache,
+before the version was raised): 25,694 translated and 195 refused on both sides; 4,648 translations change. In the
+whole-archive DXIL dump all 4,635 files that differ are pixel programs that declared `SV_Barycentrics` before.
+Over the 5,781 such programs, those that read per vertex go from 4,841 to 1,328, and the `attributeAtVertex` calls
+from 171,867 to 27,564. With `=0` every translation is byte for byte the base's.
+
+**Runs** (boat save, ray tracing on, 1920x1080, diag build of the branch, by turns, filmed; `wc/turns.sh pkg 3`
+and `pkh 2 ~/Code/VIctory-7900XTX-pcard "VICTORY_INTERP_PAIRS=0" ""`; 10 runs, no card line). One run, pkg3-on, is left
+out: another session's film decoding ran beside it the whole time (MangoHud's CPU load 81 % against 46 % in every
+other run) and every scene lost a third. Means of the others, `=0` (5 runs) -> on (4 runs): pool 41.3 -> 41.3 fps
+(p90 low 30.4 -> 30.1), its slowest 8 s 39.8 -> 40.1, café 62.2 -> 62.2 (p90 low 51.8 -> 52.2, the first `=0`
+run's café, 54.7, left out), interview 89.2 -> 89.2; by turns the pool moved 0, -0.6, +0.8 and +0.5 fps. The
+films' stills, side by side at the same moments (skin, hair, the pool's water, edges), show no difference. A marked
+run each way (`pke1-off`, `pkf1-on`, `VICTORY_CARD_MARKS=1`) gives the deferred mesh family 0.42 -> 0.41 ms a
+frame: the per-vertex rows were not what makes it twice larp's. Neutral, and it acts (three quarters of the
+per-vertex reads gone): on by default.

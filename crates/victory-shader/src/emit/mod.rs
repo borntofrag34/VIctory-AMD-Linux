@@ -628,7 +628,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let io = io::raise_structured(&p, &native, st.as_ref().ok())?;
     let st = st?;
     lower::RQ_LEFT.set(hw_rt_left(container));
     emit(&c, &native, &p, &st, &io, &res)
@@ -809,7 +809,7 @@ pub fn emit(
         let form = |p: Option<ir::Program>| {
             p.and_then(|p| {
                 let st = structure::structure(&p).ok()?;
-                let io = io::raise(&p, native).ok()?;
+                let io = io::raise_structured(&p, native, Some(&st)).ok()?;
                 let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
                 Some((p, st, io, res))
             })
@@ -944,7 +944,7 @@ pub fn emit(
     }
     let p = ir::thread_edges(p, &edges)?;
     let st = structure::structure(&p)?;
-    let io = io::raise(&p, native)?;
+    let io = io::raise_structured(&p, native, Some(&st))?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
 }
@@ -984,7 +984,7 @@ fn widen(
     let mut wide: std::collections::HashSet<usize> = initial.iter().copied().collect();
     loop {
         let st = structure::structure_wide(p, &wide)?;
-        let io = io::raise(p, native)?;
+        let io = io::raise_structured(p, native, Some(&st))?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
         let r = emit_program(c, native, p, &st, &io, &res);

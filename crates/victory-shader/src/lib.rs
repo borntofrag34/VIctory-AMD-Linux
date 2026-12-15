@@ -71,8 +71,18 @@ pub mod structure;
 /// the 16,929 others and the 195 refusals stay; with `=0` all 25,694
 /// translations are as before (counted on 0x4c00_000d; 0x4c00_0010 was this change
 /// without issue #68's, never merged); 0x4c00_0014: the two together
-/// (0x4c00_0012 and 0x4c00_0013 each without the other, on their branches).)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_0014;
+/// (0x4c00_0012 and 0x4c00_0013 each without the other, on their branches);
+/// 0x4c00_0016 (issue #148): `VICTORY_INTERP_PAIRS`, on, in the shader cache's
+/// key when off: a first half of an interpolation whose register a later
+/// write only overwrites, for every lane that had its value (no guard, or the
+/// first half's own guard in its block), is no longer taken for one read as
+/// data, so its pair stays a hardware interpolation and its attribute row is
+/// no longer read per vertex: 4,648 of 25,694 translations change, all pixel
+/// programs that declared `SV_Barycentrics`; programs reading per vertex
+/// 4,841 -> 1,328 (`attributeAtVertex` calls 171,867 -> 27,564); 195 refused
+/// as before; with `=0` the base's reading (counted on 0x4c00_0014;
+/// 0x4c00_0015 was the same without the guard rule, counted only, never run).)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_0016;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

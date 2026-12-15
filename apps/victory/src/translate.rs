@@ -618,7 +618,7 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 let mut raised = None;
                 if graphics || compute || p.stage == HwStage::Ms {
                     t.io_programs += usize::from(graphics);
-                    match io::raise(&program, &p) {
+                    match io::raise_structured(&program, &p, lanes) {
                         Ok(r) => {
                             if graphics {
                                 tally_io(&r, t);
