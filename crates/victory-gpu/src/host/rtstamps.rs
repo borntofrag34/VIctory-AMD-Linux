@@ -560,15 +560,18 @@ pub(crate) fn stats_on() -> bool {
 }
 
 /// Whether the stretches of `key` (named `name`) are counted: mesh
-/// pipelines and the meshlet culler.
+/// pipelines and the meshlet culler; with `VICTORY_MESH_STATS_COMPUTE=1`
+/// every compute pipeline too (the culling chain before the culler).
 fn counted(key: usize, name: &str) -> bool {
     thread_local! {
         static SEEN: std::cell::RefCell<HashMap<usize, bool>> = std::cell::RefCell::new(HashMap::new());
     }
+    static COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let compute = *COMPUTE.get_or_init(|| std::env::var_os("VICTORY_MESH_STATS_COMPUTE").is_some_and(|v| v == "1"));
     SEEN.with(|s| {
-        *s.borrow_mut()
-            .entry(key)
-            .or_insert_with(|| name.contains("mesh ") || name.contains("3b471c12"))
+        *s.borrow_mut().entry(key).or_insert_with(|| {
+            name.contains("mesh ") || name.contains("3b471c12") || (compute && name.contains("compute "))
+        })
     })
 }
 
