@@ -9,26 +9,26 @@ turns it off; about 10 fps on the card below, see "What works, and what does not
 **This repository contains no game files, code or assets.** You need your own copy of the
 game. It is not affiliated with or endorsed by the game's developer or publisher.
 
-## Performance (2026-12-14, ray tracing on)
+## Performance (2026-12-15, ray tracing on)
 
 One PC: Radeon RX 7900 GRE 16 GB, Ryzen 9 9900X, 46 GB RAM, CachyOS (kernel 7.3.7), Mesa
 26.3.1, Proton Experimental. Series X profile, as `scripts/play-1080p.sh` launches it today
-(release 0.3.2): ray tracing on, 1920x1080 drawn at 1129x635 and brought up by FSR 3.1.6
+(release 0.3.3): ray tracing on, 1920x1080 drawn at 1129x635 and brought up by FSR 3.1.6
 (`balanced`), the patched RADV that `scripts/build-radv-keep-chunks.sh` builds (see "Run it on
 Linux"), the title's async compute off. Our boat save from the café cutscene to the pool, each
-run cut at 165 s (the boat's cutscene after it is not in these runs), filmed; the mean of six
-runs of `linux-wine` at 1f46e28f04, on which the 0.3.2 release's last changes were measured
-(runs dpl1-on to dpl3-on, pgh1-on, fpr1-on, rcz1-on, 2026-12-14 evening):
+run cut at 165 s (the boat's cutscene after it is not in these runs), filmed; the mean of the
+three runs with `VICTORY_ARENA_GPU_ONLY` on in the series that decided it, on the branch merged
+as e34b0ffe36 (runs pcc1-on to pcc3-on, 2026-12-15 morning):
 
 | Scene | Average | p90 low |
 |---|---|---|
-| Café and police cutscene | **62 fps** | 52 |
-| Lucia's interview (cutscene) | **88 fps** | 74 |
-| The pool (a crowded outdoor shot) | **41 fps** | 30 |
-| The slowest 8 s of the run (at the pool) | **40 fps** | 29 |
+| Café and police cutscene | **63 fps** | 53 |
+| Lucia's interview (cutscene) | **89 fps** | 73 |
+| The pool (a crowded outdoor shot) | **43 fps** | 32 |
+| The slowest 8 s of the run (at the pool) | **42 fps** | 31 |
 
-"p90 low" is the frame rate of the slowest tenth of the frames. 32 runs that evening: no crash,
-no card line.
+"p90 low" is the frame rate of the slowest tenth of the frames. No crash and no card line in
+the day's runs.
 
 What is in these figures:
 
@@ -40,18 +40,22 @@ What is in these figures:
 - **The pool is the slow scene**: 5,800 to 9,300 draws a frame. The card is busy about 86 % of
   the time there (the graphics engine's share in the kernel's fdinfo; the films' overlay reads
   99-100 % because the script keeps a small counting program on a compute queue,
-  `VICTORY_CARD_AWAKE=1`). larp 86f734ef4f read 51 fps there on 2026-12-14 (by turns against
-  our 0.3.0, card busy about 90 %): per frame the card does about 2.5 ms more work for us (the
-  title's programs as we translate them, the ray-tracing structures' builds) and waits 2 to 3
-  ms more for our processor side, which prepares a frame in about 12 ms where larp takes 3
-  (issue #148).
+  `VICTORY_CARD_AWAKE=1`; measured 2026-12-14). larp 86f734ef4f reads 49 to 51 fps there
+  (issue #148):
+  - Our processor side prepares a frame in about 11 ms, where larp takes 3, and the card waits
+    about 3.5 ms a frame for it. Most of our recording's time goes into the ~14,000 descriptor
+    tables our lists make anew each frame.
+  - The card marks about 20 ms of work a frame against larp's 17. Part of that is the frame rate
+    itself: the pool is a run of camera cuts, and the title culls less in the frames just after
+    each cut, so the slower side draws more. With both capped at 15 fps, the extra mesh work
+    falls from about 20 % to 1-5 %.
 - **How it got here with ray tracing on**: the pool was at 32 fps on the morning of
-  2026-12-14 (before the pager's arena, 0.3.0) and the café at 56, the interview at 84 on
-  2026-12-11 (one run each). The changes of 0.3.2 measured against it by turns read within
-  1 fps either way (see the release's notes).
-- **Not measured with ray tracing on**: 3840x2160 (`scripts/play-1080p.sh --lab`), the car park
-  and driving through town since 0.3.0, the card's memory, a long session, the release build
-  (every figure is the diagnostics build), another card.
+  2026-12-14 (before the pager's arena, 0.3.0), 41 at 0.3.2, and 43 at 0.3.3; the café was at
+  56 and the interview at 84 on 2026-12-11 (one run each). See each release's notes.
+- **Not measured with ray tracing on**: 3840x2160 (`scripts/play-1080p.sh --lab`), the car park,
+  the frame rate driving through town since 0.3.0 (0.3.3's arena change was driven by turns in
+  town and costs nothing there), the card's memory, a long session, the release build (every
+  figure is the diagnostics build), another card.
 
 The figures with ray tracing off (2026-12-09, 0.1.0: café 74, interview 101, pool 43 fps at
 1920x1080, and 3840x2160 from 1440p) are in
