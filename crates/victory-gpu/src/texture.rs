@@ -1653,6 +1653,7 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let started = crate::clock::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
+        crate::arena::named(self.memory as usize, self.read, crate::arena::Reader::Texture);
         let read = self.refresh_now();
         #[cfg(feature = "diagnostics")]
         {

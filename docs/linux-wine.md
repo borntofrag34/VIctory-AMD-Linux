@@ -5249,3 +5249,63 @@ films' stills, side by side at the same moments (skin, hair, the pool's water, e
 run each way (`pke1-off`, `pkf1-on`, `VICTORY_CARD_MARKS=1`) gives the deferred mesh family 0.42 -> 0.41 ms a
 frame: the per-vertex rows were not what makes it twice larp's. Neutral, and it acts (three quarters of the
 per-vertex reads gone): on by default.
+
+### The pager arena's pages that hold no GPU chunk left out of the write guards (`VICTORY_ARENA_GPU_ONLY`, on; issue #148, 2026-12-15)
+
+**What it cost.** Our pager arena (`VICTORY_PAGER_ARENA`) maps every page of its block at window A and at the same
+place in window B. The title maps a CPU (virtual) chunk at A only and a GPU (physical) chunk at both, and the
+allocator never puts the two kinds in one 64 KiB page. A copy's range over B is the hull of what the lists named in
+it (`host::Batch::add`), and a buffer view's copy is the span over the views the heap pass picked; between GPU chunks
+those take in CPU chunks' pages that nothing named. Guarding them made their views at A read-only, and the title
+writes those all the time. At the pool of the boat save (counting run pcb1-cnt, `VICTORY_BY_RESERVATION=1
+VICTORY_STREAMED_COUNT=placed`), 257 protection changes and 115 write faults a frame fell on CPU chunks' pages at A:
+9.2 ms of all threads' time, a fifth of all the write detection. The title's render thread waited 1.5 to 1.9 ms a
+frame for the guards' lock in its faults.
+
+**What changes** (`crates/victory-gpu/src/arena.rs`, `watch.rs`). `victory_hle`'s `pager_arena` tells the GPU side
+at each hand-out and release what every page holds (`arena_holds`: a GPU chunk, a CPU chunk or nothing). The guards
+leave alone a page that holds no GPU chunk **and** that nothing read for the card named since its last hand-out or
+release. Such a page is never made read-only and never told written, so it is never copied again. It is published
+with the clean blocks, so a range over it is still known by its bits.
+
+**Safe by construction.** It does not rest on what the title is thought to do. Everything that reads title memory
+for the card names its range (`arena::named`): a refresh a list named (`HostList::defer_refresh`), a texture's
+refresh, a page taken for the card's memory, and each buffer view of the heap shaders pick by index, its own range
+(`draw::heap_buffer_pass`, with the switch on only; what it refreshes is the same span as before). A named page goes
+back under the guards at once and stays there until its next hand-out or release. Its published bits are then
+cleared in both windows, so its next asking goes to the guards.
+
+**Counts.** Pool, then café; pcb1-cnt (off) against pcb4-cnt (on):
+- Write detection, all threads: 44.3 → 24.8 ms a frame at the pool, 20.9 → 10.0 ms at the café.
+- CPU chunks' pages at A, protections / faults: 257 / 115 → 38 / 10 at the pool, 158 / 77 → 9 / 3 at the café.
+- Copies over B: 20.6 → 9.9 MB a frame at the pool.
+- The guards' lock: 211 waits in 12.1 ms → 277 in 4.1 ms.
+- Named: no list refresh, texture or card page touched such a page. The heap's buffer views did: 169 a frame at the
+  pool (6.6 MB, 15.8 pages named anew) and 64 at the café (3.0 MB). These are views of memory no live GPU chunk holds,
+  of released resources kept in their slots.
+- The heap pass's own cost (pcb3-ab, `VICTORY_AB=5,VICTORY_ARENA_GPU_ONLY`, medians): +0.3 to 0.4 ms a frame on its
+  thread, and the lists' wait for it at their close 0.2 → 0.2 ms (café), 0.2 → 0.5 ms (pool).
+- An earlier form named the copies' spans in place of the views (pcb2-cnt). It left 23 blocks alone a frame and
+  removed nothing.
+
+**Measured.** Boat save by turns, ray tracing on, filmed, 3 rounds, linux-wine 6100f039e8 plus this branch
+(`wc/turns.sh pcc 3 ~/Code/VIctory-7900XTX-pcpu "VICTORY_ARENA_GPU_ONLY=0" "VICTORY_ARENA_GPU_ONLY=1"`):
+
+| | `=0` | on |
+|---|---|---|
+| pool, fps (p90 low) | 40.9 (29.5) | **42.9** (31.9) |
+| pool, slowest 8 s | 39.9 | 41.6 |
+| café | 61.5 (50.7) | 62.9 (53.4) |
+| interview | 88.6 (72.6) | 89.2 (73.3) |
+| submitting thread's preparation, pool / café (frame line, medians) | 12.7 / 7.6 ms | 11.0 / 6.8 ms |
+| guard faults a frame at the pool (copystat) | 141 | 42 |
+
+There were no card lines in any of the 6 runs. On each run's film, the café, the interview, the pool and the boat
+were checked, with the pool at full width for one pair: no missing or frozen pieces, bodies or textures. The card's
+wait, from one run each way with the gfx engine's share sampled beside it (run pcd): pool 4.2 → 3.5 ms a frame (busy
+21.2 → 20.8 ms, 39.3 → 41.2 fps), café 0.9 → 0.5 ms.
+
+**Switch.** `VICTORY_ARENA_GPU_ONLY`, on; `=0` guards these pages as any other, as before (read once; A/B-able by
+that name). Diagnostics builds say per frame what was read for the card in pages holding no GPU chunk, and the
+blocks left alone (`pager arena per frame` line). The arena's closing counts also give the blocks left alone since
+the start.

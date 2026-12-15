@@ -255,12 +255,20 @@ pub fn cut_on() -> bool {
 
 /// Whether the counts are on (diagnostics builds with
 /// `VICTORY_STREAMED_COUNT=1`): the pager's own two hooks are wanted too.
+/// Not with `VICTORY_STREAMED_COUNT=placed`, which counts what falls in
+/// placed chunks without them, so with the pager arena on (issue #148).
 pub fn counting() -> bool {
     #[cfg(feature = "diagnostics")]
-    if on() {
+    if on() && !placed_only() {
         return true;
     }
     false
+}
+
+/// `VICTORY_STREAMED_COUNT=placed` (diagnostics builds).
+#[cfg(feature = "diagnostics")]
+fn placed_only() -> bool {
+    std::env::var("VICTORY_STREAMED_COUNT").is_ok_and(|v| v.trim() == "placed")
 }
 
 /// Set when a hook could not be placed: nothing told is kept or used.
@@ -334,12 +342,13 @@ pub(crate) fn cut_line(frames: f64) {
     );
 }
 
-/// `VICTORY_STREAMED_COUNT=1`: the hooks are placed and the chunks counted.
+/// `VICTORY_STREAMED_COUNT=1` (or `placed`): the hooks are placed and the
+/// chunks counted.
 #[cfg(feature = "diagnostics")]
 #[inline]
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_STREAMED_COUNT").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_STREAMED_COUNT").is_ok_and(|v| matches!(v.trim(), "1" | "placed")))
 }
 
 fn note(w: Windows) {
