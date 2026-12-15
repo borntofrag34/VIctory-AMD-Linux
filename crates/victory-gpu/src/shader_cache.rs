@@ -194,6 +194,10 @@ fn build() -> [u8; 32] {
             if !victory_shader::emit::lists_fixed() {
                 bytes.extend_from_slice(b"VICTORY_LISTS_FIXED=0\0");
             }
+            // The probe of the lists' read (diagnostics; off): only when on.
+            if victory_shader::emit::lists_probe() {
+                bytes.extend_from_slice(b"VICTORY_LISTS_PROBE=1\0");
+            }
         }
         // One latch a loop where lanes are read (`VICTORY_SINGLE_LATCH`, on
         // under Wine). Only when on, likewise: Windows keeps its key.

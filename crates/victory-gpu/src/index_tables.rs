@@ -90,6 +90,24 @@ impl State {
         if made.iter().any(|m| m.1 == u32::MAX) {
             return made;
         }
+        if victory_shader::emit::lists_probe() {
+            // `VICTORY_LISTS_PROBE`: the view of words that stay 0, the dwords the heap's.
+            return match self.probe_view(list) {
+                Some(Bound::Table(handle)) => {
+                    self.set_root_table(list, compute, param, handle);
+                    made
+                }
+                Some(Bound::Root(gpu)) => {
+                    self.set_root_srv(list, compute, param, gpu);
+                    made
+                }
+                None => {
+                    let mut dropped = made;
+                    dropped.push((0, u32::MAX));
+                    dropped
+                }
+            };
+        }
         #[cfg(feature = "diagnostics")]
         let began = crate::clock::Instant::now();
         let words = self.list_words(list, t, &made, compute);
@@ -235,6 +253,48 @@ impl State {
             }
         };
         Some((Bound::Table(host.gpu_handle(index)), listed))
+    }
+
+    /// `VICTORY_LISTS_PROBE` (`victory_shader::emit::lists_probe`): what to bind for the
+    /// shader's read of word 0, a buffer of zeros made once and never written again (so the
+    /// card's caches keep its words), its view one a list and heap as the list views.
+    fn probe_view(&mut self, list: &HostList) -> Option<Bound> {
+        const BYTES: u64 = 256;
+        static ZEROS: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+        let buffer = ZEROS
+            .get_or_init(|| {
+                let (buffer, data) = crate::host::host()?.upload_buffer(BYTES)?;
+                // SAFETY: `BYTES` bytes of mapped upload memory.
+                unsafe { std::ptr::write_bytes(data, 0, BYTES as usize) };
+                Some(buffer)
+            })
+            .clone()?;
+        if crate::pipeline::host::lists_root() {
+            // SAFETY: a live buffer.
+            return Some(Bound::Root(unsafe { buffer.GetGPUVirtualAddress() }));
+        }
+        if self.tables_gone {
+            self.lists.views.clear();
+        }
+        let heap = match self.heaps[0] {
+            0 => return None,
+            h => crate::descriptor::heap(h as This),
+        };
+        let host = heap.host()?;
+        let key = buffer.as_raw() as usize;
+        let index = match self.lists.views.iter().find(|v| v.0 == key) {
+            Some(&(_, index)) => index,
+            None => {
+                let index = host.dynamic(1)?;
+                self.dynamic.push((std::ptr::from_ref(heap) as usize, index, 1));
+                host.raw_at_unkept(index, &buffer, 0, BYTES);
+                self.kept_dynamic.push(buffer.clone());
+                self.lists.views.push((key, index));
+                index
+            }
+        };
+        let _ = list;
+        Some(Bound::Table(host.gpu_handle(index)))
     }
 
     /// Entries of the table in root parameter `slot` that the shader reads, as

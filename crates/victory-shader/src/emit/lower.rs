@@ -9172,6 +9172,14 @@ impl<'a> Lower<'a> {
             return index;
         }
         let c = self.cur;
+        if super::shader::lists_probe() {
+            // `VICTORY_LISTS_PROBE`: word 0 of a view the host keeps at 0, added to the
+            // heap index: the list form's dependent read, on words that stay put.
+            let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
+            let zero = self.s.m.i32(0);
+            let w = self.raw_dwords(h, zero, 1)[0];
+            return self.s.m.bin(c, Bin::Add, index, w);
+        }
         // In the chunk the lists lie in, whatever the host binds
         // (`dx.op.binary` UMin, as the strides' place is clamped).
         let i32t = self.s.t.i32;

@@ -333,6 +333,18 @@ pub fn lists_fixed() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LISTS_FIXED").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_LISTS_PROBE=1` (diagnostics, with [`index_tables`]; off; issue #148): a program
+/// that would read its tables as lists reads instead word 0 of its list view
+/// ([`SLOT_TABLES`]) and adds it to the heap index it computes as without lists. The host
+/// binds there a view whose words stay 0 (written once, so the card's caches keep them) and
+/// leaves the tables' dwords the heap's: the same chain of dependent reads before each table's
+/// descriptors as the list form, without its words written anew at each bind. Part of the
+/// translation: the shader cache keys on it when on.
+pub fn lists_probe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LISTS_PROBE").is_some_and(|v| v == "1"))
+}
+
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {
     #[cfg(test)]
