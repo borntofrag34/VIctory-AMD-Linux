@@ -382,6 +382,15 @@ pub(crate) fn read_by(at: usize) -> Option<(u8, Holds, bool)> {
     Some((ar.read_by[page].load(Relaxed), what, in_b))
 }
 
+/// The 64 KiB block of the arena at `at` (window A or B address): the same
+/// for both windows' views of a page; `None` outside the arena.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn block_of(at: usize) -> Option<usize> {
+    let ar = ARENA.get()?;
+    let off = at.checked_sub(ar.a).filter(|&o| o < ar.len).or_else(|| at.checked_sub(ar.b).filter(|&o| o < ar.len))?;
+    Some(off / PAGE)
+}
+
 /// The names of the [`Reader`]s, by their bit.
 #[cfg(feature = "diagnostics")]
 pub(crate) const READER_NAMES: [&str; READERS] =
