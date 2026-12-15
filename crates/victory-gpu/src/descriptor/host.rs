@@ -8219,9 +8219,9 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let (at, twin) = (staged(false, 0).expect("slots"), staged(false, 1).expect("slots"));
         null_buffer_view(at);
         null_buffer_view(twin);
-        shared_views::OFF_HERE.set(fresh);
+        shared_views::ON_HERE.set(Some(!fresh));
         let (kept, served) = shared_views::make_pair(v, at, twin);
-        shared_views::OFF_HERE.set(false);
+        shared_views::ON_HERE.set(None);
         (kept.flatten().is_some(), served.is_some(), slot_bytes(at), slot_bytes(twin))
     }
 
@@ -8236,7 +8236,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
     /// take the same copies: not after its buffer is let go and made again
     /// at the same address (a new copy), not when its memory is seen through
     /// another copy, not for a record rewritten with other words, and never
-    /// a typed view. Fails with `VICTORY_SHARED_VIEWS=0`.
+    /// a typed view. (The cache on here, whatever `VICTORY_SHARED_VIEWS` says.)
     #[test]
     fn shared_views_serve_another_threads_making_while_its_copies_live() {
         if host().is_none() || staged(false, 0).is_none() {
@@ -8268,7 +8268,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
             assert!(fresh.0 && here.0 && there.0, "{name}: made");
             assert!(!fresh.1 && !here.1, "{name}: made, not served");
             assert_eq!((&here.2, &here.3), (&fresh.2, &fresh.3), "{name}: the making's bytes");
-            assert_eq!(there.1, name != "typed", "{name}: served to another thread (VICTORY_SHARED_VIEWS=0?)");
+            assert_eq!(there.1, name != "typed", "{name}: served to another thread");
             assert_eq!((&there.2, &there.3), (&fresh.2, &fresh.3), "{name}: the making's bytes, served");
         }
         let (fresh, first, second) = &renewed;
@@ -9620,8 +9620,8 @@ thread_local! {
 }
 
 /// Raw and structured buffer views of placed memory made by one recording
-/// thread, kept for the others (issue #148, `VICTORY_SHARED_VIEWS`; on by
-/// default, `=0`: each thread makes its own, as before). At the pool the
+/// thread, kept for the others (issue #148, `VICTORY_SHARED_VIEWS=1`; off by
+/// default: each thread makes its own). At the pool the
 /// recording threads made anew ~19,000 views a frame, most of them buffer
 /// views of placed memory their own caches ([`ListViews`]) had dropped at a
 /// change of the title's buffers; a fifth to a third of them were alive in
@@ -9638,6 +9638,13 @@ thread_local! {
 /// own bytes made anew, other memory at the address all give others). A
 /// typed view is not kept here (vkd3d-proton may give it an object of its
 /// own).
+///
+/// Measured, it costs more than it saves (counting runs pvc2, pvc3, boat
+/// save, ray tracing on): a view served took 546 ns, a making 388 ns (with
+/// [`twin_copy`]), and each making kept cost ~330 ns more; `make_listed`
+/// took 20.8 ms a frame on all threads at the pool with it, 18.0 without.
+/// The proof a served view needs, the lookup of its copies, is most of a
+/// making's own cost: the device's part of a making is ~160 ns of 390.
 ///
 /// A pair is written (after a making) and read (copied to a thread's slots)
 /// only under its shard's lock. A shard holds [`PER_SHARD`] pairs, taken
@@ -9733,16 +9740,17 @@ mod shared_views {
 
     fn on() -> bool {
         #[cfg(test)]
-        if OFF_HERE.get() {
-            return false;
+        if let Some(on) = ON_HERE.get() {
+            return on;
         }
-        crate::toggled!("VICTORY_SHARED_VIEWS")
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_VIEWS").is_some_and(|v| v == "1"))
     }
 
     #[cfg(test)]
     thread_local! {
-        /// [`on`] off on this thread.
-        pub(super) static OFF_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// [`on`] on this thread, whatever the switch says.
+        pub(super) static ON_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
 
     /// Whether `view` is kept here: a raw or structured buffer view of
