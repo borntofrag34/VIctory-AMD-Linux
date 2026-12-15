@@ -1190,6 +1190,34 @@ fn now_ms() -> u64 {
     T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
+/// `VICTORY_HWRT_KEEP_REPLACED` (on; `=0`: as before), issue #165: a structure
+/// replaced at its title address (a BLAS built again with another shape, a
+/// refit given a new destination, a TLAS outgrown, a copy over another) is
+/// held by the list that builds or copies over it until that list is reset
+/// ([`HostList::keep`]), as iceboerg00/larp-amd PR #1364's `keep_replaced`.
+/// Before, its last reference went with the map's entry and [`HostAs`]'s drop
+/// retired its buffer after the submissions already sent or queued only: a
+/// list translated before the replacement but submitted after it, tracing a
+/// TLAS built over the old BLAS, was not covered. The list that replaces it is
+/// reset only once it has run, so the old structure lives at least that long;
+/// a list dropped without a reset lets it go with the rest of what it kept.
+/// Counted by kind in [`KEPT_REPLACED`].
+fn keep_replaced() -> bool {
+    crate::toggled!("VICTORY_HWRT_KEEP_REPLACED")
+}
+
+/// [`keep_replaced`]: BLAS (0) and TLAS (1) held by the list that replaced them.
+static KEPT_REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`keep_replaced`]: `list` holds `old`'s buffer until its reset.
+fn keep_replaced_on(list: &HostList, old: &Arc<HostAs>) {
+    if !keep_replaced() {
+        return;
+    }
+    list.keep(&old.buffer);
+    KEPT_REPLACED[usize::from(old.kind == AsKind::Tlas)].fetch_add(1, Ordering::Relaxed);
+}
+
 /// A BLAS no sampled TLAS named and nothing built or refitted for this long is let
 /// go (its build kept, so it is built again if a TLAS names it later);
 /// `VICTORY_HWRT_IDLE_S`, default 30 s, 0: never (and no sampling).
@@ -1724,6 +1752,7 @@ impl HwRtManager {
         geom_keys: Vec<GeomKey>,
         num_descs: u32,
         force_new: bool,
+        list: &HostList,
     ) -> Option<Arc<HostAs>> {
         let need = size.max(256).next_multiple_of(256);
         if !force_new {
@@ -1776,12 +1805,13 @@ impl HwRtManager {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             map.insert(console_va, entry.clone())
         };
-        // A TLAS outgrown keeps what its last build may name until the new one's next build.
-        if let Some(old) = replaced
-            && old.kind == AsKind::Tlas
-        {
-            let held = std::mem::take(&mut *old.graveyard.lock().unwrap_or_else(|e| e.into_inner()));
-            entry.graveyard.lock().unwrap_or_else(|e| e.into_inner()).extend(held);
+        if let Some(old) = replaced {
+            // A TLAS outgrown keeps what its last build may name until the new one's next build.
+            if old.kind == AsKind::Tlas {
+                let held = std::mem::take(&mut *old.graveyard.lock().unwrap_or_else(|e| e.into_inner()));
+                entry.graveyard.lock().unwrap_or_else(|e| e.into_inner()).extend(held);
+            }
+            keep_replaced_on(list, &old);
         }
         if kind == AsKind::Blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
@@ -2377,6 +2407,7 @@ impl HwRtManager {
                             src_as.geom_keys.clone(),
                             src_as.num_descs,
                             true,
+                            list,
                         )
                         .map(|dest_as| {
                             let uf = src_as.base_flags | PERFORM_UPDATE;
@@ -2454,6 +2485,7 @@ impl HwRtManager {
                         geom_keys,
                         host_geoms.len() as u32,
                         false,
+                        list,
                     ) else {
                         continue;
                     };
@@ -3153,6 +3185,7 @@ impl HwRtManager {
                 Vec::new(),
                 inputs.NumDescs,
                 false,
+                list,
             ) else {
                 return;
             };
@@ -3418,6 +3451,7 @@ impl HwRtManager {
                 Vec::new(),
                 p.n,
                 false,
+                list,
             ) else {
                 continue;
             };
@@ -3594,6 +3628,9 @@ impl HwRtManager {
             instances_flat = guarded[1],
             instance_flags_cut = guarded[2],
             vertices_nan = GUARDED[0].load(Ordering::Relaxed),
+            kept_replaced_blas = KEPT_REPLACED[0].load(Ordering::Relaxed),
+            kept_replaced_tlas = KEPT_REPLACED[1].load(Ordering::Relaxed),
+            frame = crate::frame::current(),
             live_as = live,
             live_mb,
             live_update_mb,
@@ -3695,11 +3732,12 @@ impl HwRtManager {
         }
     }
 
-    fn execute_copy(&self, dest: u64, src: u64, _mode: u32) {
+    fn execute_copy(&self, list: &HostList, dest: u64, src: u64, _mode: u32) {
         if dest == 0 || src == 0 || dest == src {
             return;
         }
         let mut is_blas = false;
+        let mut replaced = None;
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&src).cloned() {
@@ -3707,9 +3745,13 @@ impl HwRtManager {
                 // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `Arc::strong_count`
                 // so a future build/update at `src` allocates a fresh buffer without
                 // mutating `dest`!
-                map.insert(dest, existing);
+                replaced = map.insert(dest, existing.clone()).filter(|old| !Arc::ptr_eq(old, &existing));
                 STATS[4].fetch_add(1, Ordering::Relaxed);
             }
+        }
+        // (After the lock: the structure replaced may be let go here.)
+        if let Some(old) = replaced {
+            keep_replaced_on(list, &old);
         }
         if is_blas && idle_ms() > 0 {
             let mut recipes = self.recipes.lock().unwrap_or_else(|e| e.into_inner());
@@ -4051,7 +4093,7 @@ pub(crate) fn execute_op(list: &HostList, state: &mut crate::draw::State, op: Hw
                 }
             }
         }
-        HwRtOp::Copy { dest, src, mode } => mgr.execute_copy(dest, src, mode),
+        HwRtOp::Copy { dest, src, mode } => mgr.execute_copy(list, dest, src, mode),
     }
 }
 
@@ -4409,7 +4451,7 @@ void main() {
             },
         );
         // 2. Compact/copy BLAS 0x1000_0000 -> 0x2000_0000
-        mgr.execute_copy(0x2000_0000, 0x1000_0000, 1);
+        mgr.execute_copy(&list, 0x2000_0000, 0x1000_0000, 1);
         // 3. Build TLAS at 0x3000_0000 (runs GPU remap_instances shader + DXR TLAS build!)
         mgr.execute_build(
             &list,
@@ -5005,5 +5047,120 @@ void main() {
         assert_eq!(words[0], n - 1, "matched");
         assert_eq!(words[1], 1, "missed");
         assert_eq!([words[4], words[5], words[6]], [out_of_bound, flat, n], "out of bound, flat, flags cut");
+    }
+
+    /// COM references held on `r` (read with an AddRef and its Release).
+    fn refs(r: &ID3D12Resource) -> u32 {
+        let u: windows::core::IUnknown = r.cast().expect("IUnknown");
+        // SAFETY: a live object; the AddRef is released at once.
+        unsafe {
+            let n = (u.vtable().AddRef)(u.as_raw());
+            (u.vtable().Release)(u.as_raw());
+            n
+        }
+    }
+
+    /// A BLAS built again with another shape at its title address while a
+    /// list not yet submitted traces a TLAS built over it: the list that builds
+    /// it again holds the old one until its reset, and gives it back there (not
+    /// before); a list dropped without a reset lets it go too.
+    #[test]
+    #[ignore = "needs dxcompiler.dll and a card with DXR 1.1 (the CI's runner has neither): --ignored"]
+    fn a_blas_replaced_while_a_waiting_list_traces_it_is_kept_until_the_reset() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        assert!(supported(&host.device), "host GPU does not support DXR 1.1");
+        if !keep_replaced() {
+            return;
+        }
+        let mgr = manager().expect("HwRtManager init");
+        const BLAS: u64 = 0x5100_0000;
+        const TLAS: u64 = 0x5300_0000;
+        let verts: Box<[f32; 18]> = Box::new([
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 3.0, 0.0, 0.0, 2.0, 1.0, 0.0,
+        ]);
+        let vb_va = verts.as_ptr() as u64;
+        let blas = |vertex_count: u32| OwnedBuild {
+            dest_va: BLAS,
+            source_va: 0,
+            is_tlas: false,
+            is_rehydrate: false,
+            flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32,
+            num_descs: 1,
+            instance_descs_va: 0,
+            geometries: vec![OwnedGeometry::Triangles {
+                flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0 as u32,
+                transform3x4: 0,
+                index_format: 0,
+                vertex_format: DXGI_FORMAT_R32G32B32_FLOAT.0 as u32,
+                index_count: 0,
+                vertex_count,
+                index_buffer: 0,
+                vertex_buffer: vb_va,
+                vertex_stride: 12,
+                tx_copy: None,
+            }],
+            postbuild: Vec::new(),
+        };
+        let insts: Box<[D3D12_RAYTRACING_INSTANCE_DESC; 1]> = Box::new([D3D12_RAYTRACING_INSTANCE_DESC {
+            Transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            _bitfield1: 0x1 | (0xFF << 24),
+            _bitfield2: 0,
+            AccelerationStructure: BLAS,
+        }]);
+        let host_blas = || {
+            let map = mgr.as_map.read().unwrap();
+            let e = map.get(&BLAS).expect("BLAS built");
+            (e.gpu_va, e.buffer.clone())
+        };
+        let mut state = crate::draw::State::default();
+
+        // A list that builds the BLAS and a TLAS over it, and traces the TLAS:
+        // translated, not yet submitted.
+        let waiting = host.new_list().expect("new_list");
+        mgr.execute_build(&waiting, &mut state, &blas(3));
+        mgr.execute_build(
+            &waiting,
+            &mut state,
+            &OwnedBuild {
+                dest_va: TLAS,
+                source_va: 0,
+                is_tlas: true,
+                is_rehydrate: false,
+                flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32,
+                num_descs: 1,
+                instance_descs_va: insts.as_ptr() as u64,
+                geometries: Vec::new(),
+                postbuild: Vec::new(),
+            },
+        );
+        assert_ne!(tlas_gpu_va(&waiting, TLAS), mgr.empty_tlas.gpu_va);
+        let (old_va, old) = host_blas();
+
+        // Another list builds it again with another shape: a new buffer.
+        let kept_before = KEPT_REPLACED[0].load(Ordering::Relaxed);
+        let rebuild = host.new_list().expect("new_list");
+        mgr.execute_build(&rebuild, &mut state, &blas(6));
+        let (new_va, newer) = host_blas();
+        assert_ne!(new_va, old_va, "built again into a new buffer");
+        assert!(KEPT_REPLACED[0].load(Ordering::Relaxed) > kept_before, "counted");
+        // Held by the rebuilding list until its reset, and given back there.
+        let held = refs(&old);
+        unsafe { rebuild.list.Close() }.expect("Close");
+        rebuild.reset();
+        assert_eq!(refs(&old), held - 1, "the old BLAS given back at the reset");
+
+        // Built again by a list dropped without a reset: let go with it.
+        let other = host.new_list().expect("new_list");
+        mgr.execute_build(&other, &mut state, &blas(3));
+        assert_ne!(host_blas().0, new_va);
+        let held = refs(&newer);
+        drop(other);
+        assert_eq!(refs(&newer), held - 1, "let go with the list's other objects");
+
+        unsafe { waiting.list.Close() }.expect("Close");
+        drop(waiting);
+        let _ = (&verts, &insts);
     }
 }
