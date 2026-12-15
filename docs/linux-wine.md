@@ -5437,3 +5437,9 @@ no size to stop a read, so the shader clamps every word's place to the chunk, `m
 `LIST_WORDS` the chunk's words, whatever the host binds: a wrong place reads a word of the same chunk, and that word
 still goes through the clamps of a slot. The host never lists words past `LIST_WORDS` from the chunk's start. The root
 view costs the stage's root signature 2 dwords where the table took 1.
+
+Measured (2026-12-15, card marks, boat save, one run a side, `pif1-off` / `pif1-onr`): the list form through a root
+view still costs +0.98 ms a frame of card time at the café and +0.98 at the interview, as through the table (+0.94 and
++0.85 in `pid1`). The view's read was not where the loss lies, and neither were the words' memory nor how often they
+are read: the form stops here for this tree (issue #148). Every switch of it stays off: `VICTORY_INDEX_TABLES`,
+`VICTORY_SCRATCH_IN_CARD`, `VICTORY_LISTS_ROOT` (`VICTORY_LISTS_FIXED` acts only under the first).
