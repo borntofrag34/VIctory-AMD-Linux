@@ -3567,6 +3567,47 @@ impl State {
         });
     }
 
+    /// Diagnostics: `VICTORY_OP_LOG=<text>` logs the first 80 draws whose
+    /// text (`op_text`: pipeline, targets, state, scissor, viewport, what the
+    /// shaders are given) holds `<text>`, with the barrier calls that went to
+    /// the list since the draw before.
+    #[cfg(feature = "diagnostics")]
+    fn log_op(&self, list: &HostList, compute: bool, kind: impl FnOnce() -> String) {
+        static FILTER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let Some(filter) = FILTER.get_or_init(|| std::env::var("VICTORY_OP_LOG").ok().filter(|v| !v.is_empty())) else {
+            return;
+        };
+        let since = list.list.take_since();
+        let told = list.list.take_told();
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if !filter.split(',').any(|f| p.name.contains(f)) || LOGGED.load(Ordering::Relaxed) >= 240 {
+            return;
+        }
+        LOGGED.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            "op (VICTORY_OP_LOG): {} | since the draw before on this list: {} barrier calls of {} barriers, {} uses of the newer list: {}",
+            self.op_text(kind(), compute),
+            since[0],
+            since[1],
+            since[2],
+            told.join("; ")
+        );
+    }
+
+    /// Diagnostics: with `VICTORY_CARD_MARKS`, the work recorded from here
+    /// on is the draws of the bound pipeline.
+    #[cfg(feature = "diagnostics")]
+    fn mark_drawn(&self, list: &HostList) {
+        if crate::host::rtstamps::marks_on()
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+        {
+            list.mark_work(p.pso.as_raw() as usize, &p.name);
+        }
+    }
+
     /// Diagnostics: what kind of dispatch `p` is, for the stamps around it.
     #[cfg(feature = "diagnostics")]
     fn stamp_kind(&self, p: &HostPipeline) -> crate::host::rtstamps::Kind {
@@ -3669,6 +3710,10 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let stamp = crate::host::rtstamps::before(&list.list);
+        #[cfg(feature = "diagnostics")]
+        list.mark_work(p.pso.as_raw() as usize, &p.name);
+        #[cfg(feature = "diagnostics")]
+        self.log_op(list, true, || format!("dispatch {x}x{y}x{z}"));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
@@ -4379,6 +4424,10 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
+                    #[cfg(feature = "diagnostics")]
+                    self.mark_drawn(list);
+                    #[cfg(feature = "diagnostics")]
+                    self.log_op(list, false, || format!("mesh {}", x.min(65_535)));
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
@@ -5031,6 +5080,10 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            self.mark_drawn(list);
+            #[cfg(feature = "diagnostics")]
+            self.log_op(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -5137,6 +5190,10 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            self.mark_drawn(list);
+            #[cfg(feature = "diagnostics")]
+            self.log_op(list, false, || format!("indexed {indices}x{instances} from {first} base {base}"));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -5498,6 +5555,10 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         #[cfg(feature = "diagnostics")]
         let stamp = if kind == DISPATCH { crate::host::rtstamps::before(&list.list) } else { None };
+        #[cfg(feature = "diagnostics")]
+        list.mark_work(p.pso.as_raw() as usize, &p.name);
+        #[cfg(feature = "diagnostics")]
+        self.log_op(list, kind == DISPATCH, || format!("indirect kind {kind} max {max}"));
         unsafe {
             list.list.ExecuteIndirect(
                 signature,

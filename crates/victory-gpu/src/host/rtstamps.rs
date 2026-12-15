@@ -233,3 +233,299 @@ pub(crate) fn line(frames: f64) {
     sums.kinds.clear();
     sums.lost = 0;
 }
+
+/// Whether the card's time is marked where the kind of work recorded into a
+/// list changes (`VICTORY_CARD_MARKS=1`, diagnostics builds), larp's way
+/// (`LARP_CARD_TIMES`, larp-gpu's `cardzones.rs`): a timestamp at the start
+/// of each of the title's host lists, one wherever the work recorded into it
+/// becomes another kind (draws or dispatches of another pipeline, a build of
+/// the structures), and one at its close; nothing waits for them. Each
+/// stretch between two goes to the kind that began it, so a run of draws of
+/// one pipeline is one stretch, and what of ours is recorded among them is
+/// in it. Our own lists (preludes, card copies sent up, compares) are each
+/// one stretch of their own. Unlike [`on`]'s pair around every dispatch,
+/// this keeps the card's overlap of one dispatch with the next, and its
+/// figures by program compare with larp's.
+pub(crate) fn marks_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_MARKS").is_some_and(|v| v == "1"))
+}
+
+/// Timestamps in the ring of marks (a multiple of [`BLOCK`]).
+const MARKS: usize = 1 << 21;
+/// Timestamps a list takes at a time.
+const BLOCK: u32 = 64;
+/// Blocks a list takes at most; past them, what it records is in its last stretch.
+const BLOCKS: usize = 64;
+/// The key of the stretch from a list's start to its first mark.
+pub(crate) const LIST_START: usize = 0;
+/// The key of a list's close (it begins no stretch).
+const CLOSE: usize = usize::MAX;
+
+static MARK_RING: std::sync::OnceLock<Option<Ring>> = std::sync::OnceLock::new();
+static MARK_NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn mark_ring() -> Option<&'static Ring> {
+    MARK_RING
+        .get_or_init(|| {
+            let host = super::host()?;
+            host.make_mark_ring()
+                .inspect_err(|e| tracing::warn!(error = %e, "no marks of the card's time"))
+                .ok()
+        })
+        .as_ref()
+}
+
+impl Host {
+    fn make_mark_ring(&self) -> windows::core::Result<Ring> {
+        // SAFETY: plain object creation; the mapping holds `MARKS` timestamps.
+        unsafe {
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            self.device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    Count: MARKS as u32,
+                    NodeMask: 0,
+                },
+                &mut heap,
+            )?;
+            let heap = heap.ok_or_else(windows::core::Error::empty)?;
+            let back = self.read_back_buffer(8 * MARKS as u64).ok_or_else(windows::core::Error::empty)?;
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data))?;
+            std::ptr::write_bytes(data.cast::<u8>(), 0, 8 * MARKS);
+            Ok(Ring {
+                heap,
+                back,
+                data: data as usize,
+                ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
+            })
+        }
+    }
+}
+
+/// The marks of a list being recorded.
+#[derive(Default)]
+pub(crate) struct Open {
+    /// The blocks of the ring it took: first timestamp, how many used.
+    blocks: Vec<(u32, u32)>,
+    /// The key of each mark, in order.
+    keys: Vec<usize>,
+}
+
+impl Open {
+    /// The next timestamp of the list's; `None` past its last block (the
+    /// close always has one).
+    fn take(&mut self, closing: bool) -> Option<u32> {
+        if let Some((first, used)) = self.blocks.last_mut()
+            && *used < BLOCK
+        {
+            *used += 1;
+            return Some(*first + *used - 1);
+        }
+        if self.blocks.len() >= BLOCKS - usize::from(!closing) {
+            return None;
+        }
+        let first = (MARK_NEXT.fetch_add(u64::from(BLOCK), Relaxed) % MARKS as u64) as u32;
+        self.blocks.push((first, 1));
+        Some(first)
+    }
+
+    /// A mark of `key` here, unless the stretch going on is of that key.
+    fn mark(&mut self, list: &ID3D12GraphicsCommandList, key: usize, name: &str) {
+        if self.keys.last() == Some(&key) {
+            return;
+        }
+        let Some(ring) = mark_ring() else {
+            return;
+        };
+        let Some(at) = self.take(false) else {
+            return;
+        };
+        // SAFETY: an open list; the timestamp is inside the heap.
+        unsafe { list.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+        self.keys.push(key);
+        named(key, name);
+    }
+
+    /// The last mark, and the list's timestamps resolved into the ring's
+    /// read-back buffer; read when its frame has run ([`marks_line`]).
+    fn close(mut self, list: &ID3D12GraphicsCommandList) {
+        let Some(ring) = mark_ring() else {
+            return;
+        };
+        if self.keys.is_empty() {
+            return;
+        }
+        let Some(at) = self.take(true) else {
+            return;
+        };
+        // SAFETY: an open list; timestamps inside the heap, each block's
+        // read-back place inside the buffer (eight bytes a timestamp).
+        unsafe {
+            list.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, at);
+            for &(first, used) in &self.blocks {
+                list.ResolveQueryData(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, used, &ring.back, 8 * u64::from(first));
+            }
+        }
+        self.keys.push(CLOSE);
+        let mut sums = MARK_SUMS.lock().unwrap_or_else(|e| e.into_inner());
+        let sums = sums.get_or_insert_with(Default::default);
+        sums.closed.push(Closed {
+            open: self,
+            frame: crate::frame::current(),
+        });
+        if sums.closed.len().is_multiple_of(1024) {
+            read_marks(ring, sums, crate::frame::current());
+        }
+    }
+}
+
+/// A list's marks after its close, until its frame has run.
+struct Closed {
+    open: Open,
+    frame: u64,
+}
+
+#[derive(Default)]
+struct MarkSums {
+    closed: Vec<Closed>,
+    /// By key: stretches, ticks, the longest stretch's ticks.
+    kinds: HashMap<usize, (u64, u64, u64)>,
+    /// Lists read, and lists whose marks were never written.
+    lists: u64,
+    lost: u64,
+}
+
+static MARK_SUMS: Mutex<Option<MarkSums>> = Mutex::new(None);
+static MARK_NAMES: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
+
+/// `key`'s name, kept once (each thread asks the shared map once a key).
+fn named(key: usize, name: &str) {
+    thread_local! {
+        static KNOWN: std::cell::RefCell<std::collections::HashSet<usize>> = std::cell::RefCell::new(Default::default());
+    }
+    if KNOWN.with(|k| k.borrow_mut().insert(key)) {
+        let mut names = MARK_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        names.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| name.to_owned());
+    }
+}
+
+/// A mark into the title's host list whose marks `slot` holds: at its start
+/// (`start`, after a reset: the marks of its last recording are dropped) or
+/// where the work recorded becomes of `key`.
+pub(crate) fn mark(slot: &Mutex<Option<Open>>, list: &ID3D12GraphicsCommandList, key: usize, name: &str, start: bool) {
+    if !marks_on() {
+        return;
+    }
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if start {
+        *slot = None;
+    }
+    // (A list used before its first reset: its start is here.)
+    slot.get_or_insert_with(Open::default).mark(list, key, name);
+}
+
+/// The close of the title's host list whose marks `slot` holds.
+pub(crate) fn mark_close(slot: &Mutex<Option<Open>>, list: &ID3D12GraphicsCommandList) {
+    if !marks_on() {
+        return;
+    }
+    if let Some(open) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        open.close(list);
+    }
+}
+
+/// The start of one of our own lists, one stretch of `key` to its close
+/// ([`own_close`]); `None` without the marks.
+pub(crate) fn own_open(list: &ID3D12GraphicsCommandList, key: usize, name: &str) -> Option<Open> {
+    if !marks_on() {
+        return None;
+    }
+    let mut open = Open::default();
+    open.mark(list, key, name);
+    Some(open)
+}
+
+/// The close of one of our own lists that [`own_open`] marked.
+pub(crate) fn own_close(list: &ID3D12GraphicsCommandList, open: Option<Open>) {
+    if let Some(open) = open {
+        open.close(list);
+    }
+}
+
+/// Reads the marks of lists whose frames have run.
+fn read_marks(ring: &Ring, sums: &mut MarkSums, now: u64) {
+    let closed = std::mem::take(&mut sums.closed);
+    let mut ticks: Vec<u64> = Vec::new();
+    for c in closed {
+        if c.frame + 3 > now {
+            sums.closed.push(c);
+            continue;
+        }
+        ticks.clear();
+        for &(first, used) in &c.open.blocks {
+            for i in first..first + used {
+                // SAFETY: inside the mapping; the card writes whole words.
+                ticks.push(unsafe { (ring.data as *const u64).add(i as usize).read_volatile() });
+            }
+        }
+        if ticks.contains(&0) {
+            if c.frame + 30 > now {
+                sums.closed.push(c);
+            } else {
+                sums.lost += 1;
+            }
+            continue;
+        }
+        for &(first, used) in &c.open.blocks {
+            // SAFETY: as above; the CPU clears what it read.
+            unsafe { std::ptr::write_bytes((ring.data as *mut u64).add(first as usize), 0, used as usize) };
+        }
+        sums.lists += 1;
+        for (i, pair) in ticks.windows(2).enumerate() {
+            let took = pair[1].saturating_sub(pair[0]);
+            let e = sums.kinds.entry(c.open.keys[i]).or_default();
+            *e = (e.0 + 1, e.1 + took, e.2.max(took));
+        }
+    }
+}
+
+/// For the frame-rate line: the marked stretches since the last one, per
+/// frame, the heaviest forty as larp prints its own.
+pub(crate) fn marks_line(frames: f64) {
+    let Some(ring) = MARK_RING.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let mut guard = MARK_SUMS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(sums) = guard.as_mut() else {
+        return;
+    };
+    read_marks(ring, sums, crate::frame::current());
+    let ms = |ticks: u64| ticks as f64 / ring.ticks_per_ms;
+    let names = MARK_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let name = |key: usize| -> String {
+        names.as_ref().and_then(|n| n.get(&key)).cloned().unwrap_or_else(|| format!("{key:#x}"))
+    };
+    let all: u64 = sums.kinds.values().map(|k| k.1).sum();
+    let mut top: Vec<(usize, (u64, u64, u64))> = sums.kinds.drain().collect();
+    top.sort_unstable_by_key(|(_, (_, t, _))| std::cmp::Reverse(*t));
+    let kinds = top.len();
+    let heaviest: Vec<String> = top
+        .into_iter()
+        .take(40)
+        .map(|(key, (n, t, longest))| format!("{} {:.3} ({:.1}, {:.3})", name(key), ms(t) / frames, n as f64 / frames, ms(longest)))
+        .collect();
+    tracing::info!(
+        "the card's time by what ran, marked where the kind of work changes (VICTORY_CARD_MARKS=1), per frame: {:.2} ms in \
+         {} kinds and {:.1} lists, {:.1} lists never written; the heaviest as ms a frame (stretches a frame, the longest \
+         stretch in ms): {}",
+        ms(all) / frames,
+        kinds,
+        sums.lists as f64 / frames,
+        sums.lost as f64 / frames,
+        heaviest.join("; ")
+    );
+    sums.lists = 0;
+    sums.lost = 0;
+}

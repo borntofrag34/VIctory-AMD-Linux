@@ -433,6 +433,7 @@ struct BuildStamps<'a>(&'a HostList, Option<usize>, usize, &'static str);
 #[cfg(feature = "diagnostics")]
 impl<'a> BuildStamps<'a> {
     fn new(list: &'a HostList, key: usize, name: &'static str) -> Self {
+        list.mark_work(key, name);
         BuildStamps(list, crate::host::rtstamps::before(&list.list), key, name)
     }
 }

@@ -179,6 +179,10 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(feature = "diagnostics")]
     crate::host::rtstamps::line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::host::rtstamps::marks_line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::host::rec::census::line(frames);
 }
 
 #[cfg(test)]

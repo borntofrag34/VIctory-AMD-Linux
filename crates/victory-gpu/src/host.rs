@@ -1824,6 +1824,10 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// With `VICTORY_CARD_MARKS`: the marks of the recording going on
+    /// ([`rtstamps::marks_on`]).
+    #[cfg(feature = "diagnostics")]
+    marks: Mutex<Option<rtstamps::Open>>,
     /// A pass of ours was recorded in the middle of the title's commands
     /// (the depth plane's, [`HostList::twin_use`]): it set a pipeline, a
     /// root signature, a target, viewport and scissor of its own, and the
@@ -5915,6 +5919,8 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                marks: Mutex::default(),
             })
         }
     }
@@ -6163,6 +6169,8 @@ impl Host {
                     list.Reset(allocator, None)?;
                     #[cfg(feature = "diagnostics")]
                     let stamp = rtstamps::before(list);
+                    #[cfg(feature = "diagnostics")]
+                    let marked = rtstamps::own_open(list, 4, "ours: card copies sent up and hashed");
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
@@ -6311,6 +6319,8 @@ impl Host {
                     }
                     #[cfg(feature = "diagnostics")]
                     rtstamps::after(list, stamp, rtstamps::Kind::Other, 4, "ours: card copies sent up and hashed");
+                    #[cfg(feature = "diagnostics")]
+                    rtstamps::own_close(list, marked);
                     list.Close()?;
                     // (Ahead of the submission's own sends: the copies it
                     // names and its buffers may be memory just made.)
@@ -6401,6 +6411,8 @@ impl Host {
                     list.Reset(allocator, None)?;
                     #[cfg(feature = "diagnostics")]
                     let stamp = rtstamps::before(list);
+                    #[cfg(feature = "diagnostics")]
+                    let marked = rtstamps::own_open(list, 5, "ours: compares of the card copies");
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -6511,6 +6523,8 @@ impl Host {
                     }
                     #[cfg(feature = "diagnostics")]
                     rtstamps::after(list, stamp, rtstamps::Kind::Other, 5, "ours: compares of the card copies");
+                    #[cfg(feature = "diagnostics")]
+                    rtstamps::own_close(list, marked);
                     list.Close()?;
                     list.cast()
                 })()
@@ -8479,6 +8493,13 @@ impl Host {
 }
 
 impl HostList {
+    /// With `VICTORY_CARD_MARKS`: the work recorded from here on is of `key`
+    /// (a pipeline's state object, or a kind of ours), named `name`.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn mark_work(&self, key: usize, name: &str) {
+        rtstamps::mark(&self.marks, &self.list, key, name, false);
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -8567,6 +8588,15 @@ impl HostList {
         self.card_budget_out();
         self.take_coming();
         self.deferred().summarize();
+        #[cfg(feature = "diagnostics")]
+        // (A list with nothing recorded is not sent, `skip_empty_lists`, or
+        // is a pooled list closed only to be reset by the next recording:
+        // its marks never run, and are let go.)
+        if self.untouched() && !self.list.ordered() {
+            *self.marks.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        } else {
+            rtstamps::mark_close(&self.marks, &self.list);
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -8694,6 +8724,8 @@ impl HostList {
             fail(format_args!("a host command list did not reset ({e})"));
         }
         self.list.opened();
+        #[cfg(feature = "diagnostics")]
+        rtstamps::mark(&self.marks, &self.list, rtstamps::LIST_START, "list start, before a draw or dispatch", true);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -9201,6 +9233,8 @@ impl HostList {
                 }
                 #[cfg(feature = "diagnostics")]
                 let stamp = rtstamps::before(list);
+                #[cfg(feature = "diagnostics")]
+                let marked = rtstamps::own_open(list, 3, "ours: preludes (textures sent up, twins, states)");
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(aliasing);
                 }
@@ -9218,6 +9252,8 @@ impl HostList {
                 }
                 #[cfg(feature = "diagnostics")]
                 rtstamps::after(list, stamp, rtstamps::Kind::Other, 3, "ours: preludes (textures sent up, twins, states)");
+                #[cfg(feature = "diagnostics")]
+                rtstamps::own_close(list, marked);
                 list.Close()
             })
         };
