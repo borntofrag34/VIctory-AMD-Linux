@@ -5309,3 +5309,11 @@ wait, from one run each way with the gfx engine's share sampled beside it (run p
 that name). Diagnostics builds say per frame what was read for the card in pages holding no GPU chunk, and the
 blocks left alone (`pager arena per frame` line). The arena's closing counts also give the blocks left alone since
 the start.
+
+**Turned by `VICTORY_AB`.** Turning it on during a run is safe as it is: a page read while the switch was off has no
+mark, and the next reader names it, so it goes back under the guards before that reader's asking. Turning it off is
+not safe without a fix, which came after the merge (branch `arena-ab`): nothing names pages while the switch is off,
+so the pages it left alone would stay published, known by their bits, and an asking with the switch off would keep
+the bytes it copied before. Now the first thread to see the switch off clears the published bits of every arena page
+in both windows, and the other threads wait for it. A publisher that saw the switch on checks it again after setting
+a bit. Diagnostics builds only: without `VICTORY_AB`, the switch never changes during a run.

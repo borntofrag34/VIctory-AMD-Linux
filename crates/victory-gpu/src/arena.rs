@@ -63,7 +63,51 @@ pub(crate) fn gpu_only() -> bool {
     }
     #[cfg(not(test))]
     {
-        crate::toggled!("VICTORY_ARENA_GPU_ONLY")
+        let on = crate::toggled!("VICTORY_ARENA_GPU_ONLY");
+        #[cfg(feature = "diagnostics")]
+        seen(on);
+        on
+    }
+}
+
+/// While `VICTORY_AB` turns [`gpu_only`] (diagnostics builds): 1 when it was
+/// last seen on, 2 while a thread that saw it off clears what that left
+/// behind, 0 when nothing is.
+#[cfg(feature = "diagnostics")]
+static SEEN: AtomicU8 = AtomicU8::new(0);
+
+/// [`gpu_only`] was seen `on`. The pages left alone while it was on were
+/// published without a guard (`watch`'s `publish_unread`), and with it off
+/// nothing names them any more ([`named`]): so the first thread to see it
+/// off takes every arena page's bits away, in both windows, before it goes
+/// on, and the others wait for that. Every reader names its range before it
+/// asks, so no asking with the switch off finds a page still known by its
+/// bits (a publisher that saw it on looks again after setting a bit).
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn seen(on: bool) {
+    let was = SEEN.load(Relaxed);
+    if on {
+        if was == 0 {
+            let _ = SEEN.compare_exchange(0, 1, SeqCst, Relaxed);
+        }
+    } else if was != 0 {
+        turned_off();
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+#[cold]
+fn turned_off() {
+    if SEEN.compare_exchange(1, 2, SeqCst, Relaxed).is_ok() {
+        if let Some(ar) = ARENA.get() {
+            crate::watch::arena_asked_again(ar.a, ar.b, ar.len);
+        }
+        SEEN.store(0, SeqCst);
+    } else {
+        while SEEN.load(SeqCst) == 2 {
+            std::thread::yield_now();
+        }
     }
 }
 

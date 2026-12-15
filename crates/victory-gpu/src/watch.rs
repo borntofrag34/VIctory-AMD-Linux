@@ -2567,6 +2567,25 @@ impl Bits {
         }
     }
 
+    /// Clears the bits of `[first, last)`, a word at a time.
+    #[cfg_attr(not(any(feature = "diagnostics", test)), allow(dead_code))]
+    fn clear_range(&self, first: usize, last: usize) {
+        let mut block = first;
+        while block < last {
+            let word = block / 64;
+            let until = ((word + 1) * 64).min(last);
+            let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+            match self.piece(word) {
+                Some(piece) => {
+                    piece[word % Bits::WORDS].fetch_and(!mask, std::sync::atomic::Ordering::SeqCst);
+                    block = until;
+                }
+                // None of the piece's are set.
+                None => block = (word / Bits::WORDS + 1) * Bits::WORDS * 64,
+            }
+        }
+    }
+
     /// Whether a bit of `[first, last)` is set.
     fn any(&self, first: usize, last: usize) -> bool {
         let mut block = first;
@@ -3108,6 +3127,17 @@ pub(crate) fn arena_page_asked_again(a: usize, b: usize) {
     PUBLISHED.clear(b / BLOCK);
 }
 
+/// The same for the whole arena, `len` bytes at `a` (window A) and `b`
+/// (window B): `VICTORY_AB` turned `VICTORY_ARENA_GPU_ONLY` off, and the
+/// pages it left alone must not stay known by their bits
+/// ([`crate::arena::gpu_only`]). The clean ones are published again at
+/// their next asking.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn arena_asked_again(a: usize, b: usize, len: usize) {
+    PUBLISHED.clear_range(a / BLOCK, (a + len).div_ceil(BLOCK));
+    PUBLISHED.clear_range(b / BLOCK, (b + len).div_ceil(BLOCK));
+}
+
 /// Of `candidates`, blocks of word `word`, those that are pager arena pages
 /// the guards leave alone ([`crate::arena::unread`]) while
 /// `VICTORY_ARENA_GPU_ONLY` is on: nothing the card reads is there, so they
@@ -3177,7 +3207,9 @@ fn publish_unread(word: usize, unread: u64) {
     for bit in BitsOf(unread) {
         let page = word * 64 + bit;
         PUBLISHED.set(page);
-        if !crate::arena::unread(page * BLOCK) || BESIDE.any(page, page + 1) {
+        // (The switch looked at again too: turned off by `VICTORY_AB` since,
+        // the arena's bits may have been taken away before this one was set.)
+        if !crate::arena::unread(page * BLOCK) || BESIDE.any(page, page + 1) || !crate::arena::gpu_only() {
             PUBLISHED.clear(page);
         }
     }
@@ -6352,6 +6384,24 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// A range of bits is cleared whole, across words and pieces, and
+    /// nothing around it.
+    #[test]
+    fn a_range_of_bits_is_cleared_and_nothing_around_it() {
+        let bits = Bits::new();
+        let piece = Bits::WORDS * 64;
+        for block in [piece - 70, piece - 65, piece - 1, piece, piece + 63, piece + 64, piece + 200] {
+            bits.set(block);
+        }
+        bits.clear_range(piece - 65, piece + 64);
+        let has = |block: usize| bits.any(block, block + 1);
+        assert!(has(piece - 70) && has(piece + 64) && has(piece + 200));
+        assert!(!bits.any(piece - 65, piece + 64));
+        // A piece never made is gone past.
+        bits.clear_range(5 * piece, 7 * piece + 3);
+        assert!(has(piece + 200));
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
