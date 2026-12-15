@@ -235,7 +235,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   footprints aligned from the range's start and not from a rounded base (PR #1143, delacor;
   `VICTORY_FOOTPRINT_RELATIVE`, issue #121). In the translator: a skip over a numeric scalar that is
   read after its join taken wave-wide, as the console takes it, in programs without a group
-  barrier (`scalar_execz_splits`, PR #1115, 6a629a7a, delacor, from larp #4114; issue #68).
+  barrier (`scalar_execz_splits`, PR #1115, 6a629a7a, delacor, from larp #4114; issue #68). A slot's view of a ray-tracing
+  top level made again when the structure moved between its reading and the slot's noting (PR #1239, part 1;
+  `VICTORY_HWRT_TLAS_RECHECK`, issue #165).
 - **[TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay)**: descriptor heap fixes, the
   clean test of a range by words, pipeline stream bounds, XAsync's state, host lists landed
   by a helper thread.
@@ -310,13 +312,19 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   maxima (`VICTORY_MESH_EXACT`, on; `=0`: the maxima; issue #151).
   From larp 86f734ef4f's `crates/larp-gpu/src/cardzones.rs` (`LARP_CARD_TIMES`): the card's time
   marked with one timestamp wherever the kind of work changes, in diagnostics builds
-  (`VICTORY_CARD_MARKS=1`, off; issue #148).
+  (`VICTORY_CARD_MARKS=1`, off; issue #148). From iceboerg00/larp-amd PR #1364 (`keep_replaced`): a
+  ray-tracing structure replaced at its title address held by the list that replaces it until its reset
+  (`VICTORY_HWRT_KEEP_REPLACED`, issue #165).
 - **[VictoryX-dev/Revive](https://github.com/VictoryX-dev/Revive)** (Szabolcs05): the port of
   larp-amd's exact mesh output counts ours follows, without larp-amd's report buffer (PR #138,
   70b5a4b).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.
+- **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)** and
+  **[thehexieoss/soda](https://github.com/thehexieoss/soda)**: a top level's instance whose transform is no number,
+  infinite, past 1e10 or flattened given the identity and mask 0 (clancy fda86e86, 520ef39), a decoded vertex
+  position past 1e10 made a NaN (soda 8288501d, after larp #2004); `VICTORY_HWRT_INSTANCE_GUARD`, issue #165.
 - **[Edynu/larp-amd-rdna](https://github.com/Edynu/larp-amd-rdna)**: guards for more recording
   threads (e8a86d35f, 790d789bf, 03205382c): a phase moved to the front only while the title's
   spare command-buffer tokens are 16 or more, a push onto the full ring of 128 render jobs waits

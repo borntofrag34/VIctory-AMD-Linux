@@ -5402,3 +5402,33 @@ save, ray tracing on, per frame on all threads (runs ptg1 with `=0`, ptg2 on):
 Series pth and pti (6 rounds by turns, filmed): pool 42.6 -> 42.8 fps, p90 low 31.9 -> 31.9. Café 63.8 -> 63.6 (lower
 in the three pairs of pth, higher in the three of pti), interview 89.3 -> 89.2. Films alike, no card line. The time
 saved is about 0.6 ms a frame on all recording threads, too little to show as fps.
+
+### Ray-tracing robustness from the watch: instances out of bound or flat, replaced structures kept, TLAS views checked again (`VICTORY_HWRT_INSTANCE_GUARD`, `VICTORY_HWRT_KEEP_REPLACED`, `VICTORY_HWRT_TLAS_RECHECK`, on; issue #165, 2026-12-15)
+
+Three preventive fixes in our ray-tracing runtime (`hwrt.rs`, `descriptor/host.rs`), none in the translator. No fault
+of ours is tied to them; they remove ways for a trace to walk into values or memory that are not there.
+
+- `VICTORY_HWRT_INSTANCE_GUARD` (on; `0`: as before). In the instance pass before each TLAS build (`REMAP_HLSL`), an
+  instance whose 3x4 transform holds a value that is no number, infinite or past 1e10 (`(bits & 0x7FFFFFFF) >
+  0x501502F9`), or whose 3x3 part has no inverse (`|det| < 1e-20`: flattened along an axis or shrunk to a point), gets
+  the identity and mask 0. It keeps its place in the array, so instance indices do not move, and keeps its id,
+  contribution and structure; no ray meets it. The flags byte keeps its four D3D12 flags (the title can set 0xC0
+  there). A decoded quantised vertex position past the same bound becomes a quiet NaN, an inactive triangle. From
+  ka1qux/clancy-larp `fda86e86` and `520ef39`, and thehexieoss/soda `8288501d` (port of larp #2004). A Rust twin of
+  the rule is tested against the pass run on the card.
+- `VICTORY_HWRT_KEEP_REPLACED` (on; `0`: as before). A structure replaced at its title address (a BLAS built again
+  with another shape, a refit given a new destination, a TLAS outgrown, a copy over another) is held by the list that
+  builds or copies over it until that list is reset. Before, its buffer was retired after the submissions already sent
+  or queued only, so a list translated before the replacement but submitted after it, tracing a TLAS built over the
+  old BLAS, was not covered. A list dropped without a reset lets it go with the rest of what it kept. From
+  iceboerg00/larp-amd PR #1364.
+- `VICTORY_HWRT_TLAS_RECHECK` (on; `0`: as before). After a slot is noted as a TLAS view, the buffer it holds is
+  compared with the TLAS at its title address now, and the view is made again if the TLAS moved to a new buffer between
+  the reading of its address and the noting (a window `refresh_tlas_views` cannot see). From lobomfz/VIctory-xmem PR
+  #1239, part 1 only.
+
+Counters, in the TLAS log line (`hwrt: built native DXR TLAS`): `instances_out_of_bound`, `instances_flat`,
+`instance_flags_cut`, `vertices_nan`, `kept_replaced_blas`, `kept_replaced_tlas`, `tlas_views_remade`, and `frame`.
+Boat save, ray tracing on, 165 s (run rr0-count, about 10,200 frames): 0 out of bound, 226,876 flat instances masked
+(most at the pool, about 75 a frame there), 0 flag bytes cut, 0 vertices made NaN, 13,946 BLAS and 5 TLAS kept by the
+list that replaced them (about 1.4 a frame), 0 views made again. No card line.
