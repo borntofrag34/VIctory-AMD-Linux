@@ -4802,6 +4802,10 @@ impl HostHeap {
     }
 
     fn mirror_inner(&self, index: u32, handle: u64, for_draw: bool, record_change: bool) -> Option<View> {
+        #[cfg(feature = "diagnostics")]
+        let mut lap = if for_draw { crate::copystat::lap_clock() } else { None };
+        #[cfg(feature = "diagnostics")]
+        use crate::copystat::{finer, lap as lapped};
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -4850,11 +4854,15 @@ impl HostHeap {
             return None;
         };
         if shown != key {
+            #[cfg(feature = "diagnostics")]
+            lapped(finer::MIRROR_LOCK, 1, &mut lap);
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
             // (When this slot's lock is let go: a lock at a time.)
             let stale = self.note_buffer_inner(index, Some(&view), for_draw, record_change);
+            #[cfg(feature = "diagnostics")]
+            lapped(finer::MIRROR_NOTE, 1, &mut lap);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
@@ -4939,6 +4947,8 @@ impl HostHeap {
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
                 self.unmake_stale(index, stale);
+                #[cfg(feature = "diagnostics")]
+                lapped(finer::MIRROR_LATER, 1, &mut lap);
                 return Some(view);
             }
             #[cfg(feature = "diagnostics")]
@@ -4947,11 +4957,23 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
+            #[cfg(feature = "diagnostics")]
+            lapped(finer::MIRROR_CHECKS, 1, &mut lap);
             let kept = if later {
                 None
             } else {
                 make_twinned(&view, self.at(index), self.twin(index), self.sampler)
             };
+            #[cfg(feature = "diagnostics")]
+            lapped(
+                match view {
+                    View::Shader(..) if is_texture_view(&view) => finer::MAKE_SHADER,
+                    View::Placed(false, ..) if is_texture_view(&view) => finer::MAKE_PLACED,
+                    _ => finer::MAKE_OTHER,
+                },
+                1,
+                &mut lap,
+            );
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
@@ -4963,7 +4985,11 @@ impl HostHeap {
             self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
+            #[cfg(feature = "diagnostics")]
+            lapped(finer::MIRROR_REST, 1, &mut lap);
             self.unmake_stale(index, stale);
+            #[cfg(feature = "diagnostics")]
+            lapped(finer::MIRROR_STALE, 1, &mut lap);
         }
         Some(view)
     }

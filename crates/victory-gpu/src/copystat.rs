@@ -1801,7 +1801,26 @@ pub(crate) mod finer {
     pub(crate) const FLUSH_RETIRED: u8 = 23;
     /// Of [`END_FLUSH`]: the batch's vectors given back to the thread.
     pub(crate) const FLUSH_BACK: u8 = 24;
-    pub(crate) const COUNT: usize = 25;
+    /// A mirror for a draw that makes its slot (`HostHeap::mirror_inner`):
+    /// the record read and the slot's lock taken.
+    pub(crate) const MIRROR_LOCK: u8 = 25;
+    /// Of it: the views of the memory it shows told (`note_buffer_inner`).
+    pub(crate) const MIRROR_NOTE: u8 = 26;
+    /// Of it: the view made, a shader view of a texture object.
+    pub(crate) const MAKE_SHADER: u8 = 27;
+    /// Of it: the view made, a view of a texture the title placed.
+    pub(crate) const MAKE_PLACED: u8 = 28;
+    /// Of it: the view made, another view.
+    pub(crate) const MAKE_OTHER: u8 = 29;
+    /// Of it: put in place, twin, kept resource, keys.
+    pub(crate) const MIRROR_REST: u8 = 30;
+    /// Of it: the stale slots let go (`unmake_stale`).
+    pub(crate) const MIRROR_STALE: u8 = 31;
+    /// Of it: the slot shown later (a texture new to it), not made.
+    pub(crate) const MIRROR_LATER: u8 = 32;
+    /// Of it: the checks before the making (kept views, shown later).
+    pub(crate) const MIRROR_CHECKS: u8 = 33;
+    pub(crate) const COUNT: usize = 34;
     pub(super) const NAMES: [&str; COUNT] = [
         "title, cached, nothing (not a texture or no title slot)",
         "title, cached, its slot noted already (checked only)",
@@ -1828,6 +1847,15 @@ pub(crate) mod finer {
         "end, of it the copies' ranges",
         "end, of it resources let go (resources)",
         "end, of it the vectors given back",
+        "mirror made, record read and lock taken",
+        "mirror made, memory told (note_buffer_inner)",
+        "mirror made, view made, texture object",
+        "mirror made, view made, placed texture",
+        "mirror made, view made, other",
+        "mirror made, put, twin, kept, keys",
+        "mirror made, stale slots let go",
+        "mirror made, shown later instead (new texture)",
+        "mirror made, checks before the making",
     ];
 }
 
