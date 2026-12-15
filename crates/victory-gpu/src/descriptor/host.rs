@@ -4070,26 +4070,18 @@ impl HostHeap {
                 let twin = twinned(&view);
                 #[cfg(feature = "diagnostics")]
                 let (make_clock, device_before) = (crate::copystat::lap_clock(), views_diag::device_ns());
-                let (kept, served) = shared_views::make_pair(&view, views.slot(at), views.slot(at + 1));
-                let Some(kept) = kept else {
+                let Some(kept) = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)), false) else {
                     return MakeListed::NotCached(view);
                 };
                 #[cfg(feature = "diagnostics")]
-                let homes = match (make_clock, served) {
-                    (clock, Some(homes)) => {
-                        let ns = clock.map_or(0, |at| at.elapsed().as_nanos() as u64);
-                        crate::copystat::view_shared(crate::copystat::views::SHARED_SERVED, 1, ns);
-                        homes
-                    }
-                    (Some(at), None) => {
+                let homes = match make_clock {
+                    Some(at) => {
                         let ns = at.elapsed().as_nanos() as u64;
                         let device = views_diag::device_ns().saturating_sub(device_before);
                         views_diag::made(&view, key, [ns, view_ns, device])
                     }
-                    (None, None) => (0, 0),
+                    None => (0, 0),
                 };
-                #[cfg(not(feature = "diagnostics"))]
-                let _ = served;
                 let word = view_stride(&view).unwrap_or(0) | view_kind(&view);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
@@ -5642,60 +5634,6 @@ thread_local! {
     static LIST_VIEWS_SLOTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-thread_local! {
-    /// The copies the last buffer view this thread made was made of (their
-    /// numbers: its buffer's, and the one it is on, the same or its own
-    /// bytes': [`view_home`]), for [`shared_views`].
-    static MADE_ON: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
-}
-
-/// The ask of a buffer view's making, as [`buffer_srv`] and [`buffer_uav`]
-/// make it: the title address and bytes of its buffer, and the start, bytes
-/// and kind of its elements ([`view_home`]).
-fn buffer_ask(view: &View) -> Option<(u64, u64, u64, u64, (u32, bool, u32))> {
-    const BUFFER: u32 = 1;
-    let (address, len, words, unordered): (u64, u64, &[u32; 10], bool) = match view {
-        View::Placed(unordered, resource, desc) if resource[0] == BUFFER => (
-            u64::from(desc[10]) | u64::from(desc[11]) << 32,
-            u64::from(resource[4]) | u64::from(resource[5]) << 32,
-            desc[..10].try_into().ok()?,
-            *unordered,
-        ),
-        View::Shader(r, Some(d)) if d[1] == BUFFER => {
-            let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
-            (data as u64, len, d, false)
-        }
-        View::Unordered(r, _, Some(d)) if d[1] == BUFFER => {
-            let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
-            (data as u64, len, d, true)
-        }
-        _ => return None,
-    };
-    if len == 0 {
-        return None;
-    }
-    // SAFETY: buffer views' union members.
-    let (first, count, kind) = unsafe {
-        if unordered {
-            let d = uav_desc(words);
-            let b = d.Anonymous.Buffer;
-            (b.FirstElement, b.NumElements, (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format.0 as u32))
-        } else {
-            let d = srv_desc(words);
-            let b = d.Anonymous.Buffer;
-            (b.FirstElement, b.NumElements, (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format.0 as u32))
-        }
-    };
-    let unit = if kind.0 > 0 {
-        u64::from(kind.0)
-    } else if kind.1 {
-        4
-    } else {
-        crate::resource::element(kind.2).map_or(0, |(bytes, _)| bytes)
-    };
-    Some((address, len, address + first * unit, u64::from(count) * unit, kind))
-}
-
 /// Copies the view just made at `at` to `twin` when `same` (the twin's
 /// description is the view's) and [`twin_copy`], if `at` is a slot D3D12
 /// copies from: one of a heap the card does not see, this thread's own
@@ -5834,7 +5772,6 @@ fn buffer_srv(
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
     let mut shadow = crate::shadow::find(address, len)?;
-    let found = shadow.id();
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
@@ -5947,7 +5884,6 @@ fn buffer_srv(
     }
     #[cfg(feature = "diagnostics")]
     views_diag::device_time(device_clock);
-    MADE_ON.set(Some((found, shadow.id())));
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -5964,7 +5900,6 @@ fn buffer_uav(
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
     let mut shadow = crate::shadow::find(address, len)?;
-    let found = shadow.id();
     let unit = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
@@ -6094,7 +6029,6 @@ fn buffer_uav(
     }
     #[cfg(feature = "diagnostics")]
     views_diag::device_time(device_clock);
-    MADE_ON.set(Some((found, shadow.id())));
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -8202,145 +8136,6 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         bytes
     }
 
-    /// A shader view of placed buffer memory at `address` (4 KiB of it), as
-    /// the title describes it.
-    fn placed_view(address: u64, words: [u32; 10]) -> View {
-        let resource: [u32; 14] = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&words);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        View::Placed(false, resource, desc)
-    }
-
-    /// `v` into this thread's own pair of slots (over null views) through
-    /// the cache shared by threads, or with it off (`fresh`): made, served
-    /// from the cache, the pair's bytes.
-    fn shared_pair(v: &View, fresh: bool) -> (bool, bool, Vec<u8>, Vec<u8>) {
-        let (at, twin) = (staged(false, 0).expect("slots"), staged(false, 1).expect("slots"));
-        null_buffer_view(at);
-        null_buffer_view(twin);
-        shared_views::ON_HERE.set(Some(!fresh));
-        let (kept, served) = shared_views::make_pair(v, at, twin);
-        shared_views::ON_HERE.set(None);
-        (kept.flatten().is_some(), served.is_some(), slot_bytes(at), slot_bytes(twin))
-    }
-
-    /// [`shared_pair`] on another thread.
-    fn shared_pair_elsewhere(v: &View) -> (bool, bool, Vec<u8>, Vec<u8>) {
-        let v = v.clone();
-        std::thread::spawn(move || shared_pair(&v, false)).join().expect("the thread")
-    }
-
-    /// A raw or structured view of placed memory that one thread made is
-    /// served to another, with the bytes of a making, while a making would
-    /// take the same copies: not after its buffer is let go and made again
-    /// at the same address (a new copy), not when its memory is seen through
-    /// another copy, not for a record rewritten with other words, and never
-    /// a typed view. (The cache on here, whatever `VICTORY_SHARED_VIEWS` says.)
-    #[test]
-    fn shared_views_serve_another_threads_making_while_its_copies_live() {
-        if host().is_none() || staged(false, 0).is_none() {
-            return; // no host GPU here
-        }
-        let memory = vec![0u64; 1 << 13];
-        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
-        let key = start as usize;
-        let raw = placed_view(start, [39, 1, 5768, 0, 0, 0, 32, 0, 1, 0]);
-        let structured = placed_view(start + 256, [0, 1, 5768, 0, 0, 0, 4, 24, 0, 0]);
-        let typed = placed_view(start, [42, 1, 5768, 0, 0, 0, 32, 0, 0, 0]);
-        let rewritten = placed_view(start + 512, [39, 1, 5768, 0, 0, 0, 32, 0, 1, 0]);
-        crate::shadow::register(key, start, 1 << 14);
-        let seen: Vec<_> = [&raw, &structured, &typed]
-            .into_iter()
-            .map(|v| (shared_pair(v, true), shared_pair(v, false), shared_pair_elsewhere(v)))
-            .collect();
-        // Its buffer let go and made again at the same address: a new copy.
-        crate::shadow::unregister(key, start);
-        crate::shadow::register(key, start, 1 << 14);
-        let renewed = (shared_pair(&raw, true), shared_pair_elsewhere(&raw), shared_pair_elsewhere(&raw));
-        // The record rewritten: other words.
-        let other = (shared_pair(&rewritten, true), shared_pair_elsewhere(&rewritten));
-        crate::shadow::unregister(key, start);
-        // No buffer there any more: the memory seen through another copy.
-        let loose = (shared_pair(&raw, true), shared_pair_elsewhere(&raw));
-        drop(memory);
-        for (name, (fresh, here, there)) in ["raw", "structured", "typed"].into_iter().zip(seen) {
-            assert!(fresh.0 && here.0 && there.0, "{name}: made");
-            assert!(!fresh.1 && !here.1, "{name}: made, not served");
-            assert_eq!((&here.2, &here.3), (&fresh.2, &fresh.3), "{name}: the making's bytes");
-            assert_eq!(there.1, name != "typed", "{name}: served to another thread");
-            assert_eq!((&there.2, &there.3), (&fresh.2, &fresh.3), "{name}: the making's bytes, served");
-        }
-        let (fresh, first, second) = &renewed;
-        assert!(fresh.0 && first.0 && !first.1, "a new copy: made again");
-        assert!(second.1, "then served");
-        assert_eq!((&first.2, &first.3, &second.2, &second.3), (&fresh.2, &fresh.3, &fresh.2, &fresh.3));
-        let (fresh, there) = other;
-        assert!(fresh.0 && there.0 && !there.1, "another record: made");
-        assert_eq!((&there.2, &there.3), (&fresh.2, &fresh.3));
-        assert_ne!(fresh.2, renewed.0.2, "other bytes");
-        let (fresh, there) = loose;
-        assert!(!there.1, "another copy: not served");
-        assert_eq!(there.0, fresh.0);
-        assert_eq!((&there.2, &there.3), (&fresh.2, &fresh.3));
-    }
-
-    /// Four threads at once made and were served 48,000 views of placed
-    /// memory from the cache shared by threads, more than it holds: every
-    /// pair served has the bytes of a making. An entry not served for its
-    /// idle frames is dropped at the next keeping in its shard.
-    #[test]
-    fn shared_views_hold_under_threads_at_once() {
-        if host().is_none() || staged(false, 0).is_none() {
-            return; // no host GPU here
-        }
-        let memory = vec![0u64; 1 << 16];
-        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
-        crate::shadow::register(start as usize, start, 1 << 18);
-        // 36,000 raw views: the cache holds 32,768.
-        let views: Vec<View> = (0..3000u64)
-            .flat_map(|k| (1..=12u32).map(move |c| placed_view(start + 64 * k, [39, 1, 5768, 0, 0, 0, 16 * c, 0, 1, 0])))
-            .collect();
-        let views = std::sync::Arc::new(views);
-        let threads: Vec<_> = (0..4usize)
-            .map(|t| {
-                let views = views.clone();
-                std::thread::spawn(move || {
-                    let (mut served, mut wrong) = (0usize, 0usize);
-                    for i in 0..12_000usize {
-                        let v = &views[(i * 7 + t * 9_000) % views.len()];
-                        let fresh = shared_pair(v, true);
-                        let got = shared_pair(v, false);
-                        served += usize::from(got.1);
-                        wrong += usize::from((got.0, &got.2, &got.3) != (fresh.0, &fresh.2, &fresh.3));
-                    }
-                    (served, wrong)
-                })
-            })
-            .collect();
-        let counts: Vec<(usize, usize)> = threads.into_iter().map(|t| t.join().expect("a thread")).collect();
-        // Idle: one view kept, frames on, another kept in its shard.
-        let old = &views[1];
-        let shard = shared_views::shard_of(old);
-        let kept_then = (shared_pair(old, false), shared_pair_elsewhere(old));
-        for _ in 0..=shared_views::TEST_IDLE {
-            crate::frame::test_advance();
-        }
-        // (A view not asked yet: one kept already would be served, not kept.)
-        let next = (0..3000u64)
-            .map(|k| placed_view(start + 64 * k + 32, [39, 1, 5768, 0, 0, 0, 16, 0, 1, 0]))
-            .find(|v| shared_views::shard_of(v) == shard);
-        let after = next.map(|next| (shared_pair(&next, false), shared_pair_elsewhere(old)));
-        crate::shadow::unregister(start as usize, start);
-        drop(memory);
-        let served: usize = counts.iter().map(|c| c.0).sum();
-        assert_eq!(counts.iter().map(|c| c.1).sum::<usize>(), 0, "pairs served unlike their making ({served} served)");
-        assert!(served > 0, "none served");
-        assert!(kept_then.1.1, "kept, served");
-        let (_, there) = after.expect("a view of the same shard");
-        assert!(!there.1, "dropped idle");
-    }
-
     /// What a slot is made as is made beside the heap and copied in whole: the
     /// slot's descriptor is the one the view has, and each thread makes its
     /// own.
@@ -9619,303 +9414,6 @@ thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Raw and structured buffer views of placed memory made by one recording
-/// thread, kept for the others (issue #148, `VICTORY_SHARED_VIEWS=1`; off by
-/// default: each thread makes its own). At the pool the
-/// recording threads made anew ~19,000 views a frame, most of them buffer
-/// views of placed memory their own caches ([`ListViews`]) had dropped at a
-/// change of the title's buffers; a fifth to a third of them were alive in
-/// another thread's cache.
-///
-/// An entry is the view as the title described it (its words: memory
-/// address, sizes, description) and the pair of descriptors made of it (the
-/// view and its raw twin) in a heap of the cache's own that the card does
-/// not see. It holds the copy's resource, as [`ListViews`] does, and it is
-/// served only when a making now would take the very same copies: the
-/// lookup the making does ([`crate::shadow::find`], then [`view_home`])
-/// gives copies of the same numbers as the making took (a copy's number is
-/// never given again: a buffer let go and made again, a copy of the view's
-/// own bytes made anew, other memory at the address all give others). A
-/// typed view is not kept here (vkd3d-proton may give it an object of its
-/// own).
-///
-/// Measured, it costs more than it saves (counting runs pvc2, pvc3, boat
-/// save, ray tracing on): a view served took 546 ns, a making 388 ns (with
-/// [`twin_copy`]), and each making kept cost ~330 ns more; `make_listed`
-/// took 20.8 ms a frame on all threads at the pool with it, 18.0 without.
-/// The proof a served view needs, the lookup of its copies, is most of a
-/// making's own cost: the device's part of a making is ~160 ns of 390.
-///
-/// A pair is written (after a making) and read (copied to a thread's slots)
-/// only under its shard's lock. A shard holds [`PER_SHARD`] pairs, taken
-/// again in turn (the entry kept longest goes), and drops the entries not
-/// served for [`IDLE`] frames.
-mod shared_views {
-    use super::{Kept, MADE_ON, View, buffer_ask, host, make_twinned, srv_desc, uav_desc, view_home};
-    use std::sync::Mutex;
-    use windows::Win32::Graphics::Direct3D12::*;
-
-    const SHARDS: usize = 64;
-    /// Pairs of descriptors a shard holds: 32,768 pairs in all, a heap of
-    /// 65,536 descriptors.
-    const PER_SHARD: u32 = 512;
-    /// Frames an entry not served stays.
-    const IDLE: u64 = 8;
-
-    struct Entry {
-        view: View,
-        homes: (u64, u64),
-        pair: u32,
-        kept: Kept,
-        used: u64,
-    }
-
-    #[derive(Default)]
-    struct Shard {
-        entries: std::collections::HashMap<u64, Entry, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-        /// Each pair's entry (its key), in the order they are taken again.
-        owners: Vec<Option<u64>>,
-        next: u32,
-        swept: u64,
-    }
-
-    struct Shared {
-        _heap: ID3D12DescriptorHeap,
-        start: usize,
-        step: usize,
-        shards: [Mutex<Shard>; SHARDS],
-    }
-    // SAFETY: descriptor heaps are free-threaded; a pair is read and written
-    // under its shard's lock only.
-    unsafe impl Send for Shared {}
-    // SAFETY: as above.
-    unsafe impl Sync for Shared {}
-
-    impl Shared {
-        fn slot(&self, shard: usize, pair: u32, which: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-            let pair = shard as u32 * PER_SHARD + pair;
-            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + (2 * pair + which) as usize * self.step }
-        }
-
-        /// The pair `from` copied to `to` (slots of heaps the card does not see).
-        fn copy(&self, to: [D3D12_CPU_DESCRIPTOR_HANDLE; 2], from: [D3D12_CPU_DESCRIPTOR_HANDLE; 2]) {
-            let Some(host) = host() else { return };
-            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            // SAFETY: slots of the cache's heap (under their shard's lock) and of
-            // the thread's own.
-            unsafe {
-                if to[1].ptr == to[0].ptr + self.step && from[1].ptr == from[0].ptr + self.step {
-                    host.device.CopyDescriptorsSimple(2, to[0], from[0], kind);
-                } else {
-                    host.device.CopyDescriptorsSimple(1, to[0], from[0], kind);
-                    host.device.CopyDescriptorsSimple(1, to[1], from[1], kind);
-                }
-            }
-        }
-    }
-
-    fn shared() -> Option<&'static Shared> {
-        static SHARED: std::sync::OnceLock<Option<Shared>> = std::sync::OnceLock::new();
-        SHARED
-            .get_or_init(|| {
-                let host = host()?;
-                // SAFETY: plain heap creation and queries.
-                unsafe {
-                    let heap: ID3D12DescriptorHeap = host
-                        .device
-                        .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                            NumDescriptors: 2 * PER_SHARD * SHARDS as u32,
-                            ..Default::default()
-                        })
-                        .inspect_err(|e| tracing::warn!(error = %e, "no heap for views shared by threads: each makes its own"))
-                        .ok()?;
-                    let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
-                    let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-                    Some(Shared { _heap: heap, start, step, shards: std::array::from_fn(|_| Mutex::new(Shard::default())) })
-                }
-            })
-            .as_ref()
-    }
-
-    fn on() -> bool {
-        #[cfg(test)]
-        if let Some(on) = ON_HERE.get() {
-            return on;
-        }
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_VIEWS").is_some_and(|v| v == "1"))
-    }
-
-    #[cfg(test)]
-    thread_local! {
-        /// [`on`] on this thread, whatever the switch says.
-        pub(super) static ON_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    }
-
-    /// Whether `view` is kept here: a raw or structured buffer view of
-    /// placed memory.
-    fn kept_here(view: &View) -> bool {
-        const BUFFER: u32 = 1;
-        let View::Placed(unordered, resource, desc) = view else {
-            return false;
-        };
-        let Ok(words) = <&[u32; 10]>::try_from(&desc[..10]) else {
-            return false;
-        };
-        if resource[0] != BUFFER || words[1] != BUFFER {
-            return false;
-        }
-        // SAFETY: buffer views' union members.
-        let (stride, raw) = unsafe {
-            if *unordered {
-                let b = uav_desc(words).Anonymous.Buffer;
-                (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0)
-            } else {
-                let b = srv_desc(words).Anonymous.Buffer;
-                (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0)
-            }
-        };
-        stride > 0 || raw
-    }
-
-    fn key(view: &View) -> u64 {
-        let View::Placed(unordered, resource, desc) = view else {
-            return 0;
-        };
-        let mut h = u64::from(*unordered);
-        for &w in resource.iter().chain(desc) {
-            h = (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-        h ^ h >> 29
-    }
-
-    /// The copies a making of `view` takes now (their numbers).
-    fn homes_now(view: &View) -> Option<(u64, u64)> {
-        let (address, len, start, bytes, kind) = buffer_ask(view)?;
-        let found = crate::shadow::find(address, len)?;
-        let home = view_home(found.clone(), start, bytes, kind);
-        Some((found.id(), home.id()))
-    }
-
-    #[cfg(feature = "diagnostics")]
-    fn count(way: u8, n: u64) {
-        crate::copystat::view_shared(way, n, 0);
-    }
-
-    /// The shard `view` is kept in.
-    #[cfg(test)]
-    pub(super) fn shard_of(view: &View) -> usize {
-        (key(view) >> 58) as usize % SHARDS
-    }
-
-    #[cfg(test)]
-    pub(super) const TEST_IDLE: u64 = IDLE;
-
-    /// `view` made into a thread's pair of slots `at` and `twin` (in heaps the
-    /// card does not see), as [`make_twinned`] makes it, or copied there from
-    /// the cache; and the copies it was made of if copied.
-    pub(super) fn make_pair(
-        view: &View,
-        at: D3D12_CPU_DESCRIPTOR_HANDLE,
-        twin: D3D12_CPU_DESCRIPTOR_HANDLE,
-    ) -> (Option<Kept>, Option<(u64, u64)>) {
-        let shared = if on() && kept_here(view) { shared() } else { None };
-        let Some(shared) = shared else {
-            return (make_twinned(view, at, Some(twin), false), None);
-        };
-        #[cfg(feature = "diagnostics")]
-        use crate::copystat::views as v;
-        let key = key(view);
-        let s = (key >> 58) as usize % SHARDS;
-        let lock = || shared.shards[s].lock().unwrap_or_else(|e| e.into_inner());
-        // Copied out at once (the slots are this thread's: a making writes
-        // over them if the entry is not served).
-        let known = lock().entries.get_mut(&key).filter(|e| e.view == *view).map(|e| {
-            shared.copy([at, twin], [shared.slot(s, e.pair, 0), shared.slot(s, e.pair, 1)]);
-            e.used = crate::frame::current();
-            (e.homes, e.kept.clone())
-        });
-        if let Some((homes, kept)) = known {
-            if homes_now(view) == Some(homes) {
-                return (Some(kept), Some(homes));
-            }
-            // Made of other copies: dropped (its resource let go).
-            drop(kept);
-            let mut shard = lock();
-            let shard = &mut *shard;
-            if shard.entries.get(&key).is_some_and(|e| e.view == *view && e.homes == homes)
-                && let Some(e) = shard.entries.remove(&key)
-                && let Some(owner) = shard.owners.get_mut(e.pair as usize)
-            {
-                *owner = None;
-            }
-            #[cfg(feature = "diagnostics")]
-            count(v::SHARED_STALE, 1);
-        } else {
-            #[cfg(feature = "diagnostics")]
-            count(v::SHARED_ABSENT, 1);
-        }
-        MADE_ON.set(None);
-        let made = make_twinned(view, at, Some(twin), false);
-        match (&made, MADE_ON.take()) {
-            (Some(Some(_)), Some(homes)) => publish(shared, s, key, view, homes, made.as_ref().unwrap_or(&None), [at, twin]),
-            _ => {
-                #[cfg(feature = "diagnostics")]
-                count(v::SHARED_UNPUBLISHED, 1);
-            }
-        }
-        (made, None)
-    }
-
-    /// The pair just made at `from` kept for `view`, made of the copies `homes`.
-    fn publish(shared: &Shared, s: usize, key: u64, view: &View, homes: (u64, u64), kept: &Kept, from: [D3D12_CPU_DESCRIPTOR_HANDLE; 2]) {
-        #[cfg(feature = "diagnostics")]
-        use crate::copystat::views as v;
-        let frame = crate::frame::current();
-        let mut shard = shared.shards[s].lock().unwrap_or_else(|e| e.into_inner());
-        let Shard { entries, owners, next, swept } = &mut *shard;
-        if owners.is_empty() {
-            owners.resize(PER_SHARD as usize, None);
-        }
-        if *swept + IDLE < frame {
-            *swept = frame;
-            let before = entries.len();
-            entries.retain(|_, e| {
-                let keep = e.used + IDLE >= frame;
-                if !keep {
-                    owners[e.pair as usize] = None;
-                }
-                keep
-            });
-            #[cfg(feature = "diagnostics")]
-            count(v::SHARED_SWEPT, (before - entries.len()) as u64);
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = before;
-        }
-        let pair = match entries.get(&key) {
-            // (Another thread's making of it, or another view of the same key:
-            // written over.)
-            Some(e) => e.pair,
-            None => {
-                let pair = *next;
-                *next = (*next + 1) % PER_SHARD;
-                if let Some(old) = owners[pair as usize].take() {
-                    entries.remove(&old);
-                    #[cfg(feature = "diagnostics")]
-                    count(v::SHARED_EVICTED, 1);
-                }
-                pair
-            }
-        };
-        owners[pair as usize] = Some(key);
-        shared.copy([shared.slot(s, pair, 0), shared.slot(s, pair, 1)], from);
-        entries.insert(key, Entry { view: view.clone(), homes, pair, kept: kept.clone(), used: frame });
-        #[cfg(feature = "diagnostics")]
-        count(v::SHARED_PUBLISHED, 1);
-    }
-}
-
 /// Outcome of [`HostHeap::make_listed`]: avoids dropping and re-reading views
 /// (such as per-draw ring-buffer CBVs) that intentionally bypass `ListViews`.
 pub(crate) enum MakeListed {
@@ -10077,7 +9575,53 @@ mod views_diag {
         }
     }
 
-    use super::buffer_ask as ask;
+    /// The ask of a buffer view's making, as [`super::buffer_srv`] and
+    /// [`super::buffer_uav`] make it: the title address and bytes of its
+    /// buffer, and the start, bytes and kind of its elements
+    /// ([`super::view_home`]).
+    fn ask(view: &View) -> Option<(u64, u64, u64, u64, (u32, bool, u32))> {
+        const BUFFER: u32 = 1;
+        let (address, len, words, unordered): (u64, u64, &[u32; 10], bool) = match view {
+            View::Placed(unordered, resource, desc) if resource[0] == BUFFER => (
+                u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                u64::from(resource[4]) | u64::from(resource[5]) << 32,
+                desc[..10].try_into().ok()?,
+                *unordered,
+            ),
+            View::Shader(r, Some(d)) if d[1] == BUFFER => {
+                let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+                (data as u64, len, d, false)
+            }
+            View::Unordered(r, _, Some(d)) if d[1] == BUFFER => {
+                let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+                (data as u64, len, d, true)
+            }
+            _ => return None,
+        };
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: buffer views' union members.
+        let (first, count, kind) = unsafe {
+            if unordered {
+                let d = super::uav_desc(words);
+                let b = d.Anonymous.Buffer;
+                (b.FirstElement, b.NumElements, (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format.0 as u32))
+            } else {
+                let d = super::srv_desc(words);
+                let b = d.Anonymous.Buffer;
+                (b.FirstElement, b.NumElements, (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format.0 as u32))
+            }
+        };
+        let unit = if kind.0 > 0 {
+            u64::from(kind.0)
+        } else if kind.1 {
+            4
+        } else {
+            crate::resource::element(kind.2).map_or(0, |(bytes, _)| bytes)
+        };
+        Some((address, len, address + first * unit, u64::from(count) * unit, kind))
+    }
 
     /// The copies a making of buffer view `view` takes now: its buffer's,
     /// and the one it is made on (its own bytes', or the same).

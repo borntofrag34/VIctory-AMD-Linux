@@ -1425,7 +1425,6 @@ struct Local {
     views_cleared: [u64; 4],
     views_not_kept: [u64; views::NOT_KEPT],
     views_twins: [u64; views::TWINS],
-    views_shared: [[u64; 2]; views::SHARED],
 }
 
 impl Local {
@@ -1483,8 +1482,7 @@ impl Local {
         let rows = rows.chain(VIEWS_AGAIN.iter().zip(self.views_again.iter_mut()).map(|(a, o)| (&a[..], &mut o[..])));
         let rows = rows
             .chain([(&VIEWS_CLEARED[..], &mut self.views_cleared[..]), (&VIEWS_NOT_KEPT[..], &mut self.views_not_kept[..])])
-            .chain([(&VIEWS_TWINS[..], &mut self.views_twins[..])])
-            .chain(VIEWS_SHARED.iter().zip(self.views_shared.iter_mut()).map(|(a, o)| (&a[..], &mut o[..])));
+            .chain([(&VIEWS_TWINS[..], &mut self.views_twins[..])]);
         for (all, own) in rows {
             for (all, own) in all.iter().zip(own.iter_mut()) {
                 if *own != 0 {
@@ -1523,7 +1521,6 @@ fn with_local(f: impl FnOnce(&mut Local)) {
                 views_cleared: [0; 4],
                 views_not_kept: [0; views::NOT_KEPT],
                 views_twins: [0; views::TWINS],
-                views_shared: [[0; 2]; views::SHARED],
             })
         });
         f(l);
@@ -1837,24 +1834,6 @@ pub(crate) mod views {
     pub(crate) const TWINS: usize = 3;
     pub(super) const TWIN_NAMES: [&str; TWINS] =
         ["copied from the view", "same description made (switch off or a slot not copied from)", "another description made"];
-    /// Views shared by the recording threads (`VICTORY_SHARED_VIEWS`).
-    pub(crate) const SHARED_SERVED: u8 = 0;
-    pub(crate) const SHARED_ABSENT: u8 = 1;
-    pub(crate) const SHARED_STALE: u8 = 2;
-    pub(crate) const SHARED_PUBLISHED: u8 = 3;
-    pub(crate) const SHARED_UNPUBLISHED: u8 = 4;
-    pub(crate) const SHARED_SWEPT: u8 = 5;
-    pub(crate) const SHARED_EVICTED: u8 = 6;
-    pub(crate) const SHARED: usize = 7;
-    pub(super) const SHARED_NAMES: [&str; SHARED] = [
-        "served",
-        "not there",
-        "there but made of other copies (dropped)",
-        "kept after a making",
-        "made but not kept",
-        "dropped idle",
-        "dropped oldest",
-    ];
 }
 
 /// [`views`]: per class, made, ns making, ns of `view_at`, ns of the
@@ -1870,8 +1849,6 @@ static VIEWS_AGAIN: [[AtomicU64; views::AGAIN]; 2] = [const { [const { AtomicU64
 static VIEWS_CLEARED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static VIEWS_NOT_KEPT: [AtomicU64; views::NOT_KEPT] = [const { AtomicU64::new(0) }; views::NOT_KEPT];
 static VIEWS_TWINS: [AtomicU64; views::TWINS] = [const { AtomicU64::new(0) }; views::TWINS];
-/// [`views::SHARED_NAMES`]: views, ns.
-static VIEWS_SHARED: [[AtomicU64; 2]; views::SHARED] = [const { [const { AtomicU64::new(0) }; 2] }; views::SHARED];
 
 /// A view made anew of `class` ([`views`]), of placed memory or not, on a
 /// copy of kind `home` (buffers), in `ns`: the making, `view_at`, the
@@ -1928,18 +1905,6 @@ pub(crate) fn view_twin(way: u8) {
     }
 }
 
-/// `n` views of the cache shared by the recording threads went `way`
-/// ([`views::SHARED_NAMES`]) in `ns`.
-pub(crate) fn view_shared(way: u8, n: u64, ns: u64) {
-    if kinds_on() {
-        with_local(|l| {
-            let w = &mut l.views_shared[usize::from(way).min(views::SHARED - 1)];
-            w[0] += n;
-            w[1] += ns;
-        });
-    }
-}
-
 /// The line of [`views`], per frame.
 fn views_line(frames: f64) {
     let made = VIEWS_MADE.each_ref().map(|c| c.each_ref().map(|n| n.swap(0, Relaxed) as f64));
@@ -1948,7 +1913,6 @@ fn views_line(frames: f64) {
     let cleared = VIEWS_CLEARED.each_ref().map(|n| n.swap(0, Relaxed) as f64);
     let not_kept = VIEWS_NOT_KEPT.each_ref().map(|n| n.swap(0, Relaxed) as f64);
     let twins = VIEWS_TWINS.each_ref().map(|n| n.swap(0, Relaxed) as f64);
-    let shared = VIEWS_SHARED.each_ref().map(|w| w.each_ref().map(|n| n.swap(0, Relaxed) as f64));
     if made.iter().all(|c| c[0] == 0.0) {
         return;
     }
@@ -1977,13 +1941,8 @@ fn views_line(frames: f64) {
     };
     let nk: Vec<String> = views::NOT_KEPT_NAMES.iter().zip(&not_kept).map(|(name, n)| format!("{name} {:.0}", n / frames)).collect();
     let tw: Vec<String> = views::TWIN_NAMES.iter().zip(&twins).map(|(name, n)| format!("{name} {:.0}", n / frames)).collect();
-    let sh: Vec<String> = views::SHARED_NAMES
-        .iter()
-        .zip(&shared)
-        .map(|(name, [n, ns])| if *ns > 0.0 { format!("{name} {:.0} ({:.2} ms, {:.0} ns each)", n / frames, ns / 1e6 / frames, ns / n.max(1.0)) } else { format!("{name} {:.0}", n / frames) })
-        .collect();
     tracing::info!(
-        "views made anew by class per frame (VICTORY_CALL_KINDS, all threads, make_listed): {}; not kept: {}; clears for buffers: {:.1} clears {:.0} entries dropped, buffer views on the same copy still {:.0}, on another or none {:.0}; made before, buffer views: {}; made before, other views: {}; raw twins (all makings): {}; shared by the threads: {}",
+        "views made anew by class per frame (VICTORY_CALL_KINDS, all threads, make_listed): {}; not kept: {}; clears for buffers: {:.1} clears {:.0} entries dropped, buffer views on the same copy still {:.0}, on another or none {:.0}; made before, buffer views: {}; made before, other views: {}; raw twins (all makings): {}",
         classes.join("; "),
         nk.join(" / "),
         cleared[0] / frames,
@@ -1992,8 +1951,7 @@ fn views_line(frames: f64) {
         cleared[3] / frames,
         ways(&again[0]),
         ways(&again[1]),
-        tw.join(" / "),
-        sh.join(" / ")
+        tw.join(" / ")
     );
 }
 

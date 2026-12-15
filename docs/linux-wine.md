@@ -5432,32 +5432,12 @@ the descriptor below the handle, and its metadata at that offset. This is why
 `views_are_made_beside_the_heap_and_copied_in` fails, and why `move_raw`, which reads at the handle, never finds its
 view there (it is only used with `VICTORY_TWIN_EXACT=0`).
 
-#### Views shared by the recording threads (`VICTORY_SHARED_VIEWS=1`, off: it costs more than it saves)
+Tried and taken out: a cache of raw and structured buffer views shared by the recording threads. Its entries held the
+pair made and the copy's resource. An entry was served only when the making's own lookup (`shadow::find`, then
+`view_home`) gave the same copies again. Counting runs pvc2 (with it) and pvc3 (without), pool:
+- A view served took 546 ns, against 388 ns for a making.
+- A making kept for the other threads cost about 330 ns more.
+- `make_listed` took 20.8 ms a frame on all threads with the cache, 18.0 without.
 
-Each recording thread keeps its own cache of the views it made (`ListViews`). The cache is cleared when the title's
-buffers change, 15 to 17 times a frame at the pool. A fifth to a third of the buffer views a thread then makes again
-are alive in another thread's cache. The idea is the same as larp's `stage.rs`, which keeps placed views by their
-words for all threads.
-
-With `VICTORY_SHARED_VIEWS=1`, raw and structured buffer views of placed memory are kept for all threads:
-- **Key:** the record's words. An entry holds the pair of descriptors made (view and twin) in a CPU-only heap of the
-  cache's own: 64 shards of 512 pairs.
-- **Liveness:** an entry holds the copy's resource. It is served only when the lookup the making does
-  (`shadow::find`, then `view_home`) gives copies with the numbers the making took. A copy's number is never given
-  again, so a buffer let go and made again, a new copy of the view's own bytes, or other memory at the address all
-  fail the check.
-- **Locking:** pairs are written and read under their shard's lock.
-- **Eviction:** pairs are taken again in turn, and entries not served for 8 frames are dropped.
-
-Counting runs pvc2 (cache on) and pvc3 (off):
-- A view served took 546 ns. A making kept for the others took about 330 ns more than one with the cache off, which
-  takes 388 ns.
-- `make_listed` took 20.8 ms a frame on all threads at the pool with the cache, 18.0 without (café: 14.0 and 12.4).
-
-The proof a served view needs is most of a making's cost. The device's part of a making is about 160 ns of 390.
-
-Wine tests (the cache forced on):
-- `shared_views_serve_another_threads_making_while_its_copies_live`: served to another thread with the making's
-  bytes. Not served after a re-registration at the same address, on another copy, for a rewritten record, or for a
-  typed view.
-- `shared_views_hold_under_threads_at_once`: 4 threads, 48,000 views, more than the cache holds; idle drop.
+The proof of a served view is most of a making's cost; the device's part of a making is about 160 ns of 390. The code
+is in the history of PR #169.
