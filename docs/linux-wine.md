@@ -5317,3 +5317,29 @@ so the pages it left alone would stay published, known by their bits, and an ask
 the bytes it copied before. Now the first thread to see the switch off clears the published bits of every arena page
 in both windows, and the other threads wait for it. A publisher that saw the switch on checks it again after setting
 a bit. Diagnostics builds only: without `VICTORY_AB`, the switch never changes during a run.
+
+### Where the recording's time goes: list calls by kind and by part (diagnostics, issue #148, 2026-12-15)
+
+Counting runs only, all off by default, diagnostics builds:
+
+- `VICTORY_CALL_KINDS=1`: each title list call counted with its whole time by kind (line "list calls by kind per
+  frame"). Then, in the same run:
+  - the host's indirect executions, binds and descriptor tables timed by part;
+  - fresh tables by path (ready, walked again and why, made anew), and a new table's making by part;
+  - the refreshes named, by who names them and whether the list had named them already;
+  - the lists' epoch moves, by the line of `host.rs` that moved them.
+- `VICTORY_MIP_TIMES=1`: the title's mip levels' routine (+0x28cb9b0) timed by thread, and the render thread's stretch
+  from phase 64's end to phase 62's start (with `VICTORY_PHASE_TIMES`).
+
+What they found at the pool, ray tracing on (runs pckt, pcmt, pcnt, pcot; 116 ms of list calls a frame on all
+threads; 6.2 to 7.9 ms of them on the frame's chain):
+
+- Indirect executions are 56 % of the recording: 6,250 a frame at 10.3 µs each.
+  - 9.35 µs of each is the bind.
+  - The lookup, `find_any`, the arguments' refresh naming and the clamp together take 0.3 µs.
+- The bind's time is in the descriptor tables a list makes anew: about 14,000 a frame at 3.4 µs each, roughly 3 ms on
+  the chain.
+- A list's tables live for its recording only (`State::tables_done`), so every list makes its own each frame.
+- Very few tables are the same (address, size, records) as one made earlier in the frame (36) or in the frame before (17).
+- Tables walked again after the list's epoch moved: 119 a frame.
+- The title's mip routine: 0.004 ms a frame.
