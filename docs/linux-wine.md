@@ -5402,3 +5402,26 @@ save, ray tracing on, per frame on all threads (runs ptg1 with `=0`, ptg2 on):
 Series pth and pti (6 rounds by turns, filmed): pool 42.6 -> 42.8 fps, p90 low 31.9 -> 31.9. Café 63.8 -> 63.6 (lower
 in the three pairs of pth, higher in the three of pti), interview 89.3 -> 89.2. Films alike, no card line. The time
 saved is about 0.6 ms a frame on all recording threads, too little to show as fps.
+
+### The queue of textures picked by index read from an index by due frame (`VICTORY_TEXQ_INDEX`, on; issue #148, 2026-12-15)
+
+At each texture pass, `HostHeap::texture_slots_due` walked every slot of the queue twice under the textures' lock:
+once for the slots due (`all_due`), once for the counts of the frame line (`census`). The queue holds 5,000 slots on
+average in the boat save and 14,000-23,000 at the pool and when the world loads (7,700 on average in town, 31,000 at
+most). With `VICTORY_TEXQ_INDEX` (on; `0`: the two walks, as before, and no index kept) the queue keeps every slot in
+an ordered set by its due frame, kept at each insert, take-out and change, with the census's classes counted as slots
+come and go (xmem `00e353f7`, TreXito). Each entry carries what the pass needs of its slot: its write's number, the
+frame it was written in and whether it was looked at before (the compact entry of xmem PR #1218, delacor and Tommie
+Hansen; a written frame past 31 bits is read from the slot). The pass reads the due front of the set only. The slots
+handed out and their order are the same: the order sorts by write number, which is each slot's own. A test compares
+the index with a walk of every slot over 4,000 frames of random writes, looks, holds and removals. The switch may be
+named in `VICTORY_AB` (then the index is always kept and read in its phases).
+
+`VICTORY_CALL_KINDS=1` (diagnostics build) adds a line every 5 s, "texture queue's due slots per frame": calls, the
+lock (with the inbox), the due slots, the census's walk and the order, slots queued and due, the longest call. Boat
+save, ray tracing on, per frame on all heaps (counting runs tq0-count with `=0`, tq0-idx on):
+- pool (14,000-17,000 slots queued, 370-500 due): 0.80-1.21 ms -> 0.046-0.069 ms;
+- the whole run from the world on: 0.325 -> 0.025 ms (lock 0.055 -> 0.006, due slots 0.152 -> 0.010, census
+  0.106 -> 0, order 0.012 -> 0.009).
+
+The index's upkeep at each slot write is not timed on its own.
