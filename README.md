@@ -297,6 +297,10 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   list's close (`VICTORY_DRAW_COUNTS_PER_LIST`, on; `=0`: every draw bumps the totals; issue #151). In the translator, from larp: a normalized buffer code's
   quotient as `fma(f, hi, f * lo)` with `f * hi` exact, in place of integer divisions
   (`VICTORY_NORM_SPLIT`, on; #5515, fd9ea6be, Vezlin1; issue #68).
+  From larp 86f734ef4f's translator and host (`SLOT_TABLES`, t252, in `crates/larp-shader` and
+  `crates/larp-gpu/src/draw.rs`): a table of views read as a list of slot words, its dword the
+  place of its first word times 32, the words in the list's scratch behind one bounded raw view,
+  on the compute programs (`VICTORY_INDEX_TABLES=compute`, off until validated; issue #148).
   From larp's `apps/larp/src/subrender.rs`, `crates/larp-game/src/subrender.rs`
   and `subrender_table.rs`, and its loader's `relocate.rs`, `replay.rs`, `after.rs` and
   `detour.rs` (86f734ef4f): more recording threads than the title's five, its 52 arrays by

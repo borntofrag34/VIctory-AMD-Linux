@@ -774,7 +774,7 @@ pub(crate) struct State {
     /// recorded in the middle of it took the title's state.
     rebinding: bool,
     /// Tables read as lists (`VICTORY_INDEX_TABLES`, `index_tables.rs`).
-    index: index_tables::Lists,
+    lists: index_tables::Lists,
 }
 
 impl Drop for State {

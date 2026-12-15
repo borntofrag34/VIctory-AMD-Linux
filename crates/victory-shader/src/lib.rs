@@ -82,7 +82,11 @@ pub mod structure;
 /// 4,841 -> 1,328 (`attributeAtVertex` calls 171,867 -> 27,564); 195 refused
 /// as before; with `=0` the base's reading (counted on 0x4c00_0014;
 /// 0x4c00_0015 was the same without the guard rule, counted only, never run).)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_0016;
+/// (0x4c00_0017: compute programs read their tables of views as lists of slot
+/// words, `emit::SLOT_TABLES`, with `VICTORY_INDEX_TABLES=compute`, issue #148;
+/// off, the translations are the same as 0x4c00_0016's: 0 of 25,694 came out
+/// different; on, 2,663 do; 195 refused either way.)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_0017;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

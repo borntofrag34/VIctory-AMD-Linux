@@ -5385,3 +5385,19 @@ after. Pool of the boat save, ray tracing on, per frame on all threads (runs ptd
 Series ptd (3 rounds by turns, filmed): pool 42.3 -> 42.1 fps, p90 low 31.8 -> 31.7. Café 62.9 -> 63.2, interview
 87.5 -> 87.7. Films alike, no card line. The walks run on the recording threads, which the chain does not always wait
 for at the pool, so the time saved there did not show as fps in this series.
+
+### Tables read as lists, compute programs (`VICTORY_INDEX_TABLES=compute`, off; issue #148, 2026-12-15)
+
+larp's form of descriptor tables (86f734ef4f, `SLOT_TABLES`): a compute program reads entry `k` of a table of views at
+the slot that word `dword / 32 + k` of a list holds, not at slot `dword / 32 + k`. The words lie in the list's scratch,
+behind one raw view a scratch chunk bound at `t252` (space 1) as a table of one view, so a read past it gives 0. Every
+word then goes through the clamps a slot does (the null slot at the heap's end, the raw twins' bound, the strides'
+bound): a wrong word reads a wrong view of the heap, never past it. The host writes no word past the null slot, and a
+table it cannot list drops the dispatch. Tables of samplers, views picked from the heap, root views and the programs
+whose tables the host reads by slot itself (the ambient and light-probe stand-ins) stay as they were.
+
+First step (P1a): the words name the slots the tables' path makes now (a table made anew, a table read in place, 64
+words at least for the latter). Nothing is made fewer times: the step shows the translator's side and its guards at
+work, with the picture unchanged, and what the indirection costs. Off by default until validated, and in the shader
+cache's key when on. `VICTORY_INDEX_TABLES_UNKEYED=1` (diagnostics builds, for an archive count over a cache of its
+own only) leaves the switch out of the key, so such a count says how many programs came out different with it on.

@@ -100,7 +100,7 @@ impl State {
     ) -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, Few<(u8, u32), 16>)> {
         if self.tables_gone {
             // (A list that ran and records again: its views were given back.)
-            self.index.views.clear();
+            self.lists.views.clear();
         }
         let heap = match self.heaps[0] {
             0 => {
@@ -167,7 +167,7 @@ impl State {
         }
         // The chunk's view: one a chunk and list.
         let chunk = buffer.as_raw() as usize;
-        let index = match self.index.views.iter().find(|v| v.0 == chunk) {
+        let index = match self.lists.views.iter().find(|v| v.0 == chunk) {
             Some(&(_, index)) => index,
             None => {
                 let Some(index) = host.dynamic(1) else {
@@ -179,7 +179,7 @@ impl State {
                 let width = unsafe { buffer.GetDesc() }.Width;
                 host.raw_at_unkept(index, &buffer, 0, width);
                 self.kept_dynamic.push(buffer.clone());
-                self.index.views.push((chunk, index));
+                self.lists.views.push((chunk, index));
                 index
             }
         };

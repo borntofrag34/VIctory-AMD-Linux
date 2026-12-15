@@ -188,7 +188,7 @@ fn build() -> [u8; 32] {
         }
         // Compute programs' tables read as lists (`VICTORY_INDEX_TABLES=compute`, issue #148;
         // off): only when on, so the default's translations keep their key.
-        if victory_shader::emit::index_tables() {
+        if victory_shader::emit::index_tables() && !index_tables_unkeyed() {
             bytes.extend_from_slice(b"VICTORY_INDEX_TABLES=compute\0");
         }
         // One latch a loop where lanes are read (`VICTORY_SINGLE_LATCH`, on
@@ -210,6 +210,21 @@ fn build() -> [u8; 32] {
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
     build()
+}
+
+/// `VICTORY_INDEX_TABLES_UNKEYED=1` (diagnostics builds; for an archive count
+/// only, `agent-count.sh`, over a cache of its own): `VICTORY_INDEX_TABLES`
+/// stays out of the key, so a count over a cache made with it off translates
+/// every program again and says how many came out different with it on. Never
+/// in a run: the cache would serve one form for the other.
+fn index_tables_unkeyed() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_INDEX_TABLES_UNKEYED").is_some_and(|v| v == "1"))
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    false
 }
 
 /// Translates `container`, its tables of views read as lists
