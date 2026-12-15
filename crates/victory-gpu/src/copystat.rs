@@ -1772,7 +1772,9 @@ pub(crate) mod title {
     pub(crate) const MADE_AGAIN: u8 = 6;
     /// An entry made: no title slot, or not a texture view.
     pub(crate) const MADE_NONE: u8 = 7;
-    pub(crate) const COUNT: usize = 8;
+    /// Of [`CACHED_FIRST`]: the time of `texture_slot_tabled` alone.
+    pub(crate) const CACHED_FIRST_TABLED: u8 = 8;
+    pub(crate) const COUNT: usize = 9;
     pub(super) const SLOTS: usize = 1024;
     pub(super) const NAMES: [&str; COUNT] = [
         "cached, nothing (not a texture or no title slot)",
@@ -1783,6 +1785,7 @@ pub(crate) mod title {
         "made, tabled and mirrored, first in the list",
         "made, tabled and mirrored, again in the list",
         "made, nothing (not a texture or no title slot)",
+        "of cached first: texture_slot_tabled alone",
     ];
 }
 

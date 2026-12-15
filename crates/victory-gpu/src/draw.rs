@@ -5047,7 +5047,18 @@ impl State {
                                 && listed.tabled != Some((title + k, kind.is_some()))
                             {
                                 listed.tabled = Some((title + k, kind.is_some()));
+                                #[cfg(feature = "diagnostics")]
+                                let before_tabled = parts.since();
                                 host.texture_slot_tabled(title + k, kind.is_some());
+                                #[cfg(feature = "diagnostics")]
+                                crate::copystat::title_class(
+                                    crate::copystat::title::CACHED_FIRST_TABLED,
+                                    parts.since().saturating_sub(before_tabled),
+                                    recording,
+                                    0,
+                                    false,
+                                    [0; 3],
+                                );
                                 if kind.is_some() {
                                     host.mirror_after(list, title + k, handle);
                                 }
