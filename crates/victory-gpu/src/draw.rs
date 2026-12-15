@@ -1813,6 +1813,8 @@ impl State {
             let desc = if read_only { desc.map(|d| read_only_view(texture, d)) } else { desc };
             host.dsv(texture, desc.as_ref())
         });
+        #[cfg(feature = "diagnostics")]
+        state_call(0);
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -2279,6 +2281,8 @@ impl State {
                 count += 1;
             }
             if count != 0 {
+                #[cfg(feature = "diagnostics")]
+                state_call(1);
                 // SAFETY: an open list and shader-visible heaps.
                 unsafe { l.SetDescriptorHeaps(&heaps[..count]) };
             }
@@ -2300,6 +2304,8 @@ impl State {
         let root = p.root.as_raw() as usize;
         let domain = usize::from(compute);
         if self.host_roots[domain] != root {
+            #[cfg(feature = "diagnostics")]
+            state_call(2);
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -2314,6 +2320,8 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
+            #[cfg(feature = "diagnostics")]
+            state_call(3);
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
@@ -3589,10 +3597,32 @@ impl State {
     fn log_op(&self, list: &HostList, compute: bool, kind: impl FnOnce() -> String) {
         static FILTER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let Some(filter) = FILTER.get_or_init(|| std::env::var("VICTORY_OP_LOG").ok().filter(|v| !v.is_empty())) else {
+        let filter = FILTER.get_or_init(|| std::env::var("VICTORY_OP_LOG").ok().filter(|v| !v.is_empty()));
+        let census = !compute && crate::host::rec::census::on();
+        if filter.is_none() && !census {
+            return;
+        }
+        let since = list.list.take_since();
+        if census {
+            let mesh = crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.mesh);
+            let calls = STATE_CALLS.with(|c| c.replace(0));
+            let row = &STATE_SINCE[usize::from(!mesh)];
+            row[0].fetch_add(1, Ordering::Relaxed);
+            for bit in 0..7 {
+                if calls & (1 << bit) != 0 {
+                    row[1 + bit].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if since[0] > 0 {
+                row[8].fetch_add(1, Ordering::Relaxed);
+            }
+            if since[2] > 0 {
+                row[9].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let Some(filter) = filter else {
             return;
         };
-        let since = list.list.take_since();
         let told = list.list.take_told();
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return;
@@ -5224,6 +5254,30 @@ impl State {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// Diagnostics (`VICTORY_BARRIER_CENSUS=1`): the state calls this thread
+    /// sent to its host list since its last draw: render targets, heaps,
+    /// root signature, pipeline, viewports, scissors, other fixed-function
+    /// state.
+    static STATE_CALLS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Diagnostics: a state call of kind `bit` ([`STATE_CALLS`]) was sent.
+#[cfg(feature = "diagnostics")]
+fn state_call(bit: u8) {
+    if crate::host::rec::census::on() {
+        STATE_CALLS.with(|c| c.set(c.get() | (1 << bit)));
+    }
+}
+
+/// Since the last census line: draws of mesh pipelines, then of others, and
+/// of each those after which kind of state call since the draw before on
+/// their thread ([`STATE_CALLS`]), then after barrier calls and after uses of
+/// the newer list (its barriers) since the draw before on their list.
+#[cfg(feature = "diagnostics")]
+pub(crate) static STATE_SINCE: [[AtomicU64; 10]; 2] = [const { [const { AtomicU64::new(0) }; 10] }; 2];
+
 /// Since the last census line (`crate::host::rec`): the waits recorded in
 /// place of a batch's pass (`crate::indirect::open_unclamped`) after a
 /// dispatch on their list (or its first one), after a draw that may store
@@ -6183,16 +6237,22 @@ const QUAD_STRIP: u32 = 20;
 
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    #[cfg(feature = "diagnostics")]
+    state_call(4);
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+    #[cfg(feature = "diagnostics")]
+    state_call(5);
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
+    #[cfg(feature = "diagnostics")]
+    state_call(6);
     // SAFETY: an open list.
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
@@ -6200,6 +6260,8 @@ pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
+    #[cfg(feature = "diagnostics")]
+    state_call(6);
     // SAFETY: an open list.
     unsafe { list.list.OMSetStencilRef(reference) };
 }
@@ -6212,6 +6274,8 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     if crate::host::host().is_some_and(|h| h.depth_bounds())
         && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
     {
+        #[cfg(feature = "diagnostics")]
+        state_call(6);
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
     }
