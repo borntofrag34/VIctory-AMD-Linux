@@ -9640,9 +9640,9 @@ thread_local! {
 /// own).
 ///
 /// A pair is written (after a making) and read (copied to a thread's slots)
-/// only under its shard's lock. A shard holds [`PER_SHARD`] pairs and drops
-/// the entries not served for [`IDLE`] frames; full, those not served this
-/// frame or the last, else its oldest.
+/// only under its shard's lock. A shard holds [`PER_SHARD`] pairs, taken
+/// again in turn (the entry kept longest goes), and drops the entries not
+/// served for [`IDLE`] frames.
 mod shared_views {
     use super::{Kept, MADE_ON, View, buffer_ask, host, make_twinned, srv_desc, uav_desc, view_home};
     use std::sync::Mutex;
@@ -9666,8 +9666,9 @@ mod shared_views {
     #[derive(Default)]
     struct Shard {
         entries: std::collections::HashMap<u64, Entry, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-        free: Vec<u32>,
-        given: u32,
+        /// Each pair's entry (its key), in the order they are taken again.
+        owners: Vec<Option<u64>>,
+        next: u32,
         swept: u64,
     }
 
@@ -9820,27 +9821,29 @@ mod shared_views {
         let key = key(view);
         let s = (key >> 58) as usize % SHARDS;
         let lock = || shared.shards[s].lock().unwrap_or_else(|e| e.into_inner());
-        let known = lock().entries.get(&key).filter(|e| e.view == *view).map(|e| e.homes);
-        if let Some(homes) = known {
+        // Copied out at once (the slots are this thread's: a making writes
+        // over them if the entry is not served).
+        let known = lock().entries.get_mut(&key).filter(|e| e.view == *view).map(|e| {
+            shared.copy([at, twin], [shared.slot(s, e.pair, 0), shared.slot(s, e.pair, 1)]);
+            e.used = crate::frame::current();
+            (e.homes, e.kept.clone())
+        });
+        if let Some((homes, kept)) = known {
             if homes_now(view) == Some(homes) {
-                let mut shard = lock();
-                if let Some(e) = shard.entries.get_mut(&key).filter(|e| e.view == *view && e.homes == homes) {
-                    shared.copy([at, twin], [shared.slot(s, e.pair, 0), shared.slot(s, e.pair, 1)]);
-                    e.used = crate::frame::current();
-                    return (Some(e.kept.clone()), Some(homes));
-                }
-            } else {
-                // Made of other copies: dropped (its resource let go).
-                let mut shard = lock();
-                let shard = &mut *shard;
-                if shard.entries.get(&key).is_some_and(|e| e.view == *view && e.homes == homes)
-                    && let Some(e) = shard.entries.remove(&key)
-                {
-                    shard.free.push(e.pair);
-                }
-                #[cfg(feature = "diagnostics")]
-                count(v::SHARED_STALE, 1);
+                return (Some(kept), Some(homes));
             }
+            // Made of other copies: dropped (its resource let go).
+            drop(kept);
+            let mut shard = lock();
+            let shard = &mut *shard;
+            if shard.entries.get(&key).is_some_and(|e| e.view == *view && e.homes == homes)
+                && let Some(e) = shard.entries.remove(&key)
+                && let Some(owner) = shard.owners.get_mut(e.pair as usize)
+            {
+                *owner = None;
+            }
+            #[cfg(feature = "diagnostics")]
+            count(v::SHARED_STALE, 1);
         } else {
             #[cfg(feature = "diagnostics")]
             count(v::SHARED_ABSENT, 1);
@@ -9863,14 +9866,17 @@ mod shared_views {
         use crate::copystat::views as v;
         let frame = crate::frame::current();
         let mut shard = shared.shards[s].lock().unwrap_or_else(|e| e.into_inner());
-        let Shard { entries, free, given, swept } = &mut *shard;
+        let Shard { entries, owners, next, swept } = &mut *shard;
+        if owners.is_empty() {
+            owners.resize(PER_SHARD as usize, None);
+        }
         if *swept + IDLE < frame {
             *swept = frame;
             let before = entries.len();
             entries.retain(|_, e| {
                 let keep = e.used + IDLE >= frame;
                 if !keep {
-                    free.push(e.pair);
+                    owners[e.pair as usize] = None;
                 }
                 keep
             });
@@ -9883,40 +9889,18 @@ mod shared_views {
             // (Another thread's making of it, or another view of the same key:
             // written over.)
             Some(e) => e.pair,
-            None => match free.pop() {
-                Some(pair) => pair,
-                None if *given < PER_SHARD => {
-                    *given += 1;
-                    *given - 1
-                }
-                None => {
-                    // Full: those not served this frame or the last go, else
-                    // the oldest.
-                    let before = entries.len();
-                    entries.retain(|_, e| {
-                        let keep = e.used + 1 >= frame;
-                        if !keep {
-                            free.push(e.pair);
-                        }
-                        keep
-                    });
-                    if free.is_empty()
-                        && let Some(oldest) = entries.iter().min_by_key(|(_, e)| e.used).map(|(&k, _)| k)
-                        && let Some(e) = entries.remove(&oldest)
-                    {
-                        free.push(e.pair);
-                    }
+            None => {
+                let pair = *next;
+                *next = (*next + 1) % PER_SHARD;
+                if let Some(old) = owners[pair as usize].take() {
+                    entries.remove(&old);
                     #[cfg(feature = "diagnostics")]
-                    count(v::SHARED_EVICTED, (before - entries.len()) as u64);
-                    #[cfg(not(feature = "diagnostics"))]
-                    let _ = before;
-                    let Some(pair) = free.pop() else {
-                        return;
-                    };
-                    pair
+                    count(v::SHARED_EVICTED, 1);
                 }
-            },
+                pair
+            }
         };
+        owners[pair as usize] = Some(key);
         shared.copy([shared.slot(s, pair, 0), shared.slot(s, pair, 1)], from);
         entries.insert(key, Entry { view: view.clone(), homes, pair, kept: kept.clone(), used: frame });
         #[cfg(feature = "diagnostics")]
