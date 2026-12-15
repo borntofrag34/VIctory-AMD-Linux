@@ -311,6 +311,9 @@ pub(crate) struct Open {
     blocks: Vec<(u32, u32)>,
     /// The key of each mark, in order.
     keys: Vec<usize>,
+    /// With `VICTORY_MESH_STATS`: the pipeline-statistics query of the
+    /// stretch going on (its slot) and the stretch's key ([`stats_on`]).
+    stats: Option<(u32, usize)>,
 }
 
 impl Open {
@@ -336,6 +339,12 @@ impl Open {
         if self.keys.last() == Some(&key) {
             return;
         }
+        if stats_on() {
+            self.stats_end(list);
+            if counted(key, name) {
+                self.stats = stats_begin(list, key);
+            }
+        }
         let Some(ring) = mark_ring() else {
             return;
         };
@@ -351,6 +360,7 @@ impl Open {
     /// The last mark, and the list's timestamps resolved into the ring's
     /// read-back buffer; read when its frame has run ([`marks_line`]).
     fn close(mut self, list: &ID3D12GraphicsCommandList) {
+        self.stats_end(list);
         let Some(ring) = mark_ring() else {
             return;
         };
@@ -417,6 +427,9 @@ fn named(key: usize, name: &str) {
 pub(crate) fn mark(slot: &Mutex<Option<Open>>, list: &ID3D12GraphicsCommandList, key: usize, name: &str, start: bool) {
     if !marks_on() {
         return;
+    }
+    if stats_on() && !start {
+        stats_op(key, name);
     }
     let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
     if start {
@@ -494,6 +507,7 @@ fn read_marks(ring: &Ring, sums: &mut MarkSums, now: u64) {
 /// For the frame-rate line: the marked stretches since the last one, per
 /// frame, the heaviest forty as larp prints its own.
 pub(crate) fn marks_line(frames: f64) {
+    stats_line(frames);
     let Some(ring) = MARK_RING.get().and_then(Option::as_ref) else {
         return;
     };
@@ -527,5 +541,354 @@ pub(crate) fn marks_line(frames: f64) {
         heaviest.join("; ")
     );
     sums.lists = 0;
+    sums.lost = 0;
+}
+
+/// Diagnostics (`VICTORY_MESH_STATS=1`, with `VICTORY_CARD_MARKS=1`; issue
+/// #148): how much work the mesh pipelines and the meshlet culler
+/// (`3b471c12`, BatchCullMeshlets) were given, per frame, to compare with
+/// larp's (`LARP_MESH_STATS`). Each marked stretch of a mesh pipeline or of
+/// the culler is counted by a pipeline-statistics query (vertices and
+/// primitives into the clipper, pixel and compute invocations; RADV has no
+/// mesh-shader invocation counts), and the arguments of each mesh
+/// `ExecuteIndirect` are copied out (the groups it launches: the meshlets
+/// the culler kept). Queries and copies end vkd3d's render pass where they
+/// are: a counting run, not a timing run.
+pub(crate) fn stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| marks_on() && std::env::var_os("VICTORY_MESH_STATS").is_some_and(|v| v == "1"))
+}
+
+/// Whether the stretches of `key` (named `name`) are counted: mesh
+/// pipelines and the meshlet culler.
+fn counted(key: usize, name: &str) -> bool {
+    thread_local! {
+        static SEEN: std::cell::RefCell<HashMap<usize, bool>> = std::cell::RefCell::new(HashMap::new());
+    }
+    SEEN.with(|s| {
+        *s.borrow_mut()
+            .entry(key)
+            .or_insert_with(|| name.contains("mesh ") || name.contains("3b471c12"))
+    })
+}
+
+/// Queries in the statistics ring.
+const STATS: usize = 1 << 16;
+/// Mesh argument records in the copy ring (16 bytes each).
+const ARGS: usize = 1 << 20;
+/// Bytes of one query's statistics.
+const STAT_BYTES: usize = std::mem::size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>();
+
+struct StatRing {
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+    data: usize,
+    args: ID3D12Resource,
+    args_data: usize,
+}
+
+// SAFETY: free-threaded objects, and mappings read and refilled behind a lock.
+unsafe impl Send for StatRing {}
+// SAFETY: as above.
+unsafe impl Sync for StatRing {}
+
+static STAT_RING: std::sync::OnceLock<Option<StatRing>> = std::sync::OnceLock::new();
+static STAT_NEXT: AtomicU64 = AtomicU64::new(0);
+static ARG_NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn stat_ring() -> Option<&'static StatRing> {
+    STAT_RING
+        .get_or_init(|| {
+            let host = super::host()?;
+            host.make_stat_ring()
+                .inspect_err(|e| tracing::warn!(error = %e, "no mesh work counts"))
+                .ok()
+        })
+        .as_ref()
+}
+
+impl Host {
+    fn make_stat_ring(&self) -> windows::core::Result<StatRing> {
+        // SAFETY: plain object creation; the mappings hold the ring's records,
+        // filled with ones (a record never written reads as all ones).
+        unsafe {
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            self.device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
+                    Count: STATS as u32,
+                    NodeMask: 0,
+                },
+                &mut heap,
+            )?;
+            let heap = heap.ok_or_else(windows::core::Error::empty)?;
+            let back = self
+                .read_back_buffer((STAT_BYTES * STATS) as u64)
+                .ok_or_else(windows::core::Error::empty)?;
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data))?;
+            std::ptr::write_bytes(data.cast::<u8>(), 0xFF, STAT_BYTES * STATS);
+            let args = self.read_back_buffer(16 * ARGS as u64).ok_or_else(windows::core::Error::empty)?;
+            let mut args_data = std::ptr::null_mut();
+            args.Map(0, None, Some(&mut args_data))?;
+            std::ptr::write_bytes(args_data.cast::<u8>(), 0xFF, 16 * ARGS);
+            Ok(StatRing {
+                heap,
+                back,
+                data: data as usize,
+                args,
+                args_data: args_data as usize,
+            })
+        }
+    }
+}
+
+/// What was counted of one kind since the last line.
+#[derive(Default)]
+struct KindWork {
+    /// Draws and dispatches recorded.
+    ops: u64,
+    /// Stretches counted by a query, and their sums.
+    stretches: u64,
+    clipper_in: u64,
+    clipper_out: u64,
+    pixels: u64,
+    compute: u64,
+    /// Mesh `ExecuteIndirect`s whose arguments were read, the groups they
+    /// launched, those that launched none; and those not read (more than one
+    /// record, or a count buffer).
+    indirect: u64,
+    /// Direct mesh dispatches (their groups are in `groups` too).
+    direct: u64,
+    groups: u64,
+    empty: u64,
+    unread: u64,
+}
+
+#[derive(Default)]
+struct StatSums {
+    /// Queries and argument copies recorded, until their frame has run:
+    /// slot, key, frame.
+    queries: Vec<(u32, usize, u64)>,
+    copies: Vec<(u32, usize, u64)>,
+    kinds: HashMap<usize, KindWork>,
+    lost: u64,
+}
+
+static STAT_SUMS: Mutex<Option<StatSums>> = Mutex::new(None);
+
+fn stat_sums<R>(f: impl FnOnce(&mut StatSums) -> R) -> R {
+    let mut sums = STAT_SUMS.lock().unwrap_or_else(|e| e.into_inner());
+    f(sums.get_or_insert_with(Default::default))
+}
+
+/// A draw or dispatch of `key` recorded (counted kinds only).
+fn stats_op(key: usize, name: &str) {
+    if counted(key, name) {
+        named(key, name);
+        stat_sums(|s| s.kinds.entry(key).or_default().ops += 1);
+    }
+}
+
+/// A query begun for a stretch of `key`.
+fn stats_begin(list: &ID3D12GraphicsCommandList, key: usize) -> Option<(u32, usize)> {
+    let ring = stat_ring()?;
+    let slot = (STAT_NEXT.fetch_add(1, Relaxed) % STATS as u64) as u32;
+    // SAFETY: an open list; the slot is inside the heap.
+    unsafe { list.BeginQuery(&ring.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, slot) };
+    Some((slot, key))
+}
+
+impl Open {
+    /// The end of the counted stretch going on, if any, and its read-back.
+    fn stats_end(&mut self, list: &ID3D12GraphicsCommandList) {
+        let Some((slot, key)) = self.stats.take() else {
+            return;
+        };
+        let Some(ring) = stat_ring() else {
+            return;
+        };
+        // SAFETY: an open list; the query was begun on it; its read-back
+        // place is inside the buffer.
+        unsafe {
+            list.EndQuery(&ring.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, slot);
+            list.ResolveQueryData(
+                &ring.heap,
+                D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+                slot,
+                1,
+                &ring.back,
+                (STAT_BYTES * slot as usize) as u64,
+            );
+        }
+        let frame = crate::frame::current();
+        stat_sums(|s| {
+            s.queries.push((slot, key, frame));
+            if s.queries.len().is_multiple_of(4096) {
+                read_stats(ring, s, frame);
+            }
+        });
+    }
+}
+
+/// After a mesh `ExecuteIndirect` of `key` (named `name`) recorded into
+/// `list` from `args` at `at` (`max` records, `counted` with a count
+/// buffer): its one record's three group counts copied out.
+pub(crate) fn mesh_args(
+    list: &ID3D12GraphicsCommandList,
+    key: usize,
+    name: &str,
+    (args, at): (&ID3D12Resource, u64),
+    max: u32,
+    count_buffer: bool,
+) {
+    if !stats_on() {
+        return;
+    }
+    named(key, name);
+    if max != 1 || count_buffer {
+        stat_sums(|s| s.kinds.entry(key).or_default().unread += 1);
+        return;
+    }
+    let Some(ring) = stat_ring() else {
+        return;
+    };
+    let slot = (ARG_NEXT.fetch_add(1, Relaxed) % ARGS as u64) as u32;
+    let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+    // SAFETY: an open list; the barrier names no resource; the record is in
+    // the argument buffer and its place inside the ring.
+    unsafe {
+        list.ResourceBarrier(&[barrier]);
+        list.CopyBufferRegion(&ring.args, 16 * u64::from(slot), args, at, 12);
+    }
+    let frame = crate::frame::current();
+    stat_sums(|s| {
+        s.copies.push((slot, key, frame));
+        if s.copies.len().is_multiple_of(4096) {
+            read_stats(ring, s, frame);
+        }
+    });
+}
+
+/// A direct mesh dispatch of `key` (named `name`) of `groups` groups.
+pub(crate) fn mesh_direct(key: usize, name: &str, groups: u32) {
+    if !stats_on() {
+        return;
+    }
+    named(key, name);
+    stat_sums(|s| {
+        let k = s.kinds.entry(key).or_default();
+        k.direct += 1;
+        k.groups += u64::from(groups);
+    });
+}
+
+/// Reads the queries and copies whose frames have run.
+fn read_stats(ring: &StatRing, sums: &mut StatSums, now: u64) {
+    let queries = std::mem::take(&mut sums.queries);
+    for (slot, key, frame) in queries {
+        if frame + 3 > now {
+            sums.queries.push((slot, key, frame));
+            continue;
+        }
+        // SAFETY: inside the mapping; the card writes whole words.
+        let at = unsafe { (ring.data as *mut u8).add(STAT_BYTES * slot as usize) } as *mut u64;
+        let words: Vec<u64> = (0..STAT_BYTES / 8).map(|i| unsafe { at.add(i).read_volatile() }).collect();
+        if words[0] == u64::MAX {
+            if frame + 30 > now {
+                sums.queries.push((slot, key, frame));
+            } else {
+                sums.lost += 1;
+            }
+            continue;
+        }
+        // SAFETY: as above; the CPU refills what it read.
+        unsafe { std::ptr::write_bytes(at.cast::<u8>(), 0xFF, STAT_BYTES) };
+        // IAVertices, IAPrimitives, VS, GS, GS primitives, C, C primitives, PS, HS, DS, CS.
+        let k = sums.kinds.entry(key).or_default();
+        k.stretches += 1;
+        k.clipper_in += words[5];
+        k.clipper_out += words[6];
+        k.pixels += words[7];
+        k.compute += words[10];
+    }
+    let copies = std::mem::take(&mut sums.copies);
+    for (slot, key, frame) in copies {
+        if frame + 3 > now {
+            sums.copies.push((slot, key, frame));
+            continue;
+        }
+        // SAFETY: inside the mapping.
+        let at = unsafe { (ring.args_data as *mut u32).add(4 * slot as usize) };
+        let xyz: [u32; 3] = std::array::from_fn(|i| unsafe { at.add(i).read_volatile() });
+        if xyz == [u32::MAX; 3] {
+            if frame + 30 > now {
+                sums.copies.push((slot, key, frame));
+            } else {
+                sums.lost += 1;
+            }
+            continue;
+        }
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(at.cast::<u8>(), 0xFF, 12) };
+        let groups = u64::from(xyz[0]) * u64::from(xyz[1]) * u64::from(xyz[2]);
+        let k = sums.kinds.entry(key).or_default();
+        k.indirect += 1;
+        k.groups += groups;
+        k.empty += u64::from(groups == 0);
+    }
+}
+
+/// For the frame-rate line: the counted kinds' work per frame.
+fn stats_line(frames: f64) {
+    let Some(ring) = STAT_RING.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let mut guard = STAT_SUMS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(sums) = guard.as_mut() else {
+        return;
+    };
+    read_stats(ring, sums, crate::frame::current());
+    let names = MARK_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let name = |key: usize| -> String {
+        names.as_ref().and_then(|n| n.get(&key)).cloned().unwrap_or_else(|| format!("{key:#x}"))
+    };
+    let mut kinds: Vec<(usize, KindWork)> = sums.kinds.drain().collect();
+    kinds.sort_unstable_by_key(|(_, k)| std::cmp::Reverse(k.groups + k.compute / 64 + k.clipper_in));
+    let f = |v: u64| v as f64 / frames;
+    let lines: Vec<String> = kinds
+        .iter()
+        .map(|(key, k)| {
+            format!(
+                "{} ops {:.1}, stretches {:.1}, clipper in {:.0} out {:.0}, pixels {:.0}, compute invocations {:.0}, \
+                 indirect {:.1} direct {:.1} groups {:.1} ({:.2} an indirect draw, {:.1} empty, {:.1} unread)",
+                name(*key),
+                f(k.ops),
+                f(k.stretches),
+                f(k.clipper_in),
+                f(k.clipper_out),
+                f(k.pixels),
+                f(k.compute),
+                f(k.indirect),
+                f(k.direct),
+                f(k.groups),
+                if k.indirect > 0 { k.groups as f64 / k.indirect as f64 } else { 0.0 },
+                f(k.empty),
+                f(k.unread),
+            )
+        })
+        .collect();
+    let all = |g: fn(&KindWork) -> u64| f(kinds.iter().map(|(_, k)| g(k)).sum());
+    tracing::info!(
+        "mesh work (VICTORY_MESH_STATS=1), per frame: mesh groups {:.0}, clipper in {:.0}, pixels {:.0}, culler compute \
+         invocations {:.0}; {} kinds, {:.1} lost a frame: {}",
+        all(|k| k.groups),
+        all(|k| k.clipper_in),
+        all(|k| k.pixels),
+        all(|k| k.compute),
+        kinds.len(),
+        f(sums.lost),
+        lines.join("; ")
+    );
     sums.lost = 0;
 }

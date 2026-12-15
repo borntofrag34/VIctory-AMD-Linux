@@ -4474,6 +4474,10 @@ impl State {
                     self.log_op(list, false, || format!("mesh {}", x.min(65_535)));
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                        crate::host::rtstamps::mesh_direct(p.pso.as_raw() as usize, &p.name, x.min(65_535));
+                    }
                     self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     list.draw_counts.drew();
@@ -5667,6 +5671,11 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        #[cfg(feature = "diagnostics")]
+        if kind == MESH {
+            let key = p.pso.as_raw() as usize;
+            crate::host::rtstamps::mesh_args(&list.list, key, &p.name, (&bounded, at), max, counter.is_some());
+        }
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
