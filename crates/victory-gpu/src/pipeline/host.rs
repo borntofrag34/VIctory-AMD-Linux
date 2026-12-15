@@ -381,6 +381,11 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// The root parameter of its list words (`victory_shader::emit::SLOT_TABLES`,
+    /// `VICTORY_INDEX_TABLES`): its tables of views are read as lists
+    /// (`crate::draw::State::index_tables`). Always a one-view table: the view's
+    /// size bounds the reads.
+    pub(crate) lists: Option<u32>,
 }
 
 impl Stage {
@@ -492,6 +497,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                lists: None,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -537,7 +543,10 @@ impl HostPipeline {
                             || slot == victory_shader::emit::SLOT_MEMORY
                             || (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX).contains(&slot)
                     };
-                    if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
+                    // Ours too, but bounded whatever the switch: the list words of
+                    // tables read as lists (`SLOT_TABLES`), apart from the title's views.
+                    let lists = !uav && kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == victory_shader::emit::SLOT_TABLES;
+                    if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && (!ours && bounded_root_srvs() || lists) {
                         // A one-view table: the view's size bounds the
                         // reads (and a root UAV's writes), which a root
                         // descriptor leaves unbounded.
@@ -556,7 +565,11 @@ impl HostPipeline {
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
                         let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                        out.push((slot, params.len() as u32));
+                        if lists {
+                            stage.lists = Some(params.len() as u32);
+                        } else {
+                            out.push((slot, params.len() as u32));
+                        }
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                             Anonymous: D3D12_ROOT_PARAMETER1_0 {

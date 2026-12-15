@@ -9079,10 +9079,10 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
-            Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
+        let root = match self.x.native.layout.get(a.param).map(|p| p.root) {
+            Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
-        }
+        };
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Flat {
             addr: Some(Operand::Vector { reg, .. }),
@@ -9109,7 +9109,8 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let index = self.s.m.bin(c, Bin::LShr, at, shift);
+        Ok(self.listed(root, sampler, index))
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -9119,10 +9120,10 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
-            Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
+        let root = match self.x.native.layout.get(a.param).map(|p| p.root) {
+            Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
-        }
+        };
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
@@ -9149,7 +9150,32 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        Ok(self.listed(root, sampler, index))
+    }
+
+    /// Whether this program reads its tables of views as lists
+    /// ([`super::shader::SLOT_TABLES`]): a compute program translated with
+    /// them asked for (`VICTORY_INDEX_TABLES`, issue #148).
+    fn lists_tables(&self) -> bool {
+        self.x.native.stage == HwStage::Cs && super::shader::index_lists()
+    }
+
+    /// The heap index of a descriptor at `index`, as the program computes it
+    /// from a root argument of kind `root` (a table's dword plus offsets, over
+    /// the descriptor size). For a table of views read as a list, the place of
+    /// a word in [`super::shader::SLOT_TABLES`]: the slot that word holds.
+    /// Either way the caller clamps it as a slot (`raw_twin`, `heap_handle_at`,
+    /// the strides' bound).
+    fn listed(&mut self, root: RootType, sampler: bool, index: V) -> V {
+        if sampler || root != RootType::Table || !self.lists_tables() {
+            return index;
+        }
+        let c = self.cur;
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, index, two);
+        let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
+        self.raw_dwords(h, byte, 1)[0]
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

@@ -29,6 +29,17 @@ pub const SLOT_STRIDES: u8 = 255;
 pub const SLOT_TLAS_BASE: u8 = 240;
 /// The last of them.
 pub const SLOT_TLAS_MAX: u8 = 251;
+/// The table of views of a shader that reads its descriptor tables as lists
+/// ([`index_lists`], issue #148): `t<SLOT_TABLES>` in [`ROOT_CBV_SPACE`], a raw
+/// buffer of `u32` words the host writes per bind, word `i` the view heap slot
+/// of a table entry. A table's user-data dword is then the place of its first
+/// word times 32 (what the console's `>> 5` turns into the place again), and
+/// the shader reads entry `k` at word `dword / 32 + k` instead of slot
+/// `dword / 32 + k`. The host binds it as a table of one raw view, whose size
+/// bounds the reads (past it a read gives 0, slot 0); every word read goes
+/// through the clamps a slot does ([`view_heap_limit`], the raw twins'), so a
+/// wrong word reads a wrong view of the heap, never past it.
+pub const SLOT_TABLES: u8 = 252;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -263,6 +274,37 @@ pub fn constants_raw() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_INDEX_TABLES` (issue #148; off by default until validated): `compute` (or `1`), the
+/// compute programs read their descriptor tables of views as lists of slots ([`SLOT_TABLES`]),
+/// as larp does, instead of tables of descriptors the host copies into contiguous slots. Part
+/// of the translation: the shader cache keys on it when on, so the default keeps its key.
+pub fn index_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_INDEX_TABLES").is_ok_and(|v| matches!(v.trim(), "1" | "compute"))
+    })
+}
+
+thread_local! {
+    /// The translation on this thread reads tables as lists ([`with_index_lists`]).
+    static INDEX_LISTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a translation) with tables read as lists ([`SLOT_TABLES`]) when `on`: the host
+/// asks for it per container, [`index_tables`] on and not a program whose tables it reads by
+/// heap slot itself (the ambient and light-probe stand-ins).
+pub fn with_index_lists<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let before = INDEX_LISTS.with(|l| l.replace(on));
+    let out = f();
+    INDEX_LISTS.with(|l| l.set(before));
+    out
+}
+
+/// See [`with_index_lists`].
+pub(crate) fn index_lists() -> bool {
+    INDEX_LISTS.with(std::cell::Cell::get)
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).

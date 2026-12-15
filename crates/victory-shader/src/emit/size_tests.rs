@@ -372,3 +372,60 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
         assert_eq!(got[..2], [0, 6], "{label}");
     }
 }
+
+/// `VICTORY_INDEX_TABLES` (issue #148): a compute program translated with lists
+/// asked for reads its table of views through the list words
+/// ([`super::shader::SLOT_TABLES`], which the host then binds), and only then.
+/// (Not run on a card: what the words name is the host's, `index_tables.rs`.)
+#[test]
+fn a_compute_programs_tables_are_read_as_lists_only_when_asked() {
+    use super::shader::{SLOT_TABLES, with_index_lists};
+    let load = [
+        0xF408_0201u32, // s_load_dwordx4 s[8:11], s[2:3], 0
+        0xFA00_0000,
+        0xE030_0004, // buffer_load_dword v5, off, s[8:11], 0 offset:4
+        0x8002_0500,
+        0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+        0xBE84_0380, // s_mov_b32 s4, 0
+    ];
+    let words = [TABLE, &load, STORE].concat();
+    for twins in [0, 4] {
+        super::shader::RAW_VIEWS_HERE.set(Some(twins));
+        let plain = build(&words, (4, 0)).expect("translates");
+        let listed = with_index_lists(true, || build(&words, (4, 0))).expect("translates with lists");
+        let after = build(&words, (4, 0)).expect("translates");
+        super::shader::RAW_VIEWS_HERE.set(None);
+        assert!(!plain.root_srvs.contains(&SLOT_TABLES), "twins {twins}: {:?}", plain.root_srvs);
+        assert!(listed.root_srvs.contains(&SLOT_TABLES), "twins {twins}: {:?}", listed.root_srvs);
+        assert_ne!(plain.dxil, listed.dxil, "twins {twins}");
+        // The setting is the translation's alone: the next one is plain again.
+        assert_eq!(plain, after, "twins {twins}");
+        // The user data is the same dword: the host gives it another value.
+        assert_eq!(plain.user_data, listed.user_data, "twins {twins}");
+    }
+}
+
+/// A buffer picked from the heap by the program is no table's entry: only the
+/// table it stores through is read as a list, and the heap's slot is as before.
+#[test]
+fn a_buffer_picked_from_the_heap_is_not_read_through_a_list() {
+    use super::shader::{SLOT_TABLES, with_index_lists};
+    let words = [
+        0xBE86_0301u32, // s_mov_b32 s6, s1
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xBE8C_03FF, // s_mov_b32 s12, 32
+        32,
+        0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], s12
+        0x1800_0000,
+        0xE030_0004, // buffer_load_dword v5, off, s[8:11], 0 offset:4
+        0x8002_0500,
+        0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+        0xBE84_0380, // s_mov_b32 s4, 0
+    ];
+    let words = [TABLE, &words, STORE].concat();
+    let plain = build(&words, (8, 0)).expect("translates");
+    let listed = with_index_lists(true, || build(&words, (8, 0))).expect("translates with lists");
+    // The store's UAV is the table's: read as a list.
+    assert!(listed.root_srvs.contains(&SLOT_TABLES), "{:?}", listed.root_srvs);
+    assert!(!plain.root_srvs.contains(&SLOT_TABLES), "{:?}", plain.root_srvs);
+}

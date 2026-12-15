@@ -186,6 +186,11 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // Compute programs' tables read as lists (`VICTORY_INDEX_TABLES=compute`, issue #148;
+        // off): only when on, so the default's translations keep their key.
+        if victory_shader::emit::index_tables() {
+            bytes.extend_from_slice(b"VICTORY_INDEX_TABLES=compute\0");
+        }
         // One latch a loop where lanes are read (`VICTORY_SINGLE_LATCH`, on
         // under Wine). Only when on, likewise: Windows keeps its key.
         match victory_shader::emit::single_latch() {
@@ -207,6 +212,25 @@ pub(crate) fn translation() -> [u8; 32] {
     build()
 }
 
+/// Translates `container`, its tables of views read as lists
+/// (`victory_shader::emit::SLOT_TABLES`) when `VICTORY_INDEX_TABLES` is on and
+/// it is not one of [`kept_from_lists`].
+fn translate_one(container: &[u8]) -> Result<HostShader, victory_shader::ShaderError> {
+    let lists = victory_shader::emit::index_tables() && !kept_from_lists(container);
+    victory_shader::emit::with_index_lists(lists, || victory_shader::emit::translate(container))
+}
+
+/// The programs whose tables the host reads by heap slot itself (the ambient
+/// stand-ins, `crate::ambient`, and the light probes', `crate::lightprobe`,
+/// the lux one whatever its switch): their tables stay tables of the heap.
+/// By name, so the choice is the container's alone (the cache's key holds).
+fn kept_from_lists(container: &[u8]) -> bool {
+    const LUX: &[u8] = b"ComputeLuxCompressionInfo";
+    crate::ambient::role(container).is_some()
+        || crate::lightprobe::role(container).is_some()
+        || container.windows(LUX.len()).any(|w| w == LUX)
+}
+
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`victory shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
@@ -214,7 +238,7 @@ pub(crate) fn translation() -> [u8; 32] {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| translate_one(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached_by(cache, &build(), SOURCE, container, translate, CacheUse::Precompile)?,
         None => translate(container)?,
@@ -226,7 +250,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| translate_one(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
         None => translate(container),

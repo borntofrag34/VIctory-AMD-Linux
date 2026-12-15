@@ -773,6 +773,8 @@ pub(crate) struct State {
     /// [`State::bind`] binds again from the start, after a pass of ours
     /// recorded in the middle of it took the title's state.
     rebinding: bool,
+    /// Tables read as lists (`VICTORY_INDEX_TABLES`, `index_tables.rs`).
+    index: index_tables::Lists,
 }
 
 impl Drop for State {
@@ -2380,7 +2382,11 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, &t.host.half_views, compute);
+            let made = if stage.lists.is_some() {
+                self.index_tables(list, stage, t, compute)
+            } else {
+                self.tables(list, &t.tables, &t.host.half_views, compute)
+            };
             part!(parts, BIND_TABLES);
             STORES.set(true);
             // A depth plane this draw reads was drawn just now
@@ -6639,6 +6645,9 @@ mod record_hash_tests {
         assert!(zeros.iter().all(|h| seen.insert(*h)));
     }
 }
+
+#[path = "index_tables.rs"]
+mod index_tables;
 
 #[cfg(all(test, feature = "diagnostics"))]
 #[path = "draw/texback_test.rs"]
