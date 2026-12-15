@@ -3096,8 +3096,34 @@ fn publish_whole() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PUBLISH_RANGE").is_none_or(|v| v != "0"))
 }
 
+/// The pager arena's page at `a` (window A) and `b` (window B), 64 KiB, is
+/// no longer one the guards may leave alone (`VICTORY_ARENA_GPU_ONLY`): read
+/// for the card from now on ([`crate::arena::named`]), or handed out or
+/// given back ([`crate::arena::arena_holds`]). Not known by its bits any
+/// more, so the next asking of it goes to the guards. (A page left alone is
+/// published though no guard holds it, [`publish_unread`]: a mapping told
+/// anew clears the bits of guarded blocks only, those it opens.)
+pub(crate) fn arena_page_asked_again(a: usize, b: usize) {
+    PUBLISHED.clear(a / BLOCK);
+    PUBLISHED.clear(b / BLOCK);
+}
+
+/// Of `candidates`, blocks of word `word`, those that are pager arena pages
+/// the guards leave alone ([`crate::arena::unread`]) while
+/// `VICTORY_ARENA_GPU_ONLY` is on: nothing the card reads is there, so they
+/// are published with the clean ones, and a range of copies over them is
+/// known by its bits as before.
+fn arena_unread_word(word: usize, candidates: u64) -> u64 {
+    if candidates == 0 || !crate::arena::gpu_only() {
+        return 0;
+    }
+    BitsOf(candidates).filter(|&bit| crate::arena::unread((word * 64 + bit) * BLOCK)).fold(0, |m, bit| m | 1 << bit)
+}
+
 /// Publishes the clean or placeholder (`held`) blocks of `[first, last)`
-/// that are not yet, 64 blocks a word (ReVIctory PR #297's form).
+/// that are not yet, 64 blocks a word (ReVIctory PR #297's form); with
+/// `VICTORY_ARENA_GPU_ONLY` also the arena pages the guards leave alone
+/// ([`arena_unread_word`]).
 fn publish_range(first: usize, last: usize) {
     if first >= last {
         return;
@@ -3107,11 +3133,10 @@ fn publish_range(first: usize, last: usize) {
         // opening it meanwhile clears the bit after this sets it.
         let g = guards_shared();
         for word in first / 64..last.div_ceil(64) {
-            let candidates = in_word(word * 64, first, last)
-                & !PUBLISHED.word(word)
-                & !BESIDE.word(word)
-                & (g.clean.word(word) | g.held.word(word));
-            for bit in BitsOf(candidates) {
+            let open = in_word(word * 64, first, last) & !PUBLISHED.word(word) & !BESIDE.word(word);
+            let known = g.clean.word(word) | g.held.word(word);
+            let unread = arena_unread_word(word, open & !known);
+            for bit in BitsOf(open & known) {
                 let page = word * 64 + bit;
                 let _claim = Claims::wait_for(&[page]);
                 if g.clean.contains(page) || g.held.contains(page) {
@@ -3121,16 +3146,16 @@ fn publish_range(first: usize, last: usize) {
                     }
                 }
             }
+            publish_unread(word, unread);
         }
         return;
     }
     let g = guards();
     for word in first / 64..last.div_ceil(64) {
-        let candidates = in_word(word * 64, first, last)
-            & !PUBLISHED.word(word)
-            & !BESIDE.word(word)
-            & (g.clean.word(word) | g.held.word(word));
-        for bit in BitsOf(candidates) {
+        let open = in_word(word * 64, first, last) & !PUBLISHED.word(word) & !BESIDE.word(word);
+        let known = g.clean.word(word) | g.held.word(word);
+        let unread = arena_unread_word(word, open & !known);
+        for bit in BitsOf(open & known) {
             let page = word * 64 + bit;
             PUBLISHED.set(page);
             // (Put there since: whoever did clears the bit after this is
@@ -3138,6 +3163,22 @@ fn publish_range(first: usize, last: usize) {
             if BESIDE.any(page, page + 1) {
                 PUBLISHED.clear(page);
             }
+        }
+        publish_unread(word, unread);
+    }
+}
+
+/// [`publish_range`] of the arena pages `unread` of word `word` leaves alone:
+/// each set, then looked at again (a page named meanwhile: its namer clears
+/// the bit after naming it, [`arena_page_asked_again`], or its name is found here),
+/// and as for the others, a page something was put in beside the guards is
+/// not.
+fn publish_unread(word: usize, unread: u64) {
+    for bit in BitsOf(unread) {
+        let page = word * 64 + bit;
+        PUBLISHED.set(page);
+        if !crate::arena::unread(page * BLOCK) || BESIDE.any(page, page + 1) {
+            PUBLISHED.clear(page);
         }
     }
 }

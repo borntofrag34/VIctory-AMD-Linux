@@ -26,7 +26,7 @@
 //! tells it written, the copy takes it again and guards it.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed, Ordering::SeqCst};
 
 /// The arena's page.
 const PAGE: usize = 64 << 10;
@@ -74,7 +74,9 @@ thread_local! {
 #[inline]
 pub(crate) fn unread(at: usize) -> bool {
     let Some((ar, page, _)) = page_of(at) else { return false };
-    let v = ar.pages[page].load(Relaxed);
+    // (In this order with [`named`]: a publisher that sets a page's bit
+    // looks here after, a namer clears the bit after naming the page.)
+    let v = ar.pages[page].load(SeqCst);
     v & NAMED == 0 && v & !NAMED != Holds::Gpu as u8
 }
 
@@ -139,8 +141,12 @@ pub(crate) fn named(at: usize, len: usize, who: Reader) {
             continue;
         }
         touched = true;
-        if mark && v & NAMED == 0 && slot.fetch_or(NAMED, Relaxed) & NAMED == 0 {
+        if mark && v & NAMED == 0 && slot.fetch_or(NAMED, SeqCst) & NAMED == 0 {
             anew += 1;
+            // Known by its bits while it was left alone (`watch`'s
+            // `publish_range`): not any more, in either window, so the next
+            // asking goes to the guards, which tell it written.
+            crate::watch::arena_page_asked_again(ar.a + page * PAGE, ar.b + page * PAGE);
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -253,13 +259,15 @@ pub fn arena_opened(a: usize, b: usize, len: usize) {
 }
 
 /// The arena pages over `[at, at + len)` (window A addresses) hold `what`
-/// from now on, named by nothing yet.
+/// from now on, named by nothing yet; what was known of them by their bits
+/// while the guards left them alone is not any more.
 pub fn arena_holds(at: usize, len: usize, what: Holds) {
     let Some(ar) = ARENA.get() else { return };
     let Some(off) = at.checked_sub(ar.a).filter(|&o| o < ar.len) else { return };
     let end = off.saturating_add(len).min(ar.len);
     for page in off / PAGE..end.div_ceil(PAGE) {
-        ar.pages[page].store(what as u8, Relaxed);
+        ar.pages[page].store(what as u8, SeqCst);
+        crate::watch::arena_page_asked_again(ar.a + page * PAGE, ar.b + page * PAGE);
     }
 }
 
