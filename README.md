@@ -301,6 +301,8 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   `crates/larp-gpu/src/draw.rs`): a table of views read as a list of slot words, its dword the
   place of its first word times 32, the words in the list's scratch behind one bounded raw view,
   on the compute programs (`VICTORY_INDEX_TABLES=compute`, off until validated; issue #148).
+  From larp 86f734ef4f's `crates/larp-gpu/src/host.rs` (`scratch_buffer`, `card_mapped_buffer`): lists'
+  scratch chunks in the card's memory the CPU maps where offered (`VICTORY_SCRATCH_IN_CARD=1`, off; issue #148).
   From larp's `apps/larp/src/subrender.rs`, `crates/larp-game/src/subrender.rs`
   and `subrender_table.rs`, and its loader's `relocate.rs`, `replay.rs`, `after.rs` and
   `detour.rs` (86f734ef4f): more recording threads than the title's five, its 52 arrays by

@@ -5401,3 +5401,14 @@ words at least for the latter). Nothing is made fewer times: the step shows the 
 work, with the picture unchanged, and what the indirection costs. Off by default until validated, and in the shader
 cache's key when on. `VICTORY_INDEX_TABLES_UNKEYED=1` (diagnostics builds, for an archive count over a cache of its
 own only) leaves the switch out of the key, so such a count says how many programs came out different with it on.
+
+### Lists' scratch in the card's memory (VICTORY_SCRATCH_IN_CARD=1, off; issue #148, 2026-12-15)
+
+A list's scratch chunks (the constants filled at submission, rectangles' vertices, the indirect batch's table, copies'
+sources, and with `VICTORY_INDEX_TABLES` the lists of tables) are upload memory: system memory the card reads over the
+bus. With `VICTORY_SCRATCH_IN_CARD=1` they are made in the card's memory that the CPU maps
+(`D3D12_HEAP_TYPE_GPU_UPLOAD`, a resizable BAR) where the host offers it, as larp 86f734ef4f's `scratch_buffer` does,
+and in upload memory otherwise. No code of ours reads them back on the CPU (a read of such memory crosses the bus a few
+bytes at a time): every user writes them, and the card reads them. The card marks of the list form (`pic1-off` /
+`pic1-on`) showed its loss as card time spread over the compute programs, about 1 ms a frame, which looks like one
+trip over the bus a dispatch for its words.

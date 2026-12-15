@@ -2485,6 +2485,34 @@ fn scratch_pool() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Whether lists' scratch chunks lie in the card's memory that the CPU maps
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`, [`Host::mapped_card_buffer`]) where the host
+/// offers it, as larp 86f734ef4f's `scratch_buffer` puts them, instead of
+/// upload memory, system memory the card reads over the bus
+/// (`VICTORY_SCRATCH_IN_CARD=1`; off; issue #148). The card reads them:
+/// constants filled at submission, rectangles' vertices, the indirect
+/// batch's table, copies' sources, the lists of tables
+/// (`VICTORY_INDEX_TABLES`). No code of ours reads them on the CPU, which
+/// in such memory crosses the bus a few bytes at a time.
+fn scratch_in_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SCRATCH_IN_CARD").is_some_and(|v| v == "1");
+        tracing::info!(on, "lists' scratch chunks in the card's memory where offered (VICTORY_SCRATCH_IN_CARD)");
+        on
+    })
+}
+
+/// A buffer of `size` bytes for lists' scratch memory: in the card's memory
+/// the CPU maps with `in_card` where the host offers it, else upload memory;
+/// and whether it is in the card's ([`scratch_in_card`]).
+fn scratch_buffer(host: &Host, size: u64, in_card: bool) -> Option<(ID3D12Resource, *mut u8, bool)> {
+    if in_card && let Some((buffer, data)) = host.mapped_card_buffer(size, false) {
+        return Some((buffer, data, true));
+    }
+    host.upload_buffer(size).map(|(buffer, data)| (buffer, data, false))
+}
+
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
@@ -2529,7 +2557,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
+    let (buffer, data, _) = scratch_buffer(host, size, scratch_in_card())?;
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
@@ -9722,7 +9750,7 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
+            let (buffer, data, _) = scratch_buffer(host, len, scratch_in_card())?;
             name(&buffer, || format!("list scratch {len:#x}"));
             self.deferred().hold_upload(buffer.clone(), len);
             return Some((buffer, 0, data));
@@ -14536,5 +14564,47 @@ mod bury_lag_tests {
         assert_eq!(buried_up_to(2, 2), Some(0), "then those retired before the first submission");
         assert_eq!(buried_up_to(10, 2), Some(8));
         assert_eq!(buried_up_to(5, 0), Some(5), "no lag");
+    }
+}
+
+#[cfg(test)]
+mod scratch_in_card_tests {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_HEAP_TYPE_UPLOAD};
+
+    /// A scratch chunk asked in the card's memory lies there (the heap the
+    /// card reports) when the host offers such memory, and in upload memory
+    /// otherwise or when not asked (`VICTORY_SCRATCH_IN_CARD` unset or `0`).
+    /// In a process of its own: it makes the host device.
+    #[test]
+    fn a_scratch_chunk_lies_in_the_card_only_when_asked_and_offered() {
+        const CHILD: &str = "VICTORY_TEST_SCRATCH_IN_CARD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let Some(host) = super::host() else {
+            eprintln!("scratch chunk test skipped: no D3D12 device");
+            return;
+        };
+        let offered = host.mapped_card_memory();
+        eprintln!("card memory the CPU maps offered: {offered}");
+        for asked in [true, false] {
+            let (buffer, data, in_card) = super::scratch_buffer(host, super::SCRATCH_FIRST, asked).expect("a scratch chunk");
+            assert!(!data.is_null());
+            assert_eq!(in_card, asked && offered, "asked {asked}");
+            let mut props = D3D12_HEAP_PROPERTIES::default();
+            // SAFETY: a live buffer; a struct of its size.
+            unsafe { buffer.GetHeapProperties(Some(&mut props), None) }.expect("heap properties");
+            let want = if in_card { D3D12_HEAP_TYPE_GPU_UPLOAD } else { D3D12_HEAP_TYPE_UPLOAD };
+            assert_eq!(props.Type, want, "asked {asked}");
+            // The CPU writes it (and only writes it).
+            // SAFETY: the mapping of SCRATCH_FIRST bytes.
+            unsafe { data.write_bytes(0x5a, super::SCRATCH_FIRST as usize) };
+        }
     }
 }
