@@ -5399,7 +5399,6 @@ save, ray tracing on, per frame on all threads (runs ptg1 with `=0`, ptg2 on):
 - the end of a table's batch 397 -> 335 ns a table (5.24 -> 4.64 ms a frame);
 - `CopyDescriptors` itself 7 ns a descriptor either way (about 10.5 descriptors a table).
 
-Series pth (3 rounds by turns, filmed): pool 42.8 -> 43.0 fps, p90 low 31.9 -> 32.2. Café 64.0 -> 63.3 (lower in each
-of the three pairs), interview 89.3 -> 89.4. Films alike, no card line. The time saved is about 0.6 ms a frame on all
-recording threads, too little to show as fps; the café's 0.6 fps is not explained by the change (the same copies, in
-the same order, and the copy itself costs the same either way).
+Series pth and pti (6 rounds by turns, filmed): pool 42.6 -> 42.8 fps, p90 low 31.9 -> 31.9. Café 63.8 -> 63.6 (lower
+in the three pairs of pth, higher in the three of pti), interview 89.3 -> 89.2. Films alike, no card line. The time
+saved is about 0.6 ms a frame on all recording threads, too little to show as fps.
