@@ -165,6 +165,12 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::kill_continue() {
             bytes.extend_from_slice(b"VICTORY_KILL_CONTINUE=1\0");
         }
+        // Interpolation pairs kept in hardware where a first half's register is only
+        // overwritten (`VICTORY_INTERP_PAIRS`, on): only when off, so the default's
+        // translations keep their key.
+        if !victory_shader::io::interp_pairs() {
+            bytes.extend_from_slice(b"VICTORY_INTERP_PAIRS=0\0");
+        }
         // Mesh programs' own counts (`VICTORY_MESH_EXACT`, on): only when not on, so
         // that `=0` and `verify` are sets of their own.
         let mesh_exact = victory_shader::emit::mesh_exact_setting().0;

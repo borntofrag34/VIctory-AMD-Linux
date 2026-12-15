@@ -194,7 +194,47 @@ pub struct Io {
 
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for
 /// stages whose stage data is not read and on constructs not covered yet.
+/// Without the program's structure: see [`raise_structured`].
 pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
+    raise_structured(p, native, None)
+}
+
+/// `VICTORY_INTERP_PAIRS` (on unless `0`, issue #148): with the program's
+/// structure, a first half of an interpolation is not taken for one read
+/// as data when a later instruction only overwrites its register, and no
+/// lane can keep the first half's value through that write: the write has
+/// no guard (every lane that reaches it runs it), or it has the very guard
+/// the first half ran under in the same block (the lanes it leaves out
+/// never had the value). The console compiler reuses such registers as
+/// soon as the pair is done, and each reuse made the pair's whole
+/// attribute row per vertex (constant, weighed by hand with
+/// `SV_Barycentrics`) in place of a hardware interpolation. `0`: any later
+/// write of the register counts, as before. In the shader cache's key when
+/// off.
+pub fn interp_pairs() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_INTERP_PAIRS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_INTERP_PAIRS").is_some_and(|v| v == "0"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A test's choice for [`interp_pairs`], for its thread only.
+    pub(crate) static TEST_INTERP_PAIRS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`raise`], told under which guard each vector instruction runs (`st`):
+/// a first half that a write overwrites for the same lanes it ran in is not
+/// read through that write ([`interp_pairs`]).
+pub fn raise_structured(
+    p: &Program,
+    native: &NativeProgram,
+    st: Option<&crate::structure::Structured>,
+) -> Result<Io, ShaderError> {
     let unsupported = |offset, what| ShaderError::Unsupported { offset, what };
     let (loaded, ps_inputs, params) = match (&native.io, native.stage) {
         (
@@ -475,6 +515,8 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         .iter()
         .filter_map(|(s, i)| matches!(i, Interp::Interpolated { .. }).then_some(*s))
         .collect();
+    let first_sites: std::collections::HashSet<Site> =
+        first_halves.iter().map(|(s, _)| *s).collect();
     let mut used: std::collections::HashSet<_> = p
         .blocks
         .iter()
@@ -486,7 +528,36 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 .map(move |(i, inst)| ((b, i), inst))
         })
         .filter(|(s, _)| !folded.contains(s))
-        .flat_map(|(_, inst)| inst.reads.iter().map(|r| r.1))
+        .flat_map(|(s, inst)| {
+            // The old value of a VGPR the instruction writes, read for the
+            // lanes outside EXEC only, holds a first half's value in none of
+            // them when every lane that reaches the instruction runs it (no
+            // guard), or when the first half ran in the same block under the
+            // same guard: the lanes left out never had that value.
+            let guard_of = |at: Site| st.and_then(|st| st.guards.get(at.0)?.get(at.1).copied());
+            let guard = if interp_pairs() { guard_of(s) } else { None };
+            let kept: Vec<Reg> = match guard {
+                Some(g) => {
+                    let operands = operand_reads(p, inst);
+                    inst.writes
+                        .iter()
+                        .map(|w| w.0)
+                        .filter(|w| matches!(w, Reg::V(_)) && !operands.contains(w))
+                        .filter(|&w| {
+                            g.is_none()
+                                || inst.read(w).and_then(|v| defs.get(&v)).is_some_and(|&f| {
+                                    f.0 == s.0 && first_sites.contains(&f) && guard_of(f) == Some(g)
+                                })
+                        })
+                        .collect()
+                }
+                None => Vec::new(),
+            };
+            inst.reads
+                .iter()
+                .filter(move |r| !kept.contains(&r.0))
+                .map(|r| r.1)
+        })
         .collect();
     loop {
         let before = used.len();
@@ -816,6 +887,132 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(&io.interps[..], [(_, Interp::Weighted { .. })]));
+    }
+
+    /// `raise_structured` with [`interp_pairs`] set as asked, for this thread.
+    fn raised_with_pairs(words: &[u32], on: bool) -> Io {
+        let p = program(words);
+        let st = crate::structure::structure(&p).unwrap();
+        let native = pixel(
+            vec![PsInput {
+                fp16: true,
+                ..TEXCOORD
+            }],
+            2,
+        );
+        TEST_INTERP_PAIRS.set(Some(on));
+        let io = raise_structured(&p, &native, Some(&st));
+        TEST_INTERP_PAIRS.set(None);
+        io.unwrap()
+    }
+
+    fn weighted_at(io: &Io, site: Site) -> bool {
+        io.interps
+            .iter()
+            .any(|(s, i)| *s == site && matches!(i, Interp::Weighted { .. }))
+    }
+
+    /// An f16 pair whose first half's register the program then reuses, in
+    /// every lane (PS_DeferredTextured, issue #148): one hardware
+    /// interpolation and nothing per vertex. `VICTORY_INTERP_PAIRS=0`: the
+    /// reuse reads as a use of the first half, which is weighed by hand.
+    #[test]
+    fn an_overwritten_f16_first_half_stays_a_hardware_pair() {
+        let words = [
+            0xD742_0002,
+            0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+            0xD75A_0003,
+            0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+            0x7E04_0301, // v_mov_b32 v2, v1 (v2 reused)
+            0xF800_180F,
+            0x0203_0203, // exp mrt0, v3, v2, v3, v2 done vm
+            S_ENDPGM,
+        ];
+        let on = raised_with_pairs(&words, true);
+        assert!(
+            matches!(&on.interps[..], [((0, 1), Interp::Interpolated { .. })]),
+            "{:?}",
+            on.interps
+        );
+        let off = raised_with_pairs(&words, false);
+        assert!(weighted_at(&off, (0, 0)), "{:?}", off.interps);
+    }
+
+    /// A first half also read as data (copied before its pair completes)
+    /// keeps its own evaluation from the vertices with the switch on: the
+    /// case `first_halves` was made for.
+    #[test]
+    fn a_live_f16_first_half_stays_weighted() {
+        let io = raised_with_pairs(
+            &[
+                0xD742_0002,
+                0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+                0x7E08_0302, // v_mov_b32 v4, v2 (the partial value, read as data)
+                0xD75A_0003,
+                0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+                0xF800_180F,
+                0x0403_0403, // exp mrt0, v3, v4, v3, v4 done vm
+                S_ENDPGM,
+            ],
+            true,
+        );
+        assert!(weighted_at(&io, (0, 0)), "{:?}", io.interps);
+        assert!(
+            io.interps
+                .iter()
+                .any(|(s, i)| *s == (0, 2) && matches!(i, Interp::Interpolated { .. })),
+            "{:?}",
+            io.interps
+        );
+    }
+
+    /// The pair and the reuse of its first half's register under one guard
+    /// (EXEC narrowed without a branch, as around an alpha test): the lanes
+    /// the reuse leaves out never ran the first half either, so the pair
+    /// stays one hardware interpolation.
+    #[test]
+    fn a_first_half_overwritten_under_its_own_guard_stays_a_hardware_pair() {
+        let io = raised_with_pairs(
+            &[
+                0x7DA4_0880, // v_cmpx_eq_u32 exec, 0, v4
+                0xD742_0002,
+                0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+                0xD75A_0003,
+                0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+                0x7E04_0301, // v_mov_b32 v2, v1 (v2 reused)
+                0xF800_180F,
+                0x0203_0203, // exp mrt0, v3, v2, v3, v2 done vm
+                S_ENDPGM,
+            ],
+            true,
+        );
+        assert!(
+            matches!(&io.interps[..], [((0, 2), Interp::Interpolated { .. })]),
+            "{:?}",
+            io.interps
+        );
+    }
+
+    /// A reuse under a guard the first half did not run under: the lanes it
+    /// leaves out keep the first half's value, which is then counted as read
+    /// (per vertex, as before).
+    #[test]
+    fn a_first_half_kept_by_a_narrower_guard_stays_weighted() {
+        let io = raised_with_pairs(
+            &[
+                0xD742_0002,
+                0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+                0xD75A_0003,
+                0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+                0x7DA4_0880, // v_cmpx_eq_u32 exec, 0, v4
+                0x7E04_0301, // v_mov_b32 v2, v1 (v2 reused in some lanes)
+                0xF800_180F,
+                0x0203_0203, // exp mrt0, v3, v2, v3, v2 done vm
+                S_ENDPGM,
+            ],
+            true,
+        );
+        assert!(weighted_at(&io, (0, 0)), "{:?}", io.interps);
     }
 
     #[test]
