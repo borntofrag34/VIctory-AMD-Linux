@@ -41,6 +41,25 @@ macro_rules! part {
     };
 }
 
+/// The part a variable names ends here; `let`: the variable is made;
+/// `=`: it names another part from here on.
+macro_rules! part_of {
+    ($parts:ident, $var:ident) => {
+        #[cfg(feature = "diagnostics")]
+        $parts.mark($var);
+    };
+    (let $var:ident = $part:ident) => {
+        #[cfg(feature = "diagnostics")]
+        let mut $var = crate::copystat::part::$part;
+    };
+    ($var:ident = $part:ident) => {
+        #[cfg(feature = "diagnostics")]
+        {
+            $var = crate::copystat::part::$part;
+        }
+    };
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -4868,6 +4887,8 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable::new(first, part));
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::table_made(key.0 ^ (u64::from(key.1) << 52) ^ key.2.rotate_left(29), group.has_cbv);
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
@@ -4904,9 +4925,13 @@ impl State {
             // records as they are then (KaynVI 45f70fb0, a 0xc0000005 after
             // this warning; VICTORY_FORGET_VIEWLESS=0 keeps it).
             let mut forget = false;
+            part!(parts, MK_SLOTS);
+            part_of!(let entry = MK_OTHER);
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for (k, used) in group.snapshot_slots(n) {
+                part_of!(parts, entry);
+                part_of!(entry = MK_OTHER);
                 let index = first + k;
                 let handle = table + u64::from(k) * 32;
                 let words = if (k as usize) < cached_words.len() {
@@ -4930,6 +4955,7 @@ impl State {
                 let view = if list_views && !(has_half && half.contains(&(slot, k * 8))) {
                     match host.make_listed(recording, words, index) {
                         crate::descriptor::host::MakeListed::Cached(entry_idx, mut listed) => {
+                            part!(parts, MK_LOOKUP);
                             if dynamic_view_fast {
                                 host.dynamic_word_raw(index, listed.word);
                             } else {
@@ -4937,6 +4963,7 @@ impl State {
                                     host.dynamic_word(index, Some(v));
                                 });
                             }
+                            part!(parts, MK_DESCRIPTORS);
                             let kind = used
                                 .map(|u| u.kind)
                                 .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
@@ -4962,6 +4989,7 @@ impl State {
                                     }
                                 }
                             }
+                            part!(parts, MK_READABLE);
                             if let Some(title) = title_first
                                 && listed.texture
                                 && listed.tabled != Some((title + k, kind.is_some()))
@@ -4977,8 +5005,14 @@ impl State {
                             }
                             continue;
                         }
-                        crate::descriptor::host::MakeListed::NotCached(v) => Some(v),
-                        crate::descriptor::host::MakeListed::Empty => None,
+                        crate::descriptor::host::MakeListed::NotCached(v) => {
+                            part!(parts, MK_LOOKUP);
+                            Some(v)
+                        }
+                        crate::descriptor::host::MakeListed::Empty => {
+                            part!(parts, MK_LOOKUP);
+                            None
+                        }
                     }
                 } else {
                     crate::descriptor::view_at(words[1], words[2])
@@ -4988,8 +5022,10 @@ impl State {
                         // A null view (`create_cbv` without a description):
                         // a null constant buffer view, nothing to copy.
                         host.make_at(index, &View::Constant(0, 0));
+                        part_of!(entry = MK_DESCRIPTORS);
                     }
                     Some(View::Constant(address, size)) => {
+                        part_of!(entry = MK_CB);
                         // Fresh dynamic slots start with zero stride/kind word
                         // (cleared in `null_dynamic_many` before release).
                         // Renderer port 5: title memory in place is the
@@ -5030,6 +5066,8 @@ impl State {
                             host.make_null(index);
                             continue;
                         };
+                        part!(parts, MK_CB);
+                        part_of!(entry = MK_DESCRIPTORS);
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
@@ -5038,6 +5076,7 @@ impl State {
                             Some(shown) => host.make_at(index, &shown),
                             None => host.make_at(index, &view),
                         }
+                        part!(parts, MK_DESCRIPTORS);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
@@ -5045,6 +5084,7 @@ impl State {
                             readable(list, kind, &view);
                             list_epoch = list.epoch();
                         }
+                        part!(parts, MK_READABLE);
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
                         // (its texture is up to date now), and made in
@@ -5061,6 +5101,7 @@ impl State {
                     }
                     None => {
                         host.make_null(index);
+                        part_of!(entry = MK_DESCRIPTORS);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                             forget = true;
@@ -5068,6 +5109,7 @@ impl State {
                     }
                 }
             }
+            part_of!(parts, entry);
             table_batch.finish_into(&mut self.kept_dynamic);
             if forget && crate::toggled!("VICTORY_FORGET_VIEWLESS") {
                 self.fresh_tables.remove(&key);

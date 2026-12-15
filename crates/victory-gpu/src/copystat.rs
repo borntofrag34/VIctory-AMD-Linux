@@ -1322,7 +1322,13 @@ pub(crate) mod part {
     pub(crate) const TG_READY: usize = 19;
     pub(crate) const TG_WALK: usize = 20;
     pub(crate) const TG_NEW: usize = 21;
-    pub(super) const COUNT: usize = 22;
+    pub(crate) const MK_SLOTS: usize = 22;
+    pub(crate) const MK_LOOKUP: usize = 23;
+    pub(crate) const MK_DESCRIPTORS: usize = 24;
+    pub(crate) const MK_CB: usize = 25;
+    pub(crate) const MK_READABLE: usize = 26;
+    pub(crate) const MK_OTHER: usize = 27;
+    pub(super) const COUNT: usize = 28;
     pub(super) const NAMES: [&str; COUNT] = [
         "pipeline lookup and checks",
         "copies of the arguments and count found (find_any), signature",
@@ -1345,7 +1351,13 @@ pub(crate) mod part {
         "a group's checks and key (its records hashed)",
         "known and ready: nothing to do again",
         "known, walked again (readable)",
-        "made anew",
+        "made anew: after its entries (the batch of copies finished)",
+        "slots taken, kept and marked as a table's",
+        "an entry's view found in the list's cache (make_listed)",
+        "descriptors written",
+        "constant buffers (in place, from a copy, or a fill asked: list.constants)",
+        "made readable (readable: states, refreshes named)",
+        "the rest of an entry (records read, empty entries, mirrors)",
     ];
 }
 
@@ -1553,6 +1565,55 @@ pub(crate) fn submitted_span(shadow: usize) {
     });
 }
 
+/// Tables made anew ([`table_made`]), without and with constant buffer
+/// views: made, made already in this frame, made in the frame before.
+static MADE_COUNTS: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+/// The tables made in this frame and the one before, by key, in shards
+/// ([`table_made`]).
+struct MadeShard {
+    frame: u64,
+    now: std::collections::HashSet<u64>,
+    before: std::collections::HashSet<u64>,
+}
+
+static MADE: std::sync::LazyLock<[std::sync::Mutex<MadeShard>; 16]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|_| {
+        std::sync::Mutex::new(MadeShard { frame: 0, now: Default::default(), before: Default::default() })
+    })
+});
+
+/// A host list made a descriptor table anew (`State::tables`): `key` its
+/// address, size and records' hash; `cbv` whether it holds constant buffer
+/// views (whose bytes the key does not hold). Counted: made already in this
+/// frame (`crate::queue::presented`; by any list, this one after a cut
+/// too), made in the frame before.
+pub(crate) fn table_made(key: u64, cbv: bool) {
+    if !kinds_on() {
+        return;
+    }
+    let frame = crate::queue::presented();
+    let (again, before) = {
+        let mut shard = MADE[(key ^ key >> 29) as usize % 16].lock().unwrap_or_else(|e| e.into_inner());
+        // (Threads that see the next frame first move the shard on; one
+        // still in the frame before counts in the new one.)
+        if frame > shard.frame {
+            if frame == shard.frame + 1 {
+                shard.before = std::mem::take(&mut shard.now);
+            } else {
+                shard.before.clear();
+                shard.now.clear();
+            }
+            shard.frame = frame;
+        }
+        (!shard.now.insert(key), shard.before.contains(&key))
+    };
+    let c = &MADE_COUNTS[usize::from(cbv)];
+    c[0].fetch_add(1, Relaxed);
+    c[1].fetch_add(u64::from(again), Relaxed);
+    c[2].fetch_add(u64::from(before), Relaxed);
+}
+
 /// Epoch moves by host.rs line, added from the threads' [`Local`]s.
 static EPOCHS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
 
@@ -1617,6 +1678,30 @@ fn parts_lines(frames: f64) {
             ei[part::EI_LOOKUP][0] / frames,
             total,
             parts.join("; ")
+        );
+    }
+    let sum = |i: usize| [0, 1].map(|j| all.iter().map(|k| k[i][j]).sum::<f64>());
+    let making: Vec<(usize, [f64; 2])> = (part::MK_SLOTS..=part::MK_OTHER).chain([part::TG_NEW]).map(|i| (i, sum(i))).collect();
+    let made = sum(part::TG_NEW)[0];
+    if made > 0.0 {
+        let total: f64 = making.iter().map(|(_, p)| p[1]).sum::<f64>() / 1e6 / frames;
+        let parts: Vec<String> = making
+            .iter()
+            .map(|(i, p)| format!("{}: {:.2} ms ({:.0} marks)", part::NAMES[*i], p[1] / 1e6 / frames, p[0] / frames))
+            .collect();
+        let m = MADE_COUNTS.each_ref().map(|c| c.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames));
+        tracing::info!(
+            "tables made anew by part per frame (VICTORY_CALL_KINDS, all threads, draws, dispatches and indirect executions): {:.0} tables {:.2} ms ({:.2} us each); {}; the same table (address, size, records) made in this frame already: {:.0} of {:.0} without constant buffers, {:.0} of {:.0} with; made in the frame before: {:.0} and {:.0}",
+            made / frames,
+            total,
+            total * 1e3 / (made / frames),
+            parts.join("; "),
+            m[0][1],
+            m[0][0],
+            m[1][1],
+            m[1][0],
+            m[0][2],
+            m[1][2]
         );
     }
     for (what, range) in [
