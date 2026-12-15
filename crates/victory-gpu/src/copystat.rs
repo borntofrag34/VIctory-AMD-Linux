@@ -1878,7 +1878,26 @@ pub(crate) mod atoms {
     /// A list cache's entries dropped at its clear (per entry: its resource's
     /// `Release`, its view).
     pub(crate) const RELEASE: u8 = 9;
-    pub(crate) const COUNT: usize = 10;
+    /// Why a making's `shadow::find` missed the thread's cache (timed: the
+    /// cache's look), as `shadow::find_diag` tells.
+    pub(crate) const MISS_STALE: u8 = 10;
+    pub(crate) const MISS_WEAK: u8 = 11;
+    pub(crate) const MISS_EVICTED: u8 = 12;
+    pub(crate) const MISS_RECHECK: u8 = 13;
+    pub(crate) const MISS_SLOT: u8 = 14;
+    pub(crate) const MISS_NEVER: u8 = 15;
+    /// A making's `shadow::find` through the map, by part.
+    pub(crate) const MAP_LOCK: u8 = 16;
+    pub(crate) const MAP_WALK: u8 = 17;
+    pub(crate) const MAP_UNLOCK: u8 = 18;
+    pub(crate) const MAP_REMEMBER: u8 = 19;
+    pub(crate) const MAP_LOOSE: u8 = 20;
+    pub(crate) const MAP_WRITE: u8 = 21;
+    /// `BUFFERS_CHANGED` moved (any thread, any ask): the map taken for
+    /// writing (timed: the wait for it), loose windows let go.
+    pub(crate) const CHANGED_WRITE: u8 = 22;
+    pub(crate) const CHANGED_LOOSE: u8 = 23;
+    pub(crate) const COUNT: usize = 24;
     pub(super) const NAMES: [&str; COUNT] = [
         "timer alone",
         "own atomic add (reference)",
@@ -1890,6 +1909,20 @@ pub(crate) mod atoms {
         "Arc<Shadow> drop",
         "resource AddRef",
         "list cache clear, per entry",
+        "find missed, remembered before BUFFERS_CHANGED moved",
+        "find missed, remembered but its copy let go",
+        "find missed, its range pushed out of the thread's 32",
+        "find missed, BUFFERS_CHANGED moved during it",
+        "find missed, its answer slot taken by another ask",
+        "find missed, never remembered on this thread",
+        "map read lock taken",
+        "map walked",
+        "map read lock let go",
+        "remembered after the map",
+        "loose window found or made",
+        "write path, the copy made or waited for",
+        "BUFFERS_CHANGED moved, map taken for writing",
+        "BUFFERS_CHANGED moved, loose windows let go",
     ];
     /// Bucket bounds in cycles: under 100, 100-399, 400-1599, 1600 and over.
     pub(super) const BOUNDS: [u64; 3] = [100, 400, 1600];
@@ -1926,6 +1959,15 @@ pub(crate) fn timed<T>(op: u8, f: impl FnOnce() -> T) -> T {
     let r = f();
     atom(op, 1, tsc().wrapping_sub(t));
     r
+}
+
+/// Op `op` ([`atoms`]) took the cycles since `at`, which moves to now.
+pub(crate) fn atom_lap(op: u8, at: &mut Option<u64>) {
+    if let Some(at) = at {
+        let now = tsc();
+        atom(op, 1, now.wrapping_sub(*at));
+        *at = now;
+    }
 }
 
 /// `n` of op `op` ([`atoms`]) took `cycles` in all.

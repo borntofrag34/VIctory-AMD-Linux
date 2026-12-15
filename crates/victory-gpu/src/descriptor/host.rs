@@ -5878,7 +5878,10 @@ fn buffer_srv(
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
     #[cfg(feature = "diagnostics")]
-    let started = crate::copystat::atoms_on().then(crate::copystat::tsc);
+    let started = crate::copystat::atoms_on().then(|| {
+        crate::shadow::view_find(true);
+        crate::copystat::tsc()
+    });
     let found = crate::shadow::find(address, len);
     #[cfg(feature = "diagnostics")]
     if let Some(started) = started {
@@ -6019,7 +6022,10 @@ fn buffer_uav(
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
     #[cfg(feature = "diagnostics")]
-    let started = crate::copystat::atoms_on().then(crate::copystat::tsc);
+    let started = crate::copystat::atoms_on().then(|| {
+        crate::shadow::view_find(true);
+        crate::copystat::tsc()
+    });
     let found = crate::shadow::find(address, len);
     #[cfg(feature = "diagnostics")]
     if let Some(started) = started {
@@ -9704,6 +9710,7 @@ mod views_diag {
     pub(super) fn found_time(started: u64) {
         use crate::copystat::{atom, atoms as a, tsc};
         let cycles = tsc().wrapping_sub(started);
+        crate::shadow::view_find_ended();
         atom(if crate::shadow::last_find_quick() { a::FIND_QUICK } else { a::FIND_MAP }, 1, cycles);
         let t = tsc();
         atom(a::EMPTY, 1, tsc().wrapping_sub(t));

@@ -3659,6 +3659,8 @@ pub(crate) fn let_go_idle() {
             // Invalidate TLS `FOUND_RANGES` / `FOUND` caches holding `Weak<Shadow>`
             // for loose windows before checking `strong_count == 1` and removing.
             BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::atom(crate::copystat::atoms::CHANGED_LOOSE, 1, 0);
             std::sync::atomic::fence(Ordering::SeqCst);
         }
         victims
@@ -5958,9 +5960,15 @@ struct Entry {
 static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
 
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    #[cfg(feature = "diagnostics")]
+    let started = crate::copystat::atoms_on().then(crate::copystat::tsc);
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // What threads remember of it ([`FOUND`]) is of before.
     BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    #[cfg(feature = "diagnostics")]
+    if let Some(started) = started {
+        crate::copystat::atom(crate::copystat::atoms::CHANGED_WRITE, 1, crate::copystat::tsc().wrapping_sub(started));
+    }
     map
 }
 
@@ -6045,6 +6053,10 @@ impl FoundRangesCache {
                     keep += 1;
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            for r in &self.keys[keep..] {
+                find_diag::gone(r.start, r.limit, r.end, false);
+            }
             self.keys.truncate(keep);
             self.vals.truncate(keep);
         }
@@ -6098,6 +6110,8 @@ fn found_at(address: u64, len: u64) -> usize {
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    #[cfg(feature = "diagnostics")]
+    find_diag::LAST.set(find_diag::NONE);
     let end = address.checked_add(len.max(1))?;
     let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
     let shadow = if find_range() {
@@ -6105,7 +6119,11 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
             let mut f = f.borrow_mut();
             f.prune_stale(changed);
             let pos = f.find_pos(address, end, len, changed)?;
-            let got = f.vals[pos].shadow.upgrade()?;
+            let Some(got) = f.vals[pos].shadow.upgrade() else {
+                #[cfg(feature = "diagnostics")]
+                find_diag::LAST.set(find_diag::WEAK);
+                return None;
+            };
             f.promote(pos);
             Some(got)
         })
@@ -6116,6 +6134,18 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
         FOUND.with(|f| {
             let f = f.borrow();
             let (a, n, at, shadow) = f.get(found_at(address, len))?;
+            #[cfg(feature = "diagnostics")]
+            if find_diag::LAST.get() == find_diag::NONE {
+                if (*a, *n) == (address, len) {
+                    if *at != changed {
+                        find_diag::LAST.set(find_diag::STALE);
+                    } else if shadow.strong_count() == 0 {
+                        find_diag::LAST.set(find_diag::WEAK);
+                    }
+                } else if *a != 0 {
+                    find_diag::LAST.set(find_diag::SLOT);
+                }
+            }
             ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
         })
     })?;
@@ -6129,6 +6159,8 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(Ordering::SeqCst);
     if BUFFERS_CHANGED.load(Ordering::SeqCst) != changed {
+        #[cfg(feature = "diagnostics")]
+        find_diag::LAST.set(find_diag::RECHECK);
         return None;
     }
     if shadow.window {
@@ -6210,7 +6242,11 @@ fn remember_range(start: u64, limit: u64, end: u64, changed: u64, is_loose: bool
             return;
         }
         if f.keys.len() == FOUND_RANGES_MOST {
-            f.keys.pop();
+            let _gone = f.keys.pop();
+            #[cfg(feature = "diagnostics")]
+            if let Some(r) = _gone {
+                find_diag::gone(r.start, r.limit, r.end, true);
+            }
             f.vals.pop();
         }
         f.keys.insert(0, FoundRangeKey { start, limit, end, changed_loose });
@@ -6385,6 +6421,93 @@ thread_local! {
     static FIND_QUICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Diagnostics (issue #148, `VICTORY_CALL_KINDS=1`): why a buffer view
+/// making's [`find`] missed this thread's cache, and its way through the map.
+#[cfg(feature = "diagnostics")]
+mod find_diag {
+    use std::cell::{Cell, RefCell};
+    pub(super) const NONE: u8 = 0;
+    pub(super) const WEAK: u8 = 1;
+    pub(super) const STALE: u8 = 2;
+    pub(super) const RECHECK: u8 = 3;
+    pub(super) const SLOT: u8 = 4;
+    const GONE_MOST: usize = 256;
+    thread_local! {
+        /// In a buffer view's making ([`super::view_find`]).
+        pub(super) static VIEW: Cell<bool> = const { Cell::new(false) };
+        /// What [`super::found`] saw on its way to a miss.
+        pub(super) static LAST: Cell<u8> = const { Cell::new(NONE) };
+        /// Ranges this thread's cache let go (start, limit, end, pushed out
+        /// rather than pruned), the last [`GONE_MOST`], and the next place.
+        static GONE: RefCell<(Vec<(u64, u64, u64, bool)>, usize)> = const { RefCell::new((Vec::new(), 0)) };
+        /// When a making's lookup took the write path (TSC; 0: not).
+        pub(super) static WRITE_AT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn on() -> bool {
+        VIEW.get() && crate::copystat::atoms_on()
+    }
+
+    pub(super) fn gone(start: u64, limit: u64, end: u64, pushed: bool) {
+        if !crate::copystat::atoms_on() {
+            return;
+        }
+        GONE.with(|g| {
+            let mut g = g.borrow_mut();
+            if g.0.len() < GONE_MOST {
+                g.0.push((start, limit, end, pushed));
+            } else {
+                let at = g.1;
+                g.0[at] = (start, limit, end, pushed);
+                g.1 = (at + 1) % GONE_MOST;
+            }
+        });
+    }
+
+    /// A making's ask `[address, end)` missed the cache in `cycles`.
+    pub(super) fn missed(address: u64, end: u64, cycles: u64) {
+        use crate::copystat::atoms as a;
+        let last = LAST.replace(NONE);
+        let op = match last {
+            RECHECK => a::MISS_RECHECK,
+            WEAK => a::MISS_WEAK,
+            STALE => a::MISS_STALE,
+            _ => {
+                let gone = GONE.with(|g| {
+                    let g = g.borrow();
+                    let n = g.0.len();
+                    (0..n).map(|k| g.0[(g.1 + n - 1 - k) % n]).find(|r| address >= r.0 && address < r.1 && end <= r.2).map(|r| r.3)
+                });
+                match gone {
+                    Some(true) => a::MISS_EVICTED,
+                    Some(false) => a::MISS_STALE,
+                    None if last == SLOT => a::MISS_SLOT,
+                    None => a::MISS_NEVER,
+                }
+            }
+        };
+        crate::copystat::atom(op, 1, cycles);
+    }
+}
+
+/// Diagnostics (issue #148): this thread's next [`find`]s are a buffer view
+/// making's (`true`) or not.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn view_find(on: bool) {
+    find_diag::VIEW.set(on);
+}
+
+/// Diagnostics (issue #148): a making's [`find`] ended; the write path it
+/// took, if it did, is timed to now.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn view_find_ended() {
+    find_diag::VIEW.set(false);
+    let at = find_diag::WRITE_AT.replace(0);
+    if at != 0 {
+        crate::copystat::atom(crate::copystat::atoms::MAP_WRITE, 1, crate::copystat::tsc().wrapping_sub(at));
+    }
+}
+
 /// Diagnostics (issue #148): whether this thread's last [`find`] was answered
 /// by its own cache, without the map's lock.
 #[cfg(feature = "diagnostics")]
@@ -6444,6 +6567,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// the bytes its window must hold from the address on (0: to the cell's end).
 fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<Shadow>> {
     let quick = quick_find();
+    #[cfg(feature = "diagnostics")]
+    let started = find_diag::on().then(crate::copystat::tsc);
     if quick && let Some(shadow) = found(address, len) {
         #[cfg(feature = "diagnostics")]
         FIND_QUICK.set(true);
@@ -6452,8 +6577,17 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
     #[cfg(feature = "diagnostics")]
     FIND_QUICK.set(false);
     let end = address.checked_add(len.max(1))?;
+    #[cfg(feature = "diagnostics")]
+    let mut lap = started.map(|t| {
+        if quick {
+            find_diag::missed(address, end, crate::copystat::tsc().wrapping_sub(t));
+        }
+        crate::copystat::tsc()
+    });
     {
         let map = buffers_read();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::atom_lap(crate::copystat::atoms::MAP_LOCK, &mut lap);
         let mut prev_end = 0u64;
         let mut last_start = 0u64;
         let mut scanned = 0usize;
@@ -6467,6 +6601,8 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
             }
             prev_end = prev_end.max(e.end);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::atom_lap(crate::copystat::atoms::MAP_WALK, &mut lap);
         match hit {
             // The copy is made already (nearly always).
             Some((key, Entry { end: entry_end, shadow: Some(shadow) })) => {
@@ -6488,7 +6624,13 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
                         remember(address, len, changed, shadow);
                     }
                 }
-                return Some(shadow.clone());
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::atom_lap(crate::copystat::atoms::MAP_REMEMBER, &mut lap);
+                let got = shadow.clone();
+                drop(map);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::atom_lap(crate::copystat::atoms::MAP_UNLOCK, &mut lap);
+                return Some(got);
             }
             Some(_) => {}
             None => {
@@ -6502,7 +6644,11 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
                     0
                 };
                 drop(map);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::atom_lap(crate::copystat::atoms::MAP_UNLOCK, &mut lap);
                 let shadow = loose(address, end, len <= 1, any, reach)?;
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::atom_lap(crate::copystat::atoms::MAP_LOOSE, &mut lap);
                 if cache_loose {
                     let complete = scanned < 64
                         || address.saturating_sub(last_start) >= LONGEST_BUFFER.load(Ordering::Acquire);
@@ -6514,9 +6660,15 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
                         remember(address, len, changed, &shadow);
                     }
                 }
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::atom_lap(crate::copystat::atoms::MAP_REMEMBER, &mut lap);
                 return Some(shadow);
             }
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    if lap.is_some() {
+        find_diag::WRITE_AT.set(crate::copystat::tsc());
     }
     let mut map = buffers();
     let key = map
