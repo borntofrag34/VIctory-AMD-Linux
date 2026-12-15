@@ -183,9 +183,15 @@ pub(crate) fn named(at: usize, len: usize, who: Reader) {
     let end = off.saturating_add(len).min(ar.len);
     let mut touched = false;
     let mut anew = 0u64;
+    #[cfg(feature = "diagnostics")]
+    let by = crate::streamed::on();
     for page in off / PAGE..end.div_ceil(PAGE) {
         let slot = &ar.pages[page];
         let v = slot.load(Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if by {
+            ar.read_by[page].fetch_or(1 << who as u8, Relaxed);
+        }
         if v & !NAMED == Holds::Gpu as u8 {
             continue;
         }
@@ -296,6 +302,11 @@ struct Arena {
     b: usize,
     len: usize,
     pages: Box<[AtomicU8]>,
+    /// Diagnostics (the count of the streamed chunks): per page, a bit per
+    /// [`Reader`] that named it since its last hand-out or release, GPU
+    /// chunks' pages too ([`read_by`]).
+    #[cfg(feature = "diagnostics")]
+    read_by: Box<[AtomicU8]>,
 }
 
 static ARENA: OnceLock<Arena> = OnceLock::new();
@@ -304,7 +315,14 @@ static ARENA: OnceLock<Arena> = OnceLock::new();
 /// nothing handed out yet.
 pub fn arena_opened(a: usize, b: usize, len: usize) {
     let pages = (0..len / PAGE).map(|_| AtomicU8::new(Holds::Nothing as u8)).collect();
-    let _ = ARENA.set(Arena { a, b, len, pages });
+    let _ = ARENA.set(Arena {
+        a,
+        b,
+        len,
+        pages,
+        #[cfg(feature = "diagnostics")]
+        read_by: (0..len / PAGE).map(|_| AtomicU8::new(0)).collect(),
+    });
 }
 
 /// The arena pages over `[at, at + len)` (window A addresses) hold `what`
@@ -316,6 +334,8 @@ pub fn arena_holds(at: usize, len: usize, what: Holds) {
     let end = off.saturating_add(len).min(ar.len);
     for page in off / PAGE..end.div_ceil(PAGE) {
         ar.pages[page].store(what as u8, SeqCst);
+        #[cfg(feature = "diagnostics")]
+        ar.read_by[page].store(0, Relaxed);
         crate::watch::arena_page_asked_again(ar.a + page * PAGE, ar.b + page * PAGE);
     }
 }
@@ -345,6 +365,36 @@ pub(crate) fn kind(at: usize) -> Option<(Holds, bool)> {
     };
     Some((what, in_b))
 }
+
+/// Diagnostics: for the arena page of `at` (either window), the readers
+/// that named it since its last hand-out or release (a bit per [`Reader`],
+/// counted with `VICTORY_STREAMED_COUNT` only), what it holds, and whether
+/// `at` is window B's; `None` outside the arena.
+#[cfg(feature = "diagnostics")]
+#[inline]
+pub(crate) fn read_by(at: usize) -> Option<(u8, Holds, bool)> {
+    let (ar, page, in_b) = page_of(at)?;
+    let what = match ar.pages[page].load(Relaxed) & !NAMED {
+        1 => Holds::Gpu,
+        2 => Holds::Cpu,
+        _ => Holds::Nothing,
+    };
+    Some((ar.read_by[page].load(Relaxed), what, in_b))
+}
+
+/// The 64 KiB block of the arena at `at` (window A or B address): the same
+/// for both windows' views of a page; `None` outside the arena.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn block_of(at: usize) -> Option<usize> {
+    let ar = ARENA.get()?;
+    let off = at.checked_sub(ar.a).filter(|&o| o < ar.len).or_else(|| at.checked_sub(ar.b).filter(|&o| o < ar.len))?;
+    Some(off / PAGE)
+}
+
+/// The names of the [`Reader`]s, by their bit.
+#[cfg(feature = "diagnostics")]
+pub(crate) const READER_NAMES: [&str; READERS] =
+    ["list refreshes", "spans found beside", "textures", "pages taken for the card", "the heap's buffer views"];
 
 #[cfg(test)]
 mod tests {

@@ -597,8 +597,25 @@ pub(crate) fn count(what: What, at: usize, n: u64) {
     if !on() {
         return;
     }
+    if matches!(what, What::Faults)
+        && let Some(block) = crate::arena::block_of(at)
+    {
+        FAULTED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(block);
+        FAULTED_BLOCKS[6][0].fetch_add(n, Relaxed);
+    }
     let Some((window, start)) = place(at) else { return };
     ALL[window][what as usize].fetch_add(n, Relaxed);
+    let slot = match what {
+        What::Spans if window == 1 => Some(2),
+        What::SpanNs if window == 1 => Some(3),
+        What::TextureNs if window == 1 => Some(4),
+        What::Faults => Some(5),
+        What::FaultNs => Some(6),
+        _ => None,
+    };
+    if let Some(slot) = slot {
+        BY_THREAD[thread_kind()][slot].fetch_add(n, Relaxed);
+    }
     let placed = PLACED.read().unwrap_or_else(|e| e.into_inner());
     let within = |from: usize, len: usize| {
         let mut bytes = 0;
@@ -635,6 +652,153 @@ pub(crate) fn count(what: What, at: usize, n: u64) {
     OWNED[window][owner(&handed, start)][what as usize].fetch_add(n, Relaxed);
 }
 
+/// The pager arena's window B copies (issue #148), by the readers that named
+/// their 64 KiB pages since their hand-out (a bit each,
+/// `crate::arena::READER_NAMES`; 0: none), 4 KiB piece by piece, in placed
+/// chunks (the whole piece) or not: bytes copied, and bytes found as they
+/// were at the last copy of the same piece (by a hash of the title's bytes).
+#[cfg(feature = "diagnostics")]
+static BY_READER: [[[AtomicU64; 2]; 2]; 32] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 2] }; 32];
+
+/// The hash of each piece's bytes at its last copy, for [`BY_READER`].
+#[cfg(feature = "diagnostics")]
+static HASHES: std::sync::Mutex<Option<std::collections::HashMap<(usize, u32), u64>>> = std::sync::Mutex::new(None);
+
+/// The kinds of thread the counts below are split by.
+#[cfg(feature = "diagnostics")]
+const THREADS: [&str; 6] = [
+    "the submitting thread",
+    "the thread beside (heap pass)",
+    "list threads",
+    "wide helpers",
+    "other threads of ours",
+    "the title's threads",
+];
+
+/// This thread's kind ([`THREADS`]), by its name.
+#[cfg(feature = "diagnostics")]
+fn thread_kind() -> usize {
+    thread_local! {
+        static KIND: usize = match std::thread::current().name() {
+            Some("victory-submit") => 0,
+            Some(n) if n.starts_with("victory-aside") => 1,
+            Some(n) if n.starts_with("victory-list") => 2,
+            Some(n) if n.starts_with("victory-wide") => 3,
+            Some(n) if n.starts_with("victory-") => 4,
+            _ => 5,
+        };
+    }
+    KIND.with(|k| *k)
+}
+
+/// Window B of the pager arena, by [`thread_kind`] (issue #148): bytes
+/// copied, of them found as they were, spans and their nanoseconds, texture
+/// refreshes' nanoseconds, the title's write faults and their nanoseconds
+/// (anywhere in the windows: the faults fall on window A), and the
+/// nanoseconds of this count itself ([`by_reader`]), inside the spans'.
+#[cfg(feature = "diagnostics")]
+static BY_THREAD: [[AtomicU64; 8]; 6] = [const { [const { AtomicU64::new(0) }; 8] }; 6];
+
+/// The arena's 64 KiB blocks (`crate::arena::block_of`) a guard fault opened
+/// since their last copy over window B.
+#[cfg(feature = "diagnostics")]
+static FAULTED: std::sync::Mutex<Option<std::collections::HashSet<usize>>> = std::sync::Mutex::new(None);
+
+/// Of the blocks in [`FAULTED`], at their next copy over window B, by how
+/// many of their 4 KiB pieces copied changed since their last copy (as
+/// [`BLOCKS_BY_CHANGED`]): blocks, pieces copied, pieces changed; `[6][0]`:
+/// guard faults in the arena.
+#[cfg(feature = "diagnostics")]
+static FAULTED_BLOCKS: [[AtomicU64; 3]; 7] = [const { [const { AtomicU64::new(0) }; 3] }; 7];
+
+/// The 64 KiB blocks copied over window B, by how many of their 4 KiB pieces
+/// copied changed since their last copy: none, 1, 2, 3-4, 5-8, 9-16; and
+/// the pieces copied in each.
+#[cfg(feature = "diagnostics")]
+static BLOCKS_BY_CHANGED: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+
+#[cfg(feature = "diagnostics")]
+fn hash(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for c in bytes.chunks(8) {
+        let mut w = [0u8; 8];
+        w[..c.len()].copy_from_slice(c);
+        h = (h ^ u64::from_le_bytes(w)).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+/// [`BY_READER`] for a copy of `[from, to)`, in window B at offset `start`.
+#[cfg(feature = "diagnostics")]
+fn by_reader(placed: &BTreeMap<usize, Chunk>, from: usize, to: usize, start: usize) {
+    let mut pieces = Vec::new();
+    let mut buf = vec![0u8; SMALL];
+    let mut at = from;
+    while at < to {
+        let next = ((at / SMALL + 1) * SMALL).min(to);
+        let n = next - at;
+        if let Some((bits, _, true)) = crate::arena::read_by(at) {
+            let off = start + (at - from);
+            let mut within = 0;
+            inside(placed, off, off + n, |_, _, k| within += k);
+            let h = crate::host::read_into(at as *const u8, &mut buf[..n]).then(|| hash(&buf[..n]));
+            pieces.push(((at, n as u32), h, bits, within < n));
+        }
+        at = next;
+    }
+    let mut map = HASHES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(Default::default);
+    let t = &BY_THREAD[thread_kind()];
+    let mut faulted = FAULTED.lock().unwrap_or_else(|e| e.into_inner());
+    let faulted = faulted.get_or_insert_with(Default::default);
+    // (arena block, pieces copied, pieces changed)
+    let mut block: Option<(usize, u64, u64)> = None;
+    let mut close = |b: (usize, u64, u64)| {
+        let bucket = match b.2 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            3..=4 => 3,
+            5..=8 => 4,
+            _ => 5,
+        };
+        BLOCKS_BY_CHANGED[bucket][0].fetch_add(1, Relaxed);
+        BLOCKS_BY_CHANGED[bucket][1].fetch_add(b.1, Relaxed);
+        if faulted.remove(&b.0) {
+            let f = &FAULTED_BLOCKS[bucket];
+            f[0].fetch_add(1, Relaxed);
+            f[1].fetch_add(b.1, Relaxed);
+            f[2].fetch_add(b.2, Relaxed);
+        }
+    };
+    for (key, h, bits, outside) in pieces {
+        let same = h.is_some_and(|h| map.insert(key, h) == Some(h));
+        let c = &BY_READER[usize::from(bits) & 31][usize::from(outside)];
+        c[0].fetch_add(u64::from(key.1), Relaxed);
+        t[0].fetch_add(u64::from(key.1), Relaxed);
+        if same {
+            c[1].fetch_add(u64::from(key.1), Relaxed);
+            t[1].fetch_add(u64::from(key.1), Relaxed);
+        }
+        let at = crate::arena::block_of(key.0).unwrap_or(usize::MAX);
+        match block.as_mut() {
+            Some(b) if b.0 == at => {
+                b.1 += 1;
+                b.2 += u64::from(!same);
+            }
+            _ => {
+                if let Some(b) = block.take() {
+                    close(b);
+                }
+                block = Some((at, 1, u64::from(!same)));
+            }
+        }
+    }
+    if let Some(b) = block {
+        close(b);
+    }
+}
+
 /// A host copy took title memory `[from, to)`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn copied(from: usize, to: usize) {
@@ -643,6 +807,11 @@ pub(crate) fn copied(from: usize, to: usize) {
     }
     let Some((window, start)) = place(from) else { return };
     let placed = PLACED.read().unwrap_or_else(|e| e.into_inner());
+    if window == 1 {
+        let began = crate::clock::Instant::now();
+        by_reader(&placed, from, to, start);
+        BY_THREAD[thread_kind()][7].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    }
     let (mut first, mut again) = (0u64, 0u64);
     inside(&placed, start, start + (to - from), |at, chunk, n| {
         let (size, n) = ((chunk.end - at) as u64, n as u64);
@@ -842,6 +1011,86 @@ pub(crate) fn lines(frames: f64) {
                 of(What::TextureBytes, 1e6),
             );
         }
+    }
+    // The arena's window B copies by who named their pages (issue #148).
+    let mut parts = Vec::new();
+    let mut all = [0.0f64; 4];
+    for (bits, c) in BY_READER.iter().enumerate() {
+        let v: [f64; 4] = std::array::from_fn(|i| c[i / 2][i % 2].swap(0, Relaxed) as f64 / frames / 1e6);
+        if v.iter().all(|x| *x == 0.0) {
+            continue;
+        }
+        for (a, x) in all.iter_mut().zip(v) {
+            *a += x;
+        }
+        let who: Vec<&str> = crate::arena::READER_NAMES.iter().enumerate().filter(|(n, _)| bits >> n & 1 != 0).map(|(_, s)| *s).collect();
+        let who = if who.is_empty() { "nothing".to_string() } else { who.join(" + ") };
+        parts.push(format!(
+            "named by {who}: {:.2} MB in placed chunks ({:.2} MB as they were), {:.2} MB outside ({:.2} MB as they were)",
+            v[0], v[1], v[2], v[3]
+        ));
+    }
+    let mut threads = Vec::new();
+    for (kind, c) in THREADS.iter().zip(BY_THREAD.iter()) {
+        let v: [f64; 8] = std::array::from_fn(|i| c[i].swap(0, Relaxed) as f64 / frames);
+        if v.iter().any(|x| *x != 0.0) {
+            threads.push(format!(
+                "{kind}: copied {:.2} MB ({:.2} MB as they were), {:.1} spans in {:.2} ms ({:.2} ms of it this count), textures \
+                 {:.2} ms, write faults {:.1} in {:.2} ms",
+                v[0] / 1e6,
+                v[1] / 1e6,
+                v[2],
+                v[3] / 1e6,
+                v[7] / 1e6,
+                v[4] / 1e6,
+                v[5],
+                v[6] / 1e6
+            ));
+        }
+    }
+    let blocks: Vec<String> = ["none", "1", "2", "3-4", "5-8", "9-16"]
+        .iter()
+        .zip(BLOCKS_BY_CHANGED.iter())
+        .map(|(name, c)| {
+            let (n, pieces) = (c[0].swap(0, Relaxed) as f64 / frames, c[1].swap(0, Relaxed) as f64 / frames);
+            format!("{name}: {n:.1} blocks ({pieces:.1} pieces copied)")
+        })
+        .collect();
+    let faults = FAULTED_BLOCKS[6][0].swap(0, Relaxed) as f64 / frames;
+    let faulted: Vec<String> = ["none", "1", "2", "3-4", "5-8", "9-16"]
+        .iter()
+        .zip(FAULTED_BLOCKS.iter())
+        .map(|(name, c)| {
+            let [n, pieces, changed] = [0, 1, 2].map(|i| c[i].swap(0, Relaxed) as f64 / frames);
+            format!("{name}: {n:.1} blocks ({pieces:.1} pieces copied, {changed:.1} changed)")
+        })
+        .collect();
+    if faults != 0.0 {
+        tracing::info!(
+            "pager arena guard faults per frame (issue #148): {faults:.1} in the arena; the blocks they opened, at their next \
+             copy over window B, by their 4 KiB pieces changed since their last copy: {}",
+            faulted.join(", ")
+        );
+    }
+    if !threads.is_empty() {
+        tracing::info!(
+            "pager arena window B per frame by thread (issue #148): {}; 64 KiB blocks copied by their 4 KiB pieces changed since \
+             their last copy: {}",
+            threads.join("; "),
+            blocks.join(", ")
+        );
+    }
+    if !parts.is_empty() {
+        tracing::info!(
+            "pager arena copies over window B per frame (issue #148), 4 KiB pieces by the readers that named their pages since \
+             their hand-out: all {:.2} MB in placed chunks ({:.2} MB as they were at their last copy), {:.2} MB outside ({:.2} \
+             MB as they were); {}",
+            all[0],
+            all[1],
+            all[2],
+            all[3],
+            parts.join("; ")
+        );
     }
 }
 

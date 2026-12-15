@@ -1189,6 +1189,588 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
     &mut all[at].1
 }
 
+/// The kinds of the title's list calls (issue #148, `VICTORY_CALL_KINDS=1`):
+/// each entry point of a title list is counted as one, its whole time (the
+/// host recording done outside [`recorded`]'s part too); a call inside
+/// another is the outer one's.
+pub(crate) mod kind {
+    pub(crate) const DRAW: usize = 0;
+    pub(crate) const DISPATCH: usize = 1;
+    pub(crate) const INDIRECT: usize = 2;
+    pub(crate) const BARRIER: usize = 3;
+    pub(crate) const TABLES: usize = 4;
+    pub(crate) const STATE: usize = 5;
+    pub(crate) const COPY: usize = 6;
+    pub(crate) const RESET: usize = 7;
+    pub(crate) const WAIT: usize = 8;
+    pub(crate) const HWRT: usize = 9;
+    pub(crate) const OTHER: usize = 10;
+    pub(super) const NAMES: [&str; 11] = [
+        "draws (and mesh dispatches)",
+        "dispatches",
+        "indirect executions",
+        "barriers and syncs",
+        "descriptor tables, heaps, root views and constants",
+        "pipelines and state (targets, index and vertex buffers, viewports...)",
+        "copies, clears and resolves",
+        "resets and closes",
+        "waits and memory writes",
+        "ray-tracing structure operations",
+        "other (upload allocations)",
+    ];
+}
+
+/// Per [`kind`], since the last line: calls and ns.
+static KINDS: [[AtomicU64; 2]; 11] = [const { [const { AtomicU64::new(0) }; 2] }; 11];
+
+/// A title list call of a [`kind`] under way on this thread
+/// ([`call_kind`]).
+pub(crate) struct CallKind {
+    kind: usize,
+    started: crate::clock::Instant,
+}
+
+thread_local! {
+    static KIND_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The [`kind`] of the outermost call under way on this thread.
+    static OUTER: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// A title list call of `kind` begins; it is counted when the value is
+/// dropped, unless it is inside another (`VICTORY_CALL_KINDS=1`, else
+/// nothing).
+pub(crate) fn call_kind(kind: usize) -> Option<CallKind> {
+    if !kinds_on() {
+        return None;
+    }
+    let depth = KIND_DEPTH.with(|d| d.replace(d.get() + 1));
+    if depth == 0 {
+        OUTER.set(kind);
+    }
+    Some(CallKind { kind: if depth == 0 { kind } else { usize::MAX }, started: crate::clock::Instant::now() })
+}
+
+/// `VICTORY_CALL_KINDS=1`.
+fn kinds_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CALL_KINDS").is_ok_and(|v| v.trim() == "1"))
+}
+
+impl Drop for CallKind {
+    fn drop(&mut self) {
+        KIND_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        if self.kind != usize::MAX {
+            OUTER.set(usize::MAX);
+        }
+        if let Some(k) = KINDS.get(self.kind) {
+            k[0].fetch_add(1, Relaxed);
+            k[1].fetch_add(self.started.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+}
+
+/// The line of [`KINDS`], per frame.
+fn kinds_line(frames: f64) {
+    let all: Vec<[f64; 2]> = KINDS.iter().map(|k| [0, 1].map(|i| k[i].swap(0, Relaxed) as f64)).collect();
+    let (calls, ns) = all.iter().fold((0.0, 0.0), |a, k| (a.0 + k[0], a.1 + k[1]));
+    if calls == 0.0 {
+        return;
+    }
+    let parts: Vec<String> = kind::NAMES
+        .iter()
+        .zip(&all)
+        .filter(|(_, k)| k[0] > 0.0)
+        .map(|(name, k)| {
+            format!("{name}: {:.0} calls {:.2} ms ({:.2} us each)", k[0] / frames, k[1] / 1e6 / frames, k[1] / 1e3 / k[0])
+        })
+        .collect();
+    tracing::info!(
+        "list calls by kind per frame (VICTORY_CALL_KINDS, all threads, whole calls): {:.0} calls {:.2} ms; {}",
+        calls / frames,
+        ns / 1e6 / frames,
+        parts.join("; ")
+    );
+}
+
+/// Parts of the host's indirect executions (`State::execute_indirect`), of
+/// the binds of draws, dispatches and indirect executions (`State::bind`)
+/// and of their descriptor tables (`State::tables`), each timed from the
+/// mark before it (issue #148, `VICTORY_CALL_KINDS=1`), by the kind of the
+/// title's call they are in: [`kind::DRAW`], [`kind::DISPATCH`],
+/// [`kind::INDIRECT`]. A part a call does not reach goes into the next
+/// part it marks.
+pub(crate) mod part {
+    pub(crate) const EI_LOOKUP: usize = 0;
+    pub(crate) const EI_FIND: usize = 1;
+    pub(crate) const EI_REFRESH: usize = 2;
+    pub(crate) const EI_CLAMP: usize = 3;
+    pub(crate) const EI_BIND: usize = 4;
+    pub(crate) const EI_DIAG: usize = 5;
+    pub(crate) const EI_CALL: usize = 6;
+    pub(crate) const EI_AFTER: usize = 7;
+    pub(crate) const BIND_SETUP: usize = 8;
+    pub(crate) const BIND_TABLES: usize = 9;
+    pub(crate) const BIND_MEMORY: usize = 10;
+    pub(crate) const BIND_CONSTANTS: usize = 11;
+    pub(crate) const BIND_VIEWS: usize = 12;
+    pub(crate) const BIND_UAVS: usize = 13;
+    pub(crate) const BIND_END: usize = 14;
+    pub(crate) const TABLES_SETUP: usize = 15;
+    pub(crate) const TABLES_DIRECT: usize = 16;
+    pub(crate) const TABLES_GROUPS: usize = 17;
+    pub(crate) const TG_KEY: usize = 18;
+    pub(crate) const TG_READY: usize = 19;
+    pub(crate) const TG_WALK: usize = 20;
+    pub(crate) const TG_NEW: usize = 21;
+    pub(crate) const MK_SLOTS: usize = 22;
+    pub(crate) const MK_LOOKUP: usize = 23;
+    pub(crate) const MK_DESCRIPTORS: usize = 24;
+    pub(crate) const MK_CB: usize = 25;
+    pub(crate) const MK_READABLE: usize = 26;
+    pub(crate) const MK_OTHER: usize = 27;
+    pub(super) const COUNT: usize = 28;
+    pub(super) const NAMES: [&str; COUNT] = [
+        "pipeline lookup and checks",
+        "copies of the arguments and count found (find_any), signature",
+        "arguments and count named for refresh (args.refresh)",
+        "clamp (batch or window)",
+        "bind (prepare for draws)",
+        "diagnostics before the call",
+        "ExecuteIndirect itself",
+        "after the call",
+        "replay, early textures, heaps, root signature, pipeline",
+        "descriptor tables",
+        "title memory by address",
+        "root constants",
+        "root views",
+        "root UAVs",
+        "end",
+        "snapshot choice and half views",
+        "direct entries",
+        "fresh tables",
+        "a group's checks and key (its records hashed)",
+        "known and ready: nothing to do again",
+        "known, walked again (readable)",
+        "made anew: after its entries (the batch of copies finished)",
+        "slots taken, kept and marked as a table's",
+        "an entry's view found in the list's cache (make_listed)",
+        "descriptors written",
+        "constant buffers (in place, from a copy, or a fill asked: list.constants)",
+        "made readable (readable: states, refreshes named)",
+        "the rest of an entry (records read, empty entries, mirrors)",
+    ];
+}
+
+/// Per kind of the outer call (draws, dispatches, indirect executions)
+/// and [`part`]: marks and ns, added from each thread's own every few
+/// thousand marks ([`Local`]).
+static PARTS: [[[AtomicU64; 2]; part::COUNT]; 3] =
+    [const { [const { [const { AtomicU64::new(0) }; 2] }; part::COUNT] }; 3];
+
+/// Who names refreshes on host lists ([`named`]): draws, dispatches, the
+/// binds of indirect executions, their arguments and counts
+/// (`args.refresh`), and the rest.
+const NAMERS: [&str; 5] = ["draws", "dispatches", "indirect executions' binds", "indirect arguments and counts", "others"];
+
+/// Per namer, what became of a refresh named ([`named`]): the same range
+/// again (the thread's table, the list's set), a new step (the first of
+/// its copy in the list, or of a copy the list named before).
+static NAMED: [[AtomicU64; 4]; 5] = [const { [const { AtomicU64::new(0) }; 4] }; 5];
+
+/// Submissions of several lists, their refresh spans (one per copy and
+/// list), those of a copy another list of the submission has a span of,
+/// and the spans of single-list submissions ([`submitted_span`]).
+static SUBMITTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Slots of [`Local::lists`].
+const LIST_SLOTS: usize = 2048;
+
+/// A thread's own counts, added to [`PARTS`] and [`NAMED`] every
+/// [`Local::FLUSH`] marks (eight threads translate list calls: shared
+/// counters would cost more than what they time).
+struct Local {
+    parts: [[[u64; 2]; part::COUNT]; 3],
+    named: [[u64; 4]; 5],
+    marks: u32,
+    /// Copies a list named, by the list's refresh epoch (direct-mapped: a
+    /// copy whose slot another took counts as new again).
+    lists: [(u64, usize); LIST_SLOTS],
+    /// Epoch moves (`HostList::changed_something`) by the line of host.rs
+    /// that moved it.
+    epochs: Vec<(u32, u64)>,
+    /// From an indirect execution's [`part::EI_FIND`] mark to the next
+    /// mark of another part or [`parts`] on the thread (its bind): what is
+    /// named is its arguments and count.
+    args: bool,
+}
+
+impl Local {
+    const FLUSH: u32 = 4096;
+
+    fn flush(&mut self) {
+        for (all, own) in PARTS.iter().zip(&mut self.parts) {
+            for (all, own) in all.iter().zip(own.iter_mut()) {
+                for (all, own) in all.iter().zip(own.iter_mut()) {
+                    if *own != 0 {
+                        all.fetch_add(std::mem::take(own), Relaxed);
+                    }
+                }
+            }
+        }
+        if !self.epochs.is_empty() {
+            let mut all = EPOCHS.lock().unwrap_or_else(|e| e.into_inner());
+            for (line, n) in self.epochs.drain(..) {
+                match all.iter_mut().find(|e| e.0 == line) {
+                    Some(e) => e.1 += n,
+                    None => all.push((line, n)),
+                }
+            }
+        }
+        for (all, own) in NAMED.iter().zip(&mut self.named) {
+            for (all, own) in all.iter().zip(own.iter_mut()) {
+                if *own != 0 {
+                    all.fetch_add(std::mem::take(own), Relaxed);
+                }
+            }
+        }
+        self.marks = 0;
+    }
+}
+
+thread_local! {
+    static LOCAL: std::cell::RefCell<Option<Box<Local>>> = const { std::cell::RefCell::new(None) };
+    /// The copies of the submission under way on this thread ([`submitted_span`]).
+    static SUBMISSION: std::cell::RefCell<(bool, std::collections::HashSet<usize>)> =
+        std::cell::RefCell::new((false, std::collections::HashSet::with_capacity(4096)));
+}
+
+fn with_local(f: impl FnOnce(&mut Local)) {
+    LOCAL.with(|l| {
+        let mut l = l.borrow_mut();
+        let l = l.get_or_insert_with(|| {
+            Box::new(Local {
+                parts: [[[0; 2]; part::COUNT]; 3],
+                named: [[0; 4]; 5],
+                marks: 0,
+                lists: [(0, 0); LIST_SLOTS],
+                epochs: Vec::new(),
+                args: false,
+            })
+        });
+        f(l);
+        l.marks += 1;
+        if l.marks >= Local::FLUSH {
+            l.flush();
+        }
+    });
+}
+
+/// A call's parts under way ([`parts`]).
+pub(crate) struct Parts {
+    last: Option<crate::clock::Instant>,
+    kind: usize,
+}
+
+/// The parts of a call begin here: timed if `VICTORY_CALL_KINDS=1` and the
+/// title's call this is in is a draw, a dispatch or an indirect execution.
+pub(crate) fn parts() -> Parts {
+    let kind = if kinds_on() { OUTER.get() } else { usize::MAX };
+    if kind < 3 {
+        with_local(|l| l.args = false);
+    }
+    Parts { last: (kind < 3).then(crate::clock::Instant::now), kind }
+}
+
+impl Parts {
+    /// `part` ends here.
+    pub(crate) fn mark(&mut self, part: usize) {
+        let Some(last) = self.last else { return };
+        let now = crate::clock::Instant::now();
+        let kind = self.kind;
+        with_local(|l| {
+            let p = &mut l.parts[kind][part];
+            p[0] += 1;
+            p[1] += now.duration_since(last).as_nanos() as u64;
+            l.args = matches!(part, part::EI_FIND | part::EI_REFRESH | part::EI_CLAMP);
+        });
+        self.last = Some(now);
+    }
+}
+
+/// A refresh of `shadow` named on the host list whose refresh epoch is
+/// `epoch` (`HostList::defer_refresh`); `again`: the same range was named
+/// in the list already (0 no, 1 by the thread's table, 2 by the list's set).
+pub(crate) fn named(epoch: u64, shadow: usize, again: u8) {
+    if !kinds_on() {
+        return;
+    }
+    let outer = OUTER.get();
+    with_local(|l| {
+        let namer = match outer {
+            kind::DRAW => 0,
+            kind::DISPATCH => 1,
+            kind::INDIRECT if l.args => 3,
+            kind::INDIRECT => 2,
+            _ => 4,
+        };
+        let what = match again {
+            1 => 0,
+            2 => 1,
+            _ => {
+                let slot = ((shadow >> 4) ^ (epoch as usize).wrapping_mul(0x9e37_79b9)) % LIST_SLOTS;
+                if l.lists[slot] == (epoch, shadow) {
+                    3
+                } else {
+                    l.lists[slot] = (epoch, shadow);
+                    2
+                }
+            }
+        };
+        l.named[namer][what] += 1;
+    });
+}
+
+/// A submission of `lists` host lists asks about its refresh spans
+/// ([`submitted_span`] follows for each).
+pub(crate) fn submission_spans(lists: usize) {
+    if !kinds_on() {
+        return;
+    }
+    SUBMISSION.with(|s| {
+        let mut s = s.borrow_mut();
+        s.0 = lists > 1;
+        s.1.clear();
+    });
+    if lists > 1 {
+        SUBMITTED[0].fetch_add(1, Relaxed);
+    }
+}
+
+/// A refresh span of the copy `shadow` in a list of the submission (one
+/// span per copy and list).
+pub(crate) fn submitted_span(shadow: usize) {
+    if !kinds_on() {
+        return;
+    }
+    SUBMISSION.with(|s| {
+        let mut s = s.borrow_mut();
+        if !s.0 {
+            SUBMITTED[3].fetch_add(1, Relaxed);
+            return;
+        }
+        SUBMITTED[1].fetch_add(1, Relaxed);
+        if !s.1.insert(shadow) {
+            SUBMITTED[2].fetch_add(1, Relaxed);
+        }
+    });
+}
+
+/// Tables made anew ([`table_made`]), without and with constant buffer
+/// views: made, made already in this frame, made in the frame before.
+static MADE_COUNTS: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+/// The tables made in this frame and the one before, by key, in shards
+/// ([`table_made`]).
+struct MadeShard {
+    frame: u64,
+    now: std::collections::HashSet<u64>,
+    before: std::collections::HashSet<u64>,
+}
+
+static MADE: std::sync::LazyLock<[std::sync::Mutex<MadeShard>; 16]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|_| {
+        std::sync::Mutex::new(MadeShard { frame: 0, now: Default::default(), before: Default::default() })
+    })
+});
+
+/// A host list made a descriptor table anew (`State::tables`): `key` its
+/// address, size and records' hash; `cbv` whether it holds constant buffer
+/// views (whose bytes the key does not hold). Counted: made already in this
+/// frame (`crate::queue::presented`; by any list, this one after a cut
+/// too), made in the frame before.
+pub(crate) fn table_made(key: u64, cbv: bool) {
+    if !kinds_on() {
+        return;
+    }
+    let frame = crate::queue::presented();
+    let (again, before) = {
+        let mut shard = MADE[(key ^ key >> 29) as usize % 16].lock().unwrap_or_else(|e| e.into_inner());
+        // (Threads that see the next frame first move the shard on; one
+        // still in the frame before counts in the new one.)
+        if frame > shard.frame {
+            if frame == shard.frame + 1 {
+                shard.before = std::mem::take(&mut shard.now);
+            } else {
+                shard.before.clear();
+                shard.now.clear();
+            }
+            shard.frame = frame;
+        }
+        (!shard.now.insert(key), shard.before.contains(&key))
+    };
+    let c = &MADE_COUNTS[usize::from(cbv)];
+    c[0].fetch_add(1, Relaxed);
+    c[1].fetch_add(u64::from(again), Relaxed);
+    c[2].fetch_add(u64::from(before), Relaxed);
+}
+
+/// Epoch moves by host.rs line, added from the threads' [`Local`]s.
+static EPOCHS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Known fresh tables walked again (`State::tables`), by why the ready
+/// path was not taken: not a table it is taken for (indexed entries, an
+/// unordered view, `VICTORY_READY_ONCE=0`), never made ready, the list's
+/// epoch moved since, or this reader not among those it was ready for;
+/// each: walks, and walks during which the epoch moved (the walk itself
+/// changed a state).
+static WALKS: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+
+/// A known fresh table is walked again: why ([`WALKS`]), and the list's
+/// epoch before the walk.
+pub(crate) fn table_walk(once: bool, ready_at: u64, now: u64) -> (usize, u64) {
+    let why = if !once {
+        0
+    } else if ready_at == 0 {
+        1
+    } else if ready_at != now {
+        2
+    } else {
+        3
+    };
+    (why, now)
+}
+
+/// The walk of [`table_walk`] is done; the list's epoch is `now`.
+pub(crate) fn table_walked((why, before): (usize, u64), now: u64) {
+    if !kinds_on() {
+        return;
+    }
+    WALKS[why][0].fetch_add(1, Relaxed);
+    if now != before {
+        WALKS[why][1].fetch_add(1, Relaxed);
+    }
+}
+
+/// A host list's epoch moved, from host.rs `line`.
+pub(crate) fn epoch_moved(line: u32) {
+    if !kinds_on() {
+        return;
+    }
+    with_local(|l| match l.epochs.iter_mut().find(|e| e.0 == line) {
+        Some(e) => e.1 += 1,
+        None => l.epochs.push((line, 1)),
+    });
+}
+
+/// The lines of [`PARTS`], [`NAMED`] and [`SUBMITTED`], per frame.
+fn parts_lines(frames: f64) {
+    let all: Vec<Vec<[f64; 2]>> =
+        PARTS.iter().map(|k| k.iter().map(|p| [0, 1].map(|i| p[i].swap(0, Relaxed) as f64)).collect()).collect();
+    let ms = |p: &[f64; 2]| p[1] / 1e6 / frames;
+    let ei = &all[kind::INDIRECT];
+    let total: f64 = ei[..=part::EI_AFTER].iter().map(ms).sum();
+    if total > 0.0 {
+        let parts: Vec<String> = (part::EI_LOOKUP..=part::EI_AFTER)
+            .map(|i| format!("{}: {:.2} ms ({:.0} marks, {:.2} us each)", part::NAMES[i], ms(&ei[i]), ei[i][0] / frames, ei[i][1] / 1e3 / ei[i][0].max(1.0)))
+            .collect();
+        tracing::info!(
+            "indirect executions by part per frame (VICTORY_CALL_KINDS, all threads): {:.0} executions {:.2} ms; {}",
+            ei[part::EI_LOOKUP][0] / frames,
+            total,
+            parts.join("; ")
+        );
+    }
+    let sum = |i: usize| [0, 1].map(|j| all.iter().map(|k| k[i][j]).sum::<f64>());
+    let making: Vec<(usize, [f64; 2])> = (part::MK_SLOTS..=part::MK_OTHER).chain([part::TG_NEW]).map(|i| (i, sum(i))).collect();
+    let made = sum(part::TG_NEW)[0];
+    if made > 0.0 {
+        let total: f64 = making.iter().map(|(_, p)| p[1]).sum::<f64>() / 1e6 / frames;
+        let parts: Vec<String> = making
+            .iter()
+            .map(|(i, p)| format!("{}: {:.2} ms ({:.0} marks)", part::NAMES[*i], p[1] / 1e6 / frames, p[0] / frames))
+            .collect();
+        let m = MADE_COUNTS.each_ref().map(|c| c.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames));
+        tracing::info!(
+            "tables made anew by part per frame (VICTORY_CALL_KINDS, all threads, draws, dispatches and indirect executions): {:.0} tables {:.2} ms ({:.2} us each); {}; the same table (address, size, records) made in this frame already: {:.0} of {:.0} without constant buffers, {:.0} of {:.0} with; made in the frame before: {:.0} and {:.0}",
+            made / frames,
+            total,
+            total * 1e3 / (made / frames),
+            parts.join("; "),
+            m[0][1],
+            m[0][0],
+            m[1][1],
+            m[1][0],
+            m[0][2],
+            m[1][2]
+        );
+    }
+    for (what, range) in [
+        ("binds", part::BIND_SETUP..=part::BIND_END),
+        ("descriptor tables", part::TABLES_SETUP..=part::TABLES_GROUPS),
+        ("fresh groups", part::TG_KEY..=part::TG_NEW),
+    ] {
+        let first = *range.start();
+        if all.iter().all(|k| k[first][0] == 0.0) {
+            continue;
+        }
+        let parts: Vec<String> = range
+            .map(|i| {
+                format!(
+                    "{}: {:.2} | {:.2} | {:.2} ms",
+                    part::NAMES[i],
+                    ms(&all[kind::DRAW][i]),
+                    ms(&all[kind::DISPATCH][i]),
+                    ms(&all[kind::INDIRECT][i])
+                )
+            })
+            .collect();
+        tracing::info!(
+            "{what} by part per frame (VICTORY_CALL_KINDS, all threads), in draws | dispatches | indirect executions: {:.0} | {:.0} | {:.0} of them; {}",
+            all[kind::DRAW][first][0] / frames,
+            all[kind::DISPATCH][first][0] / frames,
+            all[kind::INDIRECT][first][0] / frames,
+            parts.join("; ")
+        );
+    }
+    let walks = WALKS.each_ref().map(|w| [0, 1].map(|i| w[i].swap(0, Relaxed) as f64 / frames));
+    let mut epochs: Vec<(u32, u64)> = std::mem::take(&mut *EPOCHS.lock().unwrap_or_else(|e| e.into_inner()));
+    if walks.iter().flatten().any(|&n| n > 0.0) || !epochs.is_empty() {
+        epochs.sort_by_key(|e| std::cmp::Reverse(e.1));
+        let moves: u64 = epochs.iter().map(|e| e.1).sum();
+        let by: Vec<String> = epochs.iter().map(|(line, n)| format!("host.rs:{line} {:.0}", *n as f64 / frames)).collect();
+        tracing::info!(
+            "fresh tables walked again per frame (VICTORY_CALL_KINDS, all threads), why (walks, of them the epoch moved during the walk): not a ready-once table {:.0} ({:.0}), never made ready {:.0} ({:.0}), the epoch moved since {:.0} ({:.0}), this reader not among its four {:.0} ({:.0}); host lists' epoch moves {:.0}: {}",
+            walks[0][0],
+            walks[0][1],
+            walks[1][0],
+            walks[1][1],
+            walks[2][0],
+            walks[2][1],
+            walks[3][0],
+            walks[3][1],
+            moves as f64 / frames,
+            by.join(", ")
+        );
+    }
+    let named: Vec<[f64; 4]> = NAMED.iter().map(|n| [0, 1, 2, 3].map(|i| n[i].swap(0, Relaxed) as f64 / frames)).collect();
+    let submitted = [0, 1, 2, 3].map(|i| SUBMITTED[i].swap(0, Relaxed) as f64 / frames);
+    if named.iter().flatten().any(|&n| n > 0.0) {
+        let by: Vec<String> = NAMERS
+            .iter()
+            .zip(&named)
+            .map(|(who, n)| format!("{who}: {:.0} named, {:.0} | {:.0} | {:.0} | {:.0}", n.iter().sum::<f64>(), n[0], n[1], n[2], n[3]))
+            .collect();
+        tracing::info!(
+            "refreshes named per frame (VICTORY_CALL_KINDS, all threads) by who names them: named, then the same range again in the list (thread table) | (list set) | a new step, first of its copy in the list | a new step of a copy the list named before: {}; submissions of several lists {:.1}, their spans {:.0}, of a copy another list of the submission has a span of {:.0}; spans of single-list submissions {:.0}",
+            by.join("; "),
+            submitted[0],
+            submitted[1],
+            submitted[2],
+            submitted[3]
+        );
+    }
+}
+
 /// A list call on this thread that began at `started` has returned.
 pub(crate) fn recorded(started: crate::clock::Instant) {
     let took = started.elapsed();
@@ -1378,6 +1960,8 @@ pub(crate) fn log(frames: f64) {
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
+    kinds_line(frames);
+    parts_lines(frames);
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(

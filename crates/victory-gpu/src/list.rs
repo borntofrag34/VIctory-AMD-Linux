@@ -12,6 +12,15 @@
 
 use std::mem::offset_of;
 
+/// Diagnostics (issue #148, `VICTORY_CALL_KINDS=1`): the entry point it
+/// stands in is timed as a list call of that kind (`crate::copystat::kind`).
+macro_rules! kind {
+    ($kind:ident) => {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let _kind = crate::copystat::call_kind(crate::copystat::kind::$kind);
+    };
+}
+
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
 };
@@ -172,6 +181,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 /// stream when there is one, so that it runs in the title's order.
 #[cfg(windows)]
 pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
+    kind!(HWRT);
     if this.is_null() {
         return;
     }
@@ -816,6 +826,7 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    kind!(RESET);
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
@@ -824,6 +835,7 @@ extern "system" fn close(this: This) -> HRESULT {
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    kind!(RESET);
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -960,6 +972,7 @@ fn between_reads(b: &Barrier) -> bool {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    kind!(BARRIER);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1081,6 +1094,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    kind!(COPY);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1217,6 +1231,7 @@ pub(crate) static CLIPPED_COPIES: [std::sync::atomic::AtomicU64; 2] = [
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    kind!(COPY);
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
@@ -1282,6 +1297,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+    kind!(COPY);
     copy_resource(this, dst, src);
 }
 
@@ -1307,6 +1323,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    kind!(COPY);
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -1658,6 +1675,7 @@ extern "system" fn copy_texture_region_x(
     source_box: *const [u32; 6],
     _flags: u32,
 ) {
+    kind!(COPY);
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
@@ -1669,6 +1687,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    kind!(COPY);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -1745,6 +1764,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    kind!(COPY);
     #[cfg(windows)]
     {
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
@@ -1796,6 +1816,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    kind!(COPY);
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
@@ -1835,6 +1856,7 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    kind!(COPY);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && dst != 0
@@ -1867,6 +1889,7 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// host follows one: the counts are threads, not groups (`draw.rs`
 /// `THREAD_DIMENSIONS`; the ray-tracing structure builder dispatches this way).
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    kind!(DISPATCH);
     count_dispatch();
     #[cfg(windows)]
     with_state(this, |list, s| s.dispatch(list, x, y, z, flags));
@@ -1894,6 +1917,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    kind!(COPY);
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -1937,6 +1961,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    kind!(STATE);
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
     with_state(this, |_, state| state.set_pipeline(pipeline));
@@ -1952,6 +1977,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// (Arguments may be what earlier shaders wrote from here on:
 /// `State::synced`.)
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    kind!(BARRIER);
     #[cfg(windows)]
     {
         with_state(this, |_, state| state.synced());
@@ -1987,6 +2013,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
 extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
+    kind!(RESET);
     reset(this, allocator, pipeline)
 }
 
@@ -2013,6 +2040,7 @@ impl Upload {
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer).
 extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
+    kind!(OTHER);
     let align = usize::try_from(alignment).unwrap_or(0).max(16);
     let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
         return std::ptr::null_mut();
@@ -2056,6 +2084,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        kind!(STATE);
         with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
@@ -2063,35 +2092,44 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
+        kind!(STATE);
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
         with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        kind!(STATE);
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        kind!(STATE);
         with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        kind!(STATE);
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        kind!(STATE);
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        kind!(TABLES);
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+        kind!(TABLES);
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+        kind!(TABLES);
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+        kind!(TABLES);
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
@@ -2100,6 +2138,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
+        kind!(TABLES);
         with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
@@ -2109,6 +2148,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        kind!(TABLES);
         with_state(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
@@ -2120,18 +2160,22 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        kind!(TABLES);
         with_state(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        kind!(TABLES);
         with_state(this, |_, s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        kind!(TABLES);
         with_state(this, |_, s| s.set_view(false, slot, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
+        kind!(STATE);
         // SAFETY: the title passes a view or null.
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
@@ -2141,6 +2185,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
+        kind!(STATE);
         with_state(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
@@ -2197,6 +2242,7 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
+        kind!(STATE);
         let mut range = [0u64; RENDER_TARGETS];
         let handles = target_handles(count, handles, one_range, &mut range);
         // SAFETY: the title passes a handle or null.
@@ -2210,18 +2256,21 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        kind!(DRAW);
         super::count_draw();
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        kind!(DISPATCH);
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        kind!(DRAW);
         super::count_draw();
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2239,6 +2288,7 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        kind!(DRAW);
         super::count_draw();
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2255,6 +2305,7 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        kind!(DRAW);
         super::count_draw();
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
@@ -2332,6 +2383,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    kind!(INDIRECT);
     count_draw();
     TOTALS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some((stride, args)) = crate::signature::layout(signature) else {
@@ -2582,6 +2634,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
 /// Waits whose mask is not all ones are counted in the log
 /// (`a 32-bit wait with a mask`). `VICTORY_WAIT_MASK=0` leaves the mask out.
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64, mask: u32, _flags: u32) {
+    kind!(WAIT);
     let mask = if crate::toggled!("VICTORY_WAIT_MASK") { mask } else { u32::MAX };
     if mask != u32::MAX {
         static MASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2593,6 +2646,7 @@ extern "system" fn wait_value(this: This, address: u64, comparison: u32, referen
     wait_for(this, address, comparison, reference, false, mask);
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
+    kind!(WAIT);
     wait_for(this, address, comparison, reference, true, u32::MAX);
 }
 
@@ -2858,6 +2912,7 @@ pub(crate) fn wait_groups(this: This, wait: GroupsWait) {
 /// against 32.5): unlike the waits around our clamps (`crate::indirect`'s
 /// `narrow`), these are not what the card stands still for. Taken out again.
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    kind!(BARRIER);
     // Narrowed (`VICTORY_NARROW_BARRIERS`): what the groups ask for, read
     // while the title's structures still stand.
     if count > 0 && crate::host::place::narrow_groups() {
@@ -2896,6 +2951,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    kind!(WAIT);
     // (As a wait for what follows: `State::synced`.)
     #[cfg(windows)]
     with_state(this, |_, state| state.synced());
@@ -2903,6 +2959,7 @@ extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _f
     value_written(this, address, u64::from(value));
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    kind!(WAIT);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {

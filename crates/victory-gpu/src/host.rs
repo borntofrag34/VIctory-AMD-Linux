@@ -7761,6 +7761,8 @@ impl Host {
         // while each `Shadow`'s hot cache line is already in L1, reusing TLS maps.
         if crate::watch::once() {
             let mut stale_candidates: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::submission_spans(runs.len());
             let (ranges, guarded_ranges) = if runs.len() == 1 {
                 let scanning = crate::clock::Instant::now();
                 let mut deferred = runs[0].deferred();
@@ -7768,6 +7770,8 @@ impl Host {
                 let mut ranges = Vec::with_capacity(summary.refresh_spans.len());
                 let mut guarded = Vec::new();
                 for (shadow, from, to) in &summary.refresh_spans {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::submitted_span(std::sync::Arc::as_ptr(shadow) as usize);
                     if shadow.asked_ahead() {
                         ranges.push((*from, *to));
                     }
@@ -7793,6 +7797,8 @@ impl Host {
                         let mut deferred = list.deferred();
                         let summary = deferred.ensure_summary();
                         for (shadow, from, to) in &summary.refresh_spans {
+                            #[cfg(feature = "diagnostics")]
+                            crate::copystat::submitted_span(std::sync::Arc::as_ptr(shadow) as usize);
                             if shadow.asked_ahead() {
                                 ranges.push((*from, *to));
                             }
@@ -8738,7 +8744,10 @@ impl HostList {
     /// Something changed in this list that bringing a draw's textures and
     /// buffers up to date depends on: a texture's state, a twin, what was
     /// refreshed.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn changed_something(&self) {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::epoch_moved(std::panic::Location::caller().line());
         self.epoch.store(next_epoch(), Ordering::Relaxed);
     }
 
@@ -9593,11 +9602,16 @@ impl HostList {
             table[slot] == (epoch, shadow_ptr, address, len)
         });
         if hit {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::named(epoch, shadow_ptr, 1);
             return;
         }
         let mut deferred = self.deferred();
         let key = (shadow_ptr, address, len);
-        if deferred.refreshed.insert(key) {
+        let new = deferred.refreshed.insert(key);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::named(epoch, shadow_ptr, if new { 0 } else { 2 });
+        if new {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
