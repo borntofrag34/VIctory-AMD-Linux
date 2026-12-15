@@ -75,7 +75,12 @@ impl State {
         if made.iter().any(|m| m.1 == u32::MAX) {
             return made;
         }
-        match self.list_words(list, t, &made, compute) {
+        #[cfg(feature = "diagnostics")]
+        let began = crate::clock::Instant::now();
+        let words = self.list_words(list, t, &made, compute);
+        #[cfg(feature = "diagnostics")]
+        count::bound(began, words.as_ref().map(|w| w.1.len()));
+        match words {
             Some((handle, listed)) => {
                 self.set_root_table(list, compute, param, handle);
                 listed
@@ -149,6 +154,8 @@ impl State {
         if tables.is_empty() {
             once!("a program reads tables as lists and none of them is a table of views");
         }
+        #[cfg(feature = "diagnostics")]
+        count::add(count::WORDS, u64::from(total));
         let (buffer, gpu, data) = list.scratch_held(u64::from(total.max(1)) * 4)?;
         // SAFETY: a live buffer.
         let base = unsafe { buffer.GetGPUVirtualAddress() };
@@ -180,6 +187,8 @@ impl State {
                 host.raw_at_unkept(index, &buffer, 0, width);
                 self.kept_dynamic.push(buffer.clone());
                 self.lists.views.push((chunk, index));
+                #[cfg(feature = "diagnostics")]
+                count::add(count::VIEWS, 1);
                 index
             }
         };
@@ -205,6 +214,75 @@ impl State {
             }
         }
         last.saturating_add(1)
+    }
+}
+
+/// What the lists cost, under `VICTORY_CALL_KINDS=1` (diagnostics builds): a line every
+/// [`count::FRAMES`] frames, per frame on all threads: the binds of stages read as lists,
+/// the tables listed and their words, the list views made, the time spent writing the
+/// lists (after `State::tables`, which the binds' table part times as before), the binds
+/// dropped for a table that could not be listed.
+#[cfg(feature = "diagnostics")]
+mod count {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(super) const BINDS: usize = 0;
+    pub(super) const TABLES: usize = 1;
+    pub(super) const WORDS: usize = 2;
+    pub(super) const VIEWS: usize = 3;
+    const NS: usize = 4;
+    const DROPPED: usize = 5;
+    /// Frames a line covers.
+    pub(super) const FRAMES: u64 = 60;
+    static N: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    /// The frame the counts run from (0: not begun).
+    static FROM: AtomicU64 = AtomicU64::new(0);
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_CALL_KINDS").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    pub(super) fn add(what: usize, n: u64) {
+        if on() {
+            N[what].fetch_add(n, Relaxed);
+        }
+    }
+
+    /// A bind's lists written from `began` on: so many tables, or none could be (dropped).
+    pub(super) fn bound(began: crate::clock::Instant, tables: Option<usize>) {
+        if !on() {
+            return;
+        }
+        N[NS].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        N[BINDS].fetch_add(1, Relaxed);
+        match tables {
+            Some(n) => N[TABLES].fetch_add(n as u64, Relaxed),
+            None => N[DROPPED].fetch_add(1, Relaxed),
+        };
+        let now = crate::frame::current();
+        let from = FROM.load(Relaxed);
+        if from == 0 {
+            let _ = FROM.compare_exchange(0, now.max(1), Relaxed, Relaxed);
+            return;
+        }
+        if now < from + FRAMES || FROM.compare_exchange(from, now, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let frames = (now - from) as f64;
+        let v = [0, 1, 2, 3, 4, 5].map(|i| N[i].swap(0, Relaxed) as f64);
+        tracing::info!(
+            "tables read as lists per frame (VICTORY_INDEX_TABLES, VICTORY_CALL_KINDS, all threads, {frames:.0} frames): \
+             {:.0} binds, {:.0} tables listed, {:.0} words, {:.2} list views made, {:.3} ms writing the lists \
+             ({:.2} us a bind), {:.1} dropped",
+            v[BINDS] / frames,
+            v[TABLES] / frames,
+            v[WORDS] / frames,
+            v[VIEWS] / frames,
+            v[NS] / 1e6 / frames,
+            if v[BINDS] > 0.0 { v[NS] / 1e3 / v[BINDS] } else { 0.0 },
+            v[DROPPED] / frames,
+        );
     }
 }
 
