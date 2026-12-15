@@ -8940,6 +8940,10 @@ fn fill_ranges(
 }
 
 fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
+    #[cfg(feature = "diagnostics")]
+    let mut lap = crate::copystat::lap_clock();
+    #[cfg(feature = "diagnostics")]
+    use crate::copystat::{finer, lap as lapped};
     let (mut copies, mut twin_sets, mut retired, mut kept_dynamic, mut to_starts, mut to_sizes, mut from_starts, mut from_sizes) =
         TABLE_BATCH.with(|b| {
             let mut b = b.borrow_mut();
@@ -8955,6 +8959,10 @@ fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
                 std::mem::take(&mut b.from_sizes),
             )
         });
+    #[cfg(feature = "diagnostics")]
+    lapped(finer::FLUSH_TAKEN, 1, &mut lap);
+    #[cfg(feature = "diagnostics")]
+    let words = twin_sets.len() as u64;
     for (word, mask) in twin_sets.drain(..) {
         // SAFETY: `TableBatchGuard` is scoped inside `State::tables` while the
         // `HostHeap` owning `self.twins` / `self.strides_nonzero` is borrowed and live.
@@ -8962,6 +8970,10 @@ fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
             (&*word).fetch_or(mask, std::sync::atomic::Ordering::AcqRel);
         }
     }
+    #[cfg(feature = "diagnostics")]
+    lapped(finer::FLUSH_BITS, words, &mut lap);
+    #[cfg(feature = "diagnostics")]
+    let kept_n = kept_dynamic.len() as u64;
     if !kept_dynamic.is_empty() {
         if let Some(out) = keep_out {
             out.append(&mut kept_dynamic);
@@ -8972,6 +8984,8 @@ fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
     } else if keep_out.is_none() {
         TABLE_BATCH.with(|b| b.borrow_mut().kept_recording = 0);
     }
+    #[cfg(feature = "diagnostics")]
+    lapped(finer::FLUSH_KEPT, kept_n, &mut lap);
     if !copies.is_empty()
         && let Some(host) = host()
     {
@@ -8983,7 +8997,7 @@ fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
         fill_ranges(step, copies.iter().map(|c| c.0), &mut to_starts, &mut to_sizes);
         fill_ranges(step, copies.iter().map(|c| c.1), &mut from_starts, &mut from_sizes);
         #[cfg(feature = "diagnostics")]
-        let started = crate::clock::Instant::now();
+        lapped(finer::FLUSH_RANGES, 1, &mut lap);
         // SAFETY: slots of our view heaps and non-shader-visible CPU descriptor heaps;
         // equal total descriptor count on both sides.
         unsafe {
@@ -8998,11 +9012,15 @@ fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
             );
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::sub(crate::copystat::finer::END_COPY, copies.len() as u64, started.elapsed().as_nanos() as u64);
+        lapped(finer::END_COPY, copies.len() as u64, &mut lap);
     }
+    #[cfg(feature = "diagnostics")]
+    let retired_n = retired.len() as u64;
     if !retired.is_empty() {
         crate::host::retire_resources(retired.drain(..));
     }
+    #[cfg(feature = "diagnostics")]
+    lapped(finer::FLUSH_RETIRED, retired_n, &mut lap);
     copies.clear();
     retired.clear();
     kept_dynamic.clear();
@@ -9033,6 +9051,8 @@ fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
             b.from_sizes = from_sizes;
         }
     });
+    #[cfg(feature = "diagnostics")]
+    lapped(finer::FLUSH_BACK, 1, &mut lap);
 }
 
 #[cfg(test)]

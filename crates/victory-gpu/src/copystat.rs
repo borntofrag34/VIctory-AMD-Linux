@@ -1789,7 +1789,19 @@ pub(crate) mod finer {
     pub(crate) const END_COPY: u8 = 17;
     /// After the entries: the rest (`forget`, `made`).
     pub(crate) const END_REST: u8 = 18;
-    pub(crate) const COUNT: usize = 19;
+    /// Of [`END_FLUSH`]: the batch taken from the thread.
+    pub(crate) const FLUSH_TAKEN: u8 = 19;
+    /// Of [`END_FLUSH`]: the twin and stride bits set (entries: words).
+    pub(crate) const FLUSH_BITS: u8 = 20;
+    /// Of [`END_FLUSH`]: the resources kept for the list (entries: resources).
+    pub(crate) const FLUSH_KEPT: u8 = 21;
+    /// Of [`END_FLUSH`]: the ranges of the copies.
+    pub(crate) const FLUSH_RANGES: u8 = 22;
+    /// Of [`END_FLUSH`]: resources let go (entries: resources).
+    pub(crate) const FLUSH_RETIRED: u8 = 23;
+    /// Of [`END_FLUSH`]: the batch's vectors given back to the thread.
+    pub(crate) const FLUSH_BACK: u8 = 24;
+    pub(crate) const COUNT: usize = 25;
     pub(super) const NAMES: [&str; COUNT] = [
         "title, cached, nothing (not a texture or no title slot)",
         "title, cached, its slot noted already (checked only)",
@@ -1810,6 +1822,12 @@ pub(crate) mod finer {
         "end, finish_into (copies_flush)",
         "end, of it CopyDescriptors (descriptors)",
         "end, the rest (forget, made)",
+        "end, of it the batch taken",
+        "end, of it twin and stride bits set (words)",
+        "end, of it resources kept for the list (resources)",
+        "end, of it the copies' ranges",
+        "end, of it resources let go (resources)",
+        "end, of it the vectors given back",
     ];
 }
 
@@ -1827,6 +1845,22 @@ pub(crate) fn sub(class: u8, n: u64, ns: u64) {
         c[0] += n;
         c[1] += ns;
     });
+}
+
+/// A clock for [`lap`]s: `None` without `VICTORY_CALL_KINDS=1`.
+#[inline]
+pub(crate) fn lap_clock() -> Option<crate::clock::Instant> {
+    kinds_on().then(crate::clock::Instant::now)
+}
+
+/// `n` entries of finer part `class` took the time since `at`, which moves to now.
+#[inline]
+pub(crate) fn lap(class: u8, n: u64, at: &mut Option<crate::clock::Instant>) {
+    if let Some(at) = at {
+        let now = crate::clock::Instant::now();
+        sub(class, n, now.duration_since(*at).as_nanos() as u64);
+        *at = now;
+    }
 }
 
 /// [`sub`] of one entry, timed from `at` (ns of `parts` since its last mark)
