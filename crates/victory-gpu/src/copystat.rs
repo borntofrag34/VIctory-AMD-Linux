@@ -1774,7 +1774,11 @@ pub(crate) mod title {
     pub(crate) const MADE_NONE: u8 = 7;
     /// Of [`CACHED_FIRST`]: the time of `texture_slot_tabled` alone.
     pub(crate) const CACHED_FIRST_TABLED: u8 = 8;
-    pub(crate) const COUNT: usize = 9;
+    /// Of [`CACHED_FIRST`] read: the mirror found the slot showing the record already.
+    pub(crate) const MIRROR_SHOWN: u8 = 9;
+    /// Of [`CACHED_FIRST`] read: the mirror made the slot (another view, or none).
+    pub(crate) const MIRROR_MADE: u8 = 10;
+    pub(crate) const COUNT: usize = 11;
     pub(super) const SLOTS: usize = 1024;
     pub(super) const NAMES: [&str; COUNT] = [
         "cached, nothing (not a texture or no title slot)",
@@ -1786,6 +1790,8 @@ pub(crate) mod title {
         "made, tabled and mirrored, again in the list",
         "made, nothing (not a texture or no title slot)",
         "of cached first: texture_slot_tabled alone",
+        "of cached first read: mirror, the slot shows the record already",
+        "of cached first read: mirror, the slot made again",
     ];
 }
 

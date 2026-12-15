@@ -5032,6 +5032,21 @@ impl HostHeap {
         self.made.get(index).unwrap_or(0) == 0
     }
 
+    /// Whether title slot `index` shows the view of the record at `handle`
+    /// already, as [`HostHeap::mirror`]'s quick path finds it
+    /// (`VICTORY_QUICK_MIRROR`): nothing to make there again.
+    pub(crate) fn shows_record(&self, index: u32, handle: u64) -> bool {
+        if index >= self.count || !quick_mirror() {
+            return false;
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        tag == VIEW_TAG
+            && self.quick.get(index as usize).is_some_and(|k| {
+                k.load(std::sync::atomic::Ordering::Acquire) == u64::from(generation) << 32 | u64::from(i)
+            })
+    }
+
     /// Slot `index` is made from record `key` and stays so (0: not). Under
     /// the lock of `made`.
     fn quick_is(&self, index: u32, key: u64) {

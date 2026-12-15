@@ -5060,7 +5060,18 @@ impl State {
                                     [0; 3],
                                 );
                                 if kind.is_some() {
+                                    #[cfg(feature = "diagnostics")]
+                                    let (before_mirror, shown) = (parts.since(), host.shows_record(title + k, handle));
                                     host.mirror_after(list, title + k, handle);
+                                    #[cfg(feature = "diagnostics")]
+                                    crate::copystat::title_class(
+                                        if shown { crate::copystat::title::MIRROR_SHOWN } else { crate::copystat::title::MIRROR_MADE },
+                                        parts.since().saturating_sub(before_mirror),
+                                        recording,
+                                        0,
+                                        false,
+                                        [0; 3],
+                                    );
                                 }
                                 #[cfg(feature = "diagnostics")]
                                 {
