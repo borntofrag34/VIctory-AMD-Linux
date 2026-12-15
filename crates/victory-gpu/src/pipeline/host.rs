@@ -388,6 +388,25 @@ pub(crate) fn lists_root() -> bool {
 
 const _: () = assert!(crate::host::SCRATCH_CHUNK == victory_shader::emit::LIST_WORDS as u64 * 4);
 
+/// `VICTORY_LISTS_SIGNATURE=1` (diagnostics; off; issue #148): a compute program
+/// whose tables are not read as lists still gets the list words' root parameter
+/// (`victory_shader::emit::SLOT_TABLES`, as a table or with [`lists_root`] a
+/// root view) and the host binds it at each dispatch as for one that reads them,
+/// while the tables' dwords stay the heap's (`Stage::lists_unread`). With
+/// `VICTORY_INDEX_TABLES` off, the card then runs the default translations under
+/// the list form's root signature: what the signature and its bind cost alone,
+/// without a read of the lists.
+pub(crate) fn lists_signature() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_LISTS_SIGNATURE");
+        if on {
+            tracing::info!(on, "list words' root parameter without a read of them (VICTORY_LISTS_SIGNATURE)");
+        }
+        on
+    })
+}
+
 /// Dwords of a root signature with `params` (D3D12's limit is 64): a
 /// constant each, a table 1, a root view 2.
 pub(crate) fn root_cost(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
@@ -418,6 +437,9 @@ pub(crate) struct Stage {
     /// (`crate::draw::State::index_tables`). A one-view table, whose view's size
     /// bounds the reads; a root view with [`lists_root`].
     pub(crate) lists: Option<u32>,
+    /// [`Stage::lists`] is there for [`lists_signature`] alone: the shader does not
+    /// read the lists, its tables' dwords stay the heap's.
+    pub(crate) lists_unread: bool,
 }
 
 impl Stage {
@@ -530,7 +552,20 @@ impl HostPipeline {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 lists: None,
+                lists_unread: false,
             };
+            // `VICTORY_LISTS_SIGNATURE`: the list words' parameter first among the root
+            // views, where a program that reads its tables as lists has it (its first
+            // read of a table comes before its root views' as a rule).
+            let mut srvs = std::borrow::Cow::Borrowed(&t.root_srvs[..]);
+            if compute.is_some()
+                && lists_signature()
+                && !t.root_srvs.contains(&victory_shader::emit::SLOT_TABLES)
+                && t.user_data.iter().any(|u| u.root == victory_shader::RootType::Table)
+            {
+                stage.lists_unread = true;
+                srvs = std::iter::once(victory_shader::emit::SLOT_TABLES).chain(t.root_srvs.iter().copied()).collect();
+            }
             let dwords = t.user_data_dwords();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
@@ -548,17 +583,17 @@ impl HostPipeline {
             }
             for (slots, kind, out) in [
                 (
-                    &t.root_cbvs,
+                    &t.root_cbvs[..],
                     D3D12_ROOT_PARAMETER_TYPE_CBV,
                     &mut stage.root_cbvs,
                 ),
                 (
-                    &t.root_srvs,
+                    &*srvs,
                     D3D12_ROOT_PARAMETER_TYPE_SRV,
                     &mut stage.root_srvs,
                 ),
                 (
-                    &t.root_uavs,
+                    &t.root_uavs[..],
                     D3D12_ROOT_PARAMETER_TYPE_UAV,
                     &mut stage.root_uavs,
                 ),

@@ -95,15 +95,19 @@ impl State {
         let words = self.list_words(list, t, &made, compute);
         #[cfg(feature = "diagnostics")]
         count::bound(began, words.as_ref().map(|w| w.1.len()));
+        // `VICTORY_LISTS_SIGNATURE`: the words written and their view bound as for a stage
+        // that reads them, the dwords left the heap's (the shader reads its tables there).
+        let unread = stage.lists_unread;
         match words {
             Some((Bound::Table(handle), listed)) => {
                 self.set_root_table(list, compute, param, handle);
-                listed
+                if unread { made } else { listed }
             }
             Some((Bound::Root(gpu), listed)) => {
                 self.set_root_srv(list, compute, param, gpu);
-                listed
+                if unread { made } else { listed }
             }
+            None if unread => made,
             None => {
                 let mut dropped = made;
                 dropped.push((0, u32::MAX));
