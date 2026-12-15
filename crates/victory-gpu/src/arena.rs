@@ -49,17 +49,22 @@ pub enum Holds {
 
 /// Whether the guards leave alone the arena's pages that hold no GPU chunk
 /// and that nothing read for the card named ([`unread`];
-/// `VICTORY_ARENA_GPU_ONLY=1`, A/B-able by that name): never made read-only,
+/// `VICTORY_ARENA_GPU_ONLY`, on; `=0`: guarded as any other page, as before;
+/// A/B-able by that name): never made read-only,
 /// never told as written, so never copied again. A copy whose range takes
 /// one in keeps what it read there, which no list named. A page that comes
 /// to hold a GPU chunk is told mapped anew at its hand-out (`victory_hle`'s
 /// `pager_arena` `tell`), which takes what copies kept there with it.
 pub(crate) fn gpu_only() -> bool {
+    // (Off in unit tests unless one asks for it on its thread.)
     #[cfg(test)]
-    if GPU_ONLY_IN_TEST.get() {
-        return true;
+    {
+        GPU_ONLY_IN_TEST.get()
     }
-    crate::titlewrite::asked_for!("VICTORY_ARENA_GPU_ONLY")
+    #[cfg(not(test))]
+    {
+        crate::toggled!("VICTORY_ARENA_GPU_ONLY")
+    }
 }
 
 #[cfg(test)]

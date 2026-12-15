@@ -160,6 +160,9 @@ Windows: [docs/windows.md](docs/windows.md) (figures of 2026-11-26, not taken ag
   page mappings (0.3.0), and its own async compute is off (0.3.2).
 - Mesh programs give the card their own vertex and primitive counts, read from their
   allocation request, in place of the declared maxima (0.3.2).
+- The arena's pages that hold no GPU chunk, and that nothing read for the card named, are left
+  out of the write guards: the title's writes to its CPU chunks no longer fault (pool +2 fps;
+  `VICTORY_ARENA_GPU_ONLY`, on; issue #148).
 
 ## Credits
 
