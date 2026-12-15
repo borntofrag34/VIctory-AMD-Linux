@@ -6378,6 +6378,20 @@ pub(crate) fn answer(address: u64, len: u64) -> Option<Arc<Shadow>> {
     LOOSE.read().unwrap_or_else(|e| e.into_inner()).get(&named).cloned()
 }
 
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// Whether this thread's last [`lookup`] was answered by its own cache
+    /// ([`found`]).
+    static FIND_QUICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Diagnostics (issue #148): whether this thread's last [`find`] was answered
+/// by its own cache, without the map's lock.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn last_find_quick() -> bool {
+    FIND_QUICK.get()
+}
+
 /// Diagnostics: the copy of a view's own bytes [`exact`] keeps for
 /// `(address, len)`, without taking or making it.
 #[cfg(feature = "diagnostics")]
@@ -6431,8 +6445,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
+        #[cfg(feature = "diagnostics")]
+        FIND_QUICK.set(true);
         return Some(shadow);
     }
+    #[cfg(feature = "diagnostics")]
+    FIND_QUICK.set(false);
     let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();

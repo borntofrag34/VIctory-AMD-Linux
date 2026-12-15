@@ -3992,7 +3992,13 @@ impl HostHeap {
                         list_views_keep() && frame.saturating_sub(views.cleared_frame) < 40 && views.buf_gen != buf_gen,
                     );
                     views.index.clear();
+                    #[cfg(feature = "diagnostics")]
+                    let (dropping, started) = (views.entries.len() as u64, crate::copystat::atoms_on().then(crate::copystat::tsc));
                     views.entries.clear();
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(started) = started {
+                        crate::copystat::atom(crate::copystat::atoms::RELEASE, dropping, crate::copystat::tsc().wrapping_sub(started));
+                    }
                     views.fast.fill((0, u32::MAX));
                     views.cleared_frame = frame;
                     views.buf_gen = buf_gen;
@@ -5682,6 +5688,22 @@ fn twin_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TWIN_EXACT").is_none_or(|v| v != "0"))
 }
 
+/// `$e`, timed as op `$op` of [`crate::copystat::atoms`] in diagnostics
+/// builds with `VICTORY_CALL_KINDS=1` (issue #148: the shared atomics of a
+/// buffer view's making); `$e` alone otherwise.
+#[cfg(feature = "diagnostics")]
+macro_rules! atom {
+    ($op:ident, $e:expr) => {
+        crate::copystat::timed(crate::copystat::atoms::$op, || $e)
+    };
+}
+#[cfg(not(feature = "diagnostics"))]
+macro_rules! atom {
+    ($op:ident, $e:expr) => {
+        $e
+    };
+}
+
 /// Whether the raw twin of a buffer view whose description is the view's own
 /// (a raw view, or a structured one made a raw window, that begins on 16
 /// bytes and is not cut by its copy's end) is copied from the view just made
@@ -5782,11 +5804,11 @@ fn with_margin(first: u64, count: u32, element: u64, width: u64) -> u32 {
     let more = room.min(TYPED_VIEW_MARGIN / element);
     if more == 0 {
         if end <= width / element {
-            count_margin(1);
+            atom!(MARGINS_ADD, count_margin(1));
         }
         return count;
     }
-    count_margin(0);
+    atom!(MARGINS_ADD, count_margin(0));
     count.saturating_add(u32::try_from(more).unwrap_or(0))
 }
 
@@ -5827,7 +5849,7 @@ pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, 
 /// view (first dword, dwords, and the bytes past that dword it begins: a raw
 /// view begins on 16 bytes); of a buffer of `width` bytes.
 fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> Option<(u64, u32, u32)> {
-    count_twin(0);
+    atom!(TWINS_ADD, count_twin(0));
     let element = if raw {
         4
     } else if stride > 0 {
@@ -5843,7 +5865,7 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     }
     let dwords = u32::try_from((end - from) / 4).ok()?;
     if from != start {
-        count_twin(1);
+        atom!(TWINS_ADD, count_twin(1));
     }
     Some((from / 4, dwords, (start - from) as u32))
 }
@@ -5855,18 +5877,29 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    #[cfg(feature = "diagnostics")]
+    let started = crate::copystat::atoms_on().then(crate::copystat::tsc);
+    let found = crate::shadow::find(address, len);
+    #[cfg(feature = "diagnostics")]
+    if let Some(started) = started {
+        views_diag::found_time(started);
+    }
+    let mut shadow = found?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(atom!(ARC_CLONE, shadow.clone()), start, u64::from(own.NumElements) * unit, kind);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
-        (shadow, offset) = (home, 0);
+        let before = std::mem::replace(&mut shadow, home);
+        atom!(ARC_DROP, drop(before));
+        offset = 0;
         own.FirstElement = 0;
+    } else {
+        atom!(ARC_DROP, drop(home));
     }
     // A structured view as a raw view of the same bytes (see `raw_window`).
     // SAFETY: a buffer view's union member.
@@ -5968,7 +6001,9 @@ fn buffer_srv(
     }
     #[cfg(feature = "diagnostics")]
     views_diag::device_time(device_clock);
-    Some(Some(shadow.buffer.clone()))
+    let kept = atom!(ADDREF, shadow.buffer.clone());
+    atom!(ARC_DROP, drop(shadow));
+    Some(Some(kept))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -5983,7 +6018,14 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    #[cfg(feature = "diagnostics")]
+    let started = crate::copystat::atoms_on().then(crate::copystat::tsc);
+    let found = crate::shadow::find(address, len);
+    #[cfg(feature = "diagnostics")]
+    if let Some(started) = started {
+        views_diag::found_time(started);
+    }
+    let mut shadow = found?;
     let unit = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
@@ -5999,12 +6041,16 @@ fn buffer_uav(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(atom!(ARC_CLONE, shadow.clone()), start, u64::from(own.NumElements) * unit, kind);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
-        (shadow, address) = (home, start);
+        let before = std::mem::replace(&mut shadow, home);
+        atom!(ARC_DROP, drop(before));
+        address = start;
         own.FirstElement = 0;
+    } else {
+        atom!(ARC_DROP, drop(home));
     }
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
@@ -6113,7 +6159,9 @@ fn buffer_uav(
     }
     #[cfg(feature = "diagnostics")]
     views_diag::device_time(device_clock);
-    Some(Some(shadow.buffer.clone()))
+    let kept = atom!(ADDREF, shadow.buffer.clone());
+    atom!(ARC_DROP, drop(shadow));
+    Some(Some(kept))
 }
 
 /// Whether the host can make a shader (or unordered access) view of
@@ -9643,6 +9691,27 @@ mod views_diag {
 
     pub(super) fn device_ns() -> u64 {
         DEVICE_NS.with(std::cell::Cell::get)
+    }
+
+    thread_local! {
+        /// An atomic of this thread's alone, for the uncontended reference.
+        static OWN: std::sync::atomic::AtomicU64 = const { std::sync::atomic::AtomicU64::new(0) };
+    }
+
+    /// A buffer view making's `shadow::find`, begun at TSC `started`, by the
+    /// way it answered; then, once a making, the references: the timer alone
+    /// and an atomic add of this thread's own ([`crate::copystat::atoms`]).
+    pub(super) fn found_time(started: u64) {
+        use crate::copystat::{atom, atoms as a, tsc};
+        let cycles = tsc().wrapping_sub(started);
+        atom(if crate::shadow::last_find_quick() { a::FIND_QUICK } else { a::FIND_MAP }, 1, cycles);
+        let t = tsc();
+        atom(a::EMPTY, 1, tsc().wrapping_sub(t));
+        OWN.with(|own| {
+            let t = tsc();
+            std::hint::black_box(own.fetch_add(1, Relaxed));
+            atom(a::LOCAL_ADD, 1, tsc().wrapping_sub(t));
+        });
     }
 
     /// The device's makings of a buffer view began at `at` (timed) and end now.
