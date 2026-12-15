@@ -278,7 +278,7 @@ pub(crate) mod census {
     type Key = (usize, i32, i32, u32);
     static SUMS: Mutex<Option<(HashMap<Key, (u64, String)>, u64, u64)>> = Mutex::new(None);
 
-    pub(super) fn on() -> bool {
+    pub(crate) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("VICTORY_BARRIER_CENSUS").is_ok_and(|v| v == "1"))
     }
@@ -344,6 +344,28 @@ pub(crate) mod census {
             after[1],
             after[2]
         );
+        let since = crate::draw::STATE_SINCE
+            .each_ref()
+            .map(|row| row.each_ref().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames));
+        for (what, row) in ["mesh pipelines", "other pipelines"].iter().zip(since) {
+            tracing::info!(
+                "draws of {what} per frame: {:.1}; of them after, since the draw before on their \
+                 thread, render targets set {:.1}, heaps {:.1}, a root signature {:.1}, a pipeline \
+                 {:.1}, viewports {:.1}, scissors {:.1}, other fixed-function state {:.1}; \
+                 since the draw before on their list, barrier calls {:.1}, uses of the newer list \
+                 {:.1} (VICTORY_BARRIER_CENSUS=1)",
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+                row[4],
+                row[5],
+                row[6],
+                row[7],
+                row[8],
+                row[9]
+            );
+        }
         let mut v: Vec<_> = sums.into_values().collect();
         v.sort_by_key(|a| std::cmp::Reverse(a.0));
         let top: Vec<String> = v.iter().take(24).map(|(n, what)| format!("{what} {:.1}", *n as f64 / frames)).collect();
