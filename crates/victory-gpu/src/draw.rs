@@ -3761,6 +3761,11 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
+        if crate::host::rtstamps::compute_on() {
+            let groups = x.saturating_mul(y).saturating_mul(z);
+            crate::host::rtstamps::mesh_direct(p.pso.as_raw() as usize, &p.name, groups);
+        }
+        #[cfg(feature = "diagnostics")]
         if stamp.is_some() {
             crate::host::rtstamps::after(&list.list, stamp, self.stamp_kind(p), p.pso.as_raw() as usize, &p.name);
         }

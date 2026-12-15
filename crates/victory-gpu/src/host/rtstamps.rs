@@ -566,13 +566,20 @@ fn counted(key: usize, name: &str) -> bool {
     thread_local! {
         static SEEN: std::cell::RefCell<HashMap<usize, bool>> = std::cell::RefCell::new(HashMap::new());
     }
-    static COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let compute = *COMPUTE.get_or_init(|| std::env::var_os("VICTORY_MESH_STATS_COMPUTE").is_some_and(|v| v == "1"));
     SEEN.with(|s| {
         *s.borrow_mut().entry(key).or_insert_with(|| {
-            name.contains("mesh ") || name.contains("3b471c12") || (compute && name.contains("compute "))
+            name.contains("mesh ") || name.contains("3b471c12") || (compute_on() && name.contains("compute "))
         })
     })
+}
+
+/// `VICTORY_MESH_STATS_COMPUTE=1` (with [`stats_on`]): every compute
+/// pipeline counted too, with the groups of its direct dispatches (its
+/// indirect ones are not read: a kind whose dispatches are all indirect
+/// shows ops and no direct ones).
+pub(crate) fn compute_on() -> bool {
+    static COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    stats_on() && *COMPUTE.get_or_init(|| std::env::var_os("VICTORY_MESH_STATS_COMPUTE").is_some_and(|v| v == "1"))
 }
 
 /// Queries in the statistics ring.
@@ -882,10 +889,11 @@ fn stats_line(frames: f64) {
         })
         .collect();
     let all = |g: fn(&KindWork) -> u64| f(kinds.iter().map(|(_, k)| g(k)).sum());
+    let mesh_groups = f(kinds.iter().filter(|(key, _)| name(*key).contains("mesh ")).map(|(_, k)| k.groups).sum());
     tracing::info!(
         "mesh work (VICTORY_MESH_STATS=1), per frame: mesh groups {:.0}, clipper in {:.0}, pixels {:.0}, culler compute \
          invocations {:.0}; {} kinds, {:.1} lost a frame: {}",
-        all(|k| k.groups),
+        mesh_groups,
         all(|k| k.clipper_in),
         all(|k| k.pixels),
         all(|k| k.compute),
