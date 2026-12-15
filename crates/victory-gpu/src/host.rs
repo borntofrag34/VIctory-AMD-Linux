@@ -8641,7 +8641,11 @@ impl HostList {
                     deferred.kept_in_place.push(shadow);
                 }
             } else {
-                crate::arena::named(from as usize, (to - from) as usize, crate::arena::Reader::Coming);
+                // (With `VICTORY_ARENA_GPU_ONLY` the heap pass, which finds
+                // these, named each view's own range: not the span over them.)
+                if !crate::arena::gpu_only() {
+                    crate::arena::named(from as usize, (to - from) as usize, crate::arena::Reader::Coming);
+                }
                 steps.push(Step::Refresh(shadow, from as usize, (to - from) as usize));
             }
         }

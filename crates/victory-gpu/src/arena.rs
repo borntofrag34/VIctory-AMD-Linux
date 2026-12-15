@@ -55,7 +55,17 @@ pub enum Holds {
 /// to hold a GPU chunk is told mapped anew at its hand-out (`victory_hle`'s
 /// `pager_arena` `tell`), which takes what copies kept there with it.
 pub(crate) fn gpu_only() -> bool {
+    #[cfg(test)]
+    if GPU_ONLY_IN_TEST.get() {
+        return true;
+    }
     crate::titlewrite::asked_for!("VICTORY_ARENA_GPU_ONLY")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`gpu_only`], for what this thread does.
+    static GPU_ONLY_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the 64 KiB block at `at` is an arena page the guards may leave
@@ -74,26 +84,40 @@ pub(crate) fn unread(at: usize) -> bool {
 pub(crate) enum Reader {
     /// A refresh a list named (`Shadow::refresh`, `HostList::defer_refresh`).
     Refresh = 0,
-    /// A refresh found beside the recording (`HostList::take_coming`).
+    /// A refresh found beside the recording (`HostList::take_coming`): the
+    /// heap pass's span over a copy's views, named without [`gpu_only`]
+    /// only (with it the pass names each view, [`Reader::HeapView`]).
     Coming = 1,
     /// A texture's refresh (`texture::Staging::refresh`).
     Texture = 2,
     /// A page taken for the card's memory (`memory`).
     CardPage = 3,
+    /// A buffer view of the heap shaders pick by index, its own range
+    /// (`draw::heap_buffer_pass` with [`gpu_only`]; without, the pass's span
+    /// over a copy's views is named, as [`Reader::Coming`]). One that
+    /// touches a page holding no GPU chunk is a view of memory no live GPU
+    /// chunk holds: of a released resource, kept in its slot.
+    HeapView = 4,
 }
 
 #[cfg(feature = "diagnostics")]
-const READERS: usize = 4;
+const READERS: usize = 5;
 
 /// `[at, at + len)` is read for the card by `who`: the arena pages it touches
 /// that hold no GPU chunk are named, and from now on guarded as any other
-/// page until their next hand-out or release ([`unread`]). Counted
+/// page until their next hand-out or release ([`unread`]). Named only while
+/// [`gpu_only`] is on (with it off nothing reads the names, and a phase of a
+/// `VICTORY_AB` run with it off leaves none behind); counted either way
 /// (diagnostics): the ranges that touched such pages, their bytes, the pages
 /// named anew, and the first case of each reader said once with its stack.
 #[inline]
 pub(crate) fn named(at: usize, len: usize, who: Reader) {
     let Some(ar) = ARENA.get() else { return };
     if len == 0 {
+        return;
+    }
+    let mark = gpu_only();
+    if !mark && !cfg!(feature = "diagnostics") {
         return;
     }
     // Either window: the range lies in one of them.
@@ -115,7 +139,7 @@ pub(crate) fn named(at: usize, len: usize, who: Reader) {
             continue;
         }
         touched = true;
-        if v & NAMED == 0 && slot.fetch_or(NAMED, Relaxed) & NAMED == 0 {
+        if mark && v & NAMED == 0 && slot.fetch_or(NAMED, Relaxed) & NAMED == 0 {
             anew += 1;
         }
     }
@@ -201,13 +225,14 @@ pub(crate) fn line(frames: f64) {
     };
     tracing::info!(
         "pager arena per frame (issue #148, VICTORY_ARENA_GPU_ONLY is {}): read for the card in pages holding no GPU \
-         chunk: refreshes named {}, refreshes found beside {}, textures {}, pages taken for the card {}; blocks the \
-         guards left as they were {left:.1}",
+         chunk: refreshes named {}, refreshes found beside {}, textures {}, pages taken for the card {}, the heap's \
+         buffer views (their own ranges) {}; blocks the guards left as they were {left:.1}",
         if gpu_only() { "on" } else { "off" },
         part(Reader::Refresh),
         part(Reader::Coming),
         part(Reader::Texture),
         part(Reader::CardPage),
+        part(Reader::HeapView),
     );
 }
 
@@ -281,6 +306,10 @@ mod tests {
         assert!(unread(0x40_0000_0000 + 4 * PAGE));
         assert!(!unread(0x40_0000_0000 + 5 * PAGE));
         assert!(!unread(0x10_0000_0000 + 16 * PAGE));
+        // Switch off: counted, not named.
+        named(0x40_0000_0000 + 2 * PAGE, 10, Reader::Refresh);
+        assert!(unread(0x40_0000_0000 + 2 * PAGE));
+        GPU_ONLY_IN_TEST.set(true);
         // A range read for the card over the CPU chunk's second page, a free
         // page and the GPU chunk: those two pages are guarded from now on, in
         // both windows; the CPU chunk's first page is not.

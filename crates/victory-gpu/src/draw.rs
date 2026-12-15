@@ -1403,6 +1403,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     let mut views = 0u32;
     let mut in_place_kept: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
+    // With `VICTORY_ARENA_GPU_ONLY` (issue #148) each view's own range is
+    // named for the pager arena's guards: what the card may read, not the
+    // span below, which also takes in what lies between the views. What is
+    // refreshed is the same span either way.
+    let name_views = crate::arena::gpu_only();
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -1411,6 +1416,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
                 in_place_kept.push((key, shadow.clone()));
             }
             continue;
+        }
+        if name_views {
+            crate::arena::named(*from as usize, (*to - *from) as usize, crate::arena::Reader::HeapView);
         }
         let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
         span.1 = span.1.min(*from);
