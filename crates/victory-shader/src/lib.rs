@@ -81,8 +81,17 @@ pub mod structure;
 /// programs that declared `SV_Barycentrics`; programs reading per vertex
 /// 4,841 -> 1,328 (`attributeAtVertex` calls 171,867 -> 27,564); 195 refused
 /// as before; with `=0` the base's reading (counted on 0x4c00_0014;
-/// 0x4c00_0015 was the same without the guard rule, counted only, never run).)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_0016;
+/// 0x4c00_0015 was the same without the guard rule, counted only, never run);
+/// 0x4c00_0020 (issue #166): with `VICTORY_HWRT`, the guard of a lifted query's
+/// ray gives a t min below `+0`, or `-0`, as `+0` and wants the two ends in
+/// order as bits too (`VICTORY_HWRT_TMIN_CLAMP`, after larp #3586 and #4550),
+/// and refuses an origin or direction outside ±1e10 and a direction that goes
+/// nowhere (`VICTORY_HWRT_RAY_FINITE`, after ka1qux/clancy-larp 34c733f0); both
+/// on, each in the shader cache's key when off: the 64 lifted programs change
+/// (61 by the first alone, 64 by the second), nothing else, 195 refused as
+/// before; with both `=0` all 25,694 translations are as before (counted on
+/// 0x4c00_0016).)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_0020;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

@@ -6873,7 +6873,7 @@ const RAY_REACH: f32 = 1e10;
 const RAY_STILL: f32 = 1e-20;
 
 /// `tmin` when it is a constant a host query may be given as it is: `+0` or above (not `-0`,
-/// not a NaN). Most sites: [`TMin::Zero`].
+/// not a NaN). A quarter of the archive's sites (106 of 404), [`TMin::Zero`] among them.
 fn tmin_in_rule(m: &Module, tmin: V) -> Option<f32> {
     m.float_k(tmin).filter(|k| *k >= 0.0 && k.is_sign_positive())
 }
@@ -7082,7 +7082,7 @@ impl<'a> Lower<'a> {
                     (true, None) => "clamped",
                 };
                 let within = if finite { "finite and moving" } else { "numbers" };
-                eprintln!("  HWRT-RAY Q{qidx} at {offset:#x}: t min {from}, origin and direction {within}");
+                eprintln!("HWRT-RAY Q{qidx} at {offset:#x}: t min {from}, origin and direction {within}");
             }
             // (issue #166: what the chain tests, and the t min it gives, are `ray_ok`'s)
             let (ok, tmin) = ray_ok(&mut self.s.m, entry_blk, origin, dir, tmin, tmax);
