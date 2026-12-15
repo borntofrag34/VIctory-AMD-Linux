@@ -1189,6 +1189,96 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
     &mut all[at].1
 }
 
+/// The kinds of the title's list calls (issue #148, `VICTORY_CALL_KINDS=1`):
+/// each entry point of a title list is counted as one, its whole time (the
+/// host recording done outside [`recorded`]'s part too); a call inside
+/// another is the outer one's.
+pub(crate) mod kind {
+    pub(crate) const DRAW: usize = 0;
+    pub(crate) const DISPATCH: usize = 1;
+    pub(crate) const INDIRECT: usize = 2;
+    pub(crate) const BARRIER: usize = 3;
+    pub(crate) const TABLES: usize = 4;
+    pub(crate) const STATE: usize = 5;
+    pub(crate) const COPY: usize = 6;
+    pub(crate) const RESET: usize = 7;
+    pub(crate) const WAIT: usize = 8;
+    pub(crate) const HWRT: usize = 9;
+    pub(crate) const OTHER: usize = 10;
+    pub(super) const NAMES: [&str; 11] = [
+        "draws (and mesh dispatches)",
+        "dispatches",
+        "indirect executions",
+        "barriers and syncs",
+        "descriptor tables, heaps, root views and constants",
+        "pipelines and state (targets, index and vertex buffers, viewports...)",
+        "copies, clears and resolves",
+        "resets and closes",
+        "waits and memory writes",
+        "ray-tracing structure operations",
+        "other (upload allocations)",
+    ];
+}
+
+/// Per [`kind`], since the last line: calls and ns.
+static KINDS: [[AtomicU64; 2]; 11] = [const { [const { AtomicU64::new(0) }; 2] }; 11];
+
+/// A title list call of a [`kind`] under way on this thread
+/// ([`call_kind`]).
+pub(crate) struct CallKind {
+    kind: usize,
+    started: crate::clock::Instant,
+}
+
+thread_local! {
+    static KIND_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A title list call of `kind` begins; it is counted when the value is
+/// dropped, unless it is inside another (`VICTORY_CALL_KINDS=1`, else
+/// nothing).
+pub(crate) fn call_kind(kind: usize) -> Option<CallKind> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_CALL_KINDS").is_ok_and(|v| v.trim() == "1")) {
+        return None;
+    }
+    let depth = KIND_DEPTH.with(|d| d.replace(d.get() + 1));
+    Some(CallKind { kind: if depth == 0 { kind } else { usize::MAX }, started: crate::clock::Instant::now() })
+}
+
+impl Drop for CallKind {
+    fn drop(&mut self) {
+        KIND_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        if let Some(k) = KINDS.get(self.kind) {
+            k[0].fetch_add(1, Relaxed);
+            k[1].fetch_add(self.started.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+}
+
+/// The line of [`KINDS`], per frame.
+fn kinds_line(frames: f64) {
+    let all: Vec<[f64; 2]> = KINDS.iter().map(|k| [0, 1].map(|i| k[i].swap(0, Relaxed) as f64)).collect();
+    let (calls, ns) = all.iter().fold((0.0, 0.0), |a, k| (a.0 + k[0], a.1 + k[1]));
+    if calls == 0.0 {
+        return;
+    }
+    let parts: Vec<String> = kind::NAMES
+        .iter()
+        .zip(&all)
+        .filter(|(_, k)| k[0] > 0.0)
+        .map(|(name, k)| {
+            format!("{name}: {:.0} calls {:.2} ms ({:.2} us each)", k[0] / frames, k[1] / 1e6 / frames, k[1] / 1e3 / k[0])
+        })
+        .collect();
+    tracing::info!(
+        "list calls by kind per frame (VICTORY_CALL_KINDS, all threads, whole calls): {:.0} calls {:.2} ms; {}",
+        calls / frames,
+        ns / 1e6 / frames,
+        parts.join("; ")
+    );
+}
+
 /// A list call on this thread that began at `started` has returned.
 pub(crate) fn recorded(started: crate::clock::Instant) {
     let took = started.elapsed();
@@ -1378,6 +1468,7 @@ pub(crate) fn log(frames: f64) {
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
+    kinds_line(frames);
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(

@@ -147,6 +147,12 @@ const FULL_CHECKS: [(usize, [u8; 17], &[u8]); 3] = [
         &[0x48, 0x89, 0xf9, 0x49, 0xc1, 0xe7, 0x06, 0x43, 0xc6, 0x44, 0x27, 0x38, 0x00],
     ),
 ];
+/// `VICTORY_MIP_TIMES=1` (issue #148): the mip levels' routine, the one
+/// caller of the pager's mip mapping (+0x28c9910, `crate::map_sources`), 8
+/// direct calls of it in the image; its first bytes: `push rsi; push rdi;
+/// push rbx; sub rsp, 30h`.
+const MIP: usize = 0x28c_b9b0;
+const MIP_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30];
 /// The phases that begin and end the frame's draws.
 const FRAME_BEGINS: u32 = 62;
 const FRAME_ENDS: u32 = 64;
@@ -252,6 +258,13 @@ static FULL_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static CHUNKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static CHUNK_AFTER: AtomicUsize = AtomicUsize::new(0);
 static CHUNK_TIMES: AtomicBool = AtomicBool::new(false);
+/// `VICTORY_MIP_TIMES=1`, since the last line: the mip levels' routine's
+/// calls and ns on the render thread from phase 64's end to phase 62's
+/// start, on the render thread elsewhere, on other threads; and those
+/// stretches of the render thread (how many, ns).
+static MIPS: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+static MIP_AFTER: AtomicUsize = AtomicUsize::new(0);
+static MIP_TIMES: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// The calls under way on this thread: return address, phase number,
@@ -266,6 +279,12 @@ thread_local! {
     static EXPECT: Cell<Option<u32>> = const { Cell::new(None) };
     /// Whether this thread ran phase 62 (the render thread).
     static RENDER_THREAD: Cell<bool> = const { Cell::new(false) };
+    /// `VICTORY_MIP_TIMES`: the mip levels' routine's calls under way on
+    /// this thread (return address, start, timeline span); on the render
+    /// thread, the stretch from phase 64's end until phase 62 (its start
+    /// and timeline span).
+    static MIP_CALLS: RefCell<Vec<(u64, u64, victory_gpu::timeline::Span)>> = const { RefCell::new(Vec::new()) };
+    static BEFORE_62: RefCell<Option<(u64, victory_gpu::timeline::Span)>> = const { RefCell::new(None) };
 }
 
 /// Whether the order is on now.
@@ -294,6 +313,11 @@ unsafe extern "C" fn phase_entered(regs: *mut Regs) {
     }
     let begun = now_ns();
     if id == FRAME_BEGINS {
+        if let Some((from, span)) = BEFORE_62.with(|b| b.borrow_mut().take()) {
+            drop(span);
+            MIPS[3][0].fetch_add(1, Relaxed);
+            MIPS[3][1].fetch_add(begun.saturating_sub(from), Relaxed);
+        }
         RENDER_THREAD.with(|r| r.set(true));
         MOVED.store(0, Relaxed);
         let frames = FRAME[1].fetch_add(1, Relaxed) + 1;
@@ -321,6 +345,10 @@ unsafe extern "C" fn phase_returned(_rax: u64, slot: *mut u64) {
     unsafe { *slot = ret };
     let ended = now_ns();
     let took = ended.saturating_sub(begun);
+    if id == FRAME_ENDS && MIP_TIMES.load(Relaxed) && RENDER_THREAD.with(Cell::get) {
+        let span = victory_gpu::timeline::span("the render thread before phase 62");
+        BEFORE_62.with(|b| *b.borrow_mut() = Some((ended, span)));
+    }
     if let Some(cost) = COST.get(id as usize) {
         let us = (took / 1000).min(u64::from(u32::MAX / 8)) as u32;
         let old = cost.load(Relaxed);
@@ -341,6 +369,36 @@ unsafe extern "C" fn phase_returned(_rax: u64, slot: *mut u64) {
     s[3].fetch_add(begun.saturating_sub(first), Relaxed);
     s[4].fetch_add(ended.saturating_sub(first), Relaxed);
     s[5].fetch_add(u64::from(RENDER_THREAD.with(Cell::get)), Relaxed);
+}
+
+/// At a call of the mip levels' routine: its start, and its return through
+/// the after stub.
+unsafe extern "C" fn mip_entered(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved registers.
+    let regs = unsafe { &mut *regs };
+    let span = victory_gpu::timeline::span("the title's mip levels' routine");
+    MIP_CALLS.with(|c| c.borrow_mut().push((regs.ret, now_ns(), span)));
+    regs.ret = MIP_AFTER.load(Relaxed) as u64;
+}
+
+/// The mip levels' routine has returned: its time counted by where it ran.
+unsafe extern "C" fn mip_returned(_rax: u64, slot: *mut u64) {
+    let Some((ret, begun, span)) = MIP_CALLS.with(|c| c.borrow_mut().pop()) else {
+        std::process::abort();
+    };
+    // SAFETY: the after stub's return-address slot.
+    unsafe { *slot = ret };
+    drop(span);
+    let took = now_ns().saturating_sub(begun);
+    let at = if !RENDER_THREAD.with(Cell::get) {
+        2
+    } else if BEFORE_62.with(|b| b.borrow().is_some()) {
+        0
+    } else {
+        1
+    };
+    MIPS[at][0].fetch_add(1, Relaxed);
+    MIPS[at][1].fetch_add(took, Relaxed);
 }
 
 /// At the recording thread's call of the queue's lock: its return through
@@ -613,6 +671,23 @@ fn line(frames: u64) {
         return;
     }
     let f = frames as f64;
+    if MIP_TIMES.load(Relaxed) {
+        let [a, b, c, d] = MIPS.each_ref().map(|m| m.each_ref().map(|x| x.swap(0, Relaxed) as f64 / f));
+        tracing::info!(
+            frames,
+            "mip levels' routine (VICTORY_MIP_TIMES, +0x28cb9b0), per frame: on the render thread before phase 62 {:.1} \
+             calls {:.3} ms, on the render thread elsewhere {:.1} calls {:.3} ms, on other threads {:.1} calls {:.3} ms; \
+             the render thread from phase 64's end to phase 62's start: {:.2} stretches {:.3} ms",
+            a[0],
+            a[1] / 1e6,
+            b[0],
+            b[1] / 1e6,
+            c[0],
+            c[1] / 1e6,
+            d[0],
+            d[1] / 1e6
+        );
+    }
     // Without the table, the order's line one time in twelve (a minute),
     // over the frames since the last one.
     static LINES: AtomicU64 = AtomicU64::new(0);
@@ -709,6 +784,8 @@ struct Parts {
     queue_wait: bool,
     /// `cmd_chunk_new`'s entry hook.
     chunk_times: bool,
+    /// The mip levels' routine's entry hook.
+    mip_times: bool,
 }
 
 /// Every place's bytes as this build has them, else what differs.
@@ -727,6 +804,9 @@ fn differences(base: usize, size: usize, parts: Parts) -> Vec<String> {
     // The spare tokens are read at a take and at a chunk.
     if (parts.order || parts.chunk_times) && read(SPARE_READ, 6) != Some(&spare_read_bytes()[..]) {
         bad.push(format!("the spare tokens' read at +{SPARE_READ:#x}: {:02x?}", read(SPARE_READ, 6)));
+    }
+    if parts.mip_times && read(MIP, MIP_PROLOGUE.len()) != Some(&MIP_PROLOGUE[..]) {
+        bad.push(format!("the mip levels' routine at +{MIP:#x}: {:02x?}", read(MIP, MIP_PROLOGUE.len())));
     }
     if parts.chunk_times && read(CHUNK_NEW, 5) != Some(&CHUNK_NEW_PROLOGUE[..]) {
         bad.push(format!("cmd_chunk_new at +{CHUNK_NEW:#x}: {:02x?}", read(CHUNK_NEW, 5)));
@@ -788,7 +868,8 @@ pub unsafe fn apply_asked(base: usize, size: usize, retail: bool) {
     let order = !set_off("VICTORY_PHASE_ORDER") || order_in_ab();
     let queue_wait = !set_off("VICTORY_PHASE_QUEUE_WAIT");
     let chunk_times = set_on("VICTORY_CHUNK_TIMES");
-    let parts = Parts { phases: table || order || chunk_times, order, queue_wait, chunk_times };
+    let mip_times = set_on("VICTORY_MIP_TIMES");
+    let parts = Parts { phases: table || order || chunk_times || mip_times, order, queue_wait, chunk_times, mip_times };
     if !parts.phases && !queue_wait {
         tracing::info!("render phases: the title's job ring drops a push when full, as it does (VICTORY_PHASE_QUEUE_WAIT=0)");
         return;
@@ -832,9 +913,10 @@ pub unsafe fn apply_asked(base: usize, size: usize, retail: bool) {
     let stubs = callhook::after_stub(phase_returned, base + INVOKE).and_then(|a| {
         let t = if order { callhook::after_stub(take_locked, base + TAKE_LOCK)? } else { 0 };
         let c = if chunk_times { callhook::after_stub(chunk_returned, base + CHUNK_NEW)? } else { 0 };
-        Ok((a, t, c))
+        let m = if mip_times { callhook::after_stub(mip_returned, base + MIP)? } else { 0 };
+        Ok((a, t, c, m))
     });
-    let (after, take_after, chunk_after) = match stubs {
+    let (after, take_after, chunk_after, mip_after) = match stubs {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(error = %e, "render phases: not placed (after stubs); the render phases are neither timed nor reordered");
@@ -844,6 +926,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, retail: bool) {
     AFTER.store(after, Relaxed);
     TAKE_AFTER.store(take_after, Relaxed);
     CHUNK_AFTER.store(chunk_after, Relaxed);
+    MIP_AFTER.store(mip_after, Relaxed);
     TABLE.store(table, Relaxed);
     ORDER_ASKED.store(!set_off("VICTORY_PHASE_ORDER"), Relaxed);
     HEAVY_US.store(number("VICTORY_PHASE_HEAVY_US", 4000), Relaxed);
@@ -859,6 +942,16 @@ pub unsafe fn apply_asked(base: usize, size: usize, retail: bool) {
         if let Err(e) = unsafe { callhook::redirect_call(base + TAKE_LOCK, base + LOCK_FN, take_entered) } {
             BASE.store(0, Relaxed);
             tracing::warn!(error = %e, "render phases: the queue's take not hooked; phases are taken in the title's order");
+        }
+    }
+    if mip_times {
+        // SAFETY: the caller's promise; `hook_entry` compares the prologue.
+        match unsafe { callhook::hook_entry(base + MIP, &MIP_PROLOGUE, mip_entered) } {
+            Ok(()) => {
+                MIP_TIMES.store(true, Relaxed);
+                tracing::info!("render phases: the mip levels' routine (+0x28cb9b0) timed (VICTORY_MIP_TIMES)");
+            }
+            Err(e) => tracing::warn!(error = %e, "render phases: the mip levels' routine not hooked; VICTORY_MIP_TIMES is not followed"),
         }
     }
     if chunk_times {
