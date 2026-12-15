@@ -4,19 +4,21 @@ A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer 
 Xbox Series title natively on a PC from files the user supplies. This branch (`linux-wine`)
 runs it on Linux under Proton with vkd3d-proton, on AMD Radeon cards (RADV). Since 2026-12-11
 the title's ray tracing runs on the card's ray-tracing hardware by default (`VICTORY_HWRT=0`
-turns it off; about 10 fps on the card below, see "Known limits").
+turns it off; about 10 fps on the card below, see "What works, and what does not").
 
 **This repository contains no game files, code or assets.** You need your own copy of the
 game. It is not affiliated with or endorsed by the game's developer or publisher.
 
-## Performance with ray tracing on (2026-12-14)
+## Performance (2026-12-14, ray tracing on)
 
-The same PC as below, as the script launches it today: ray tracing on, 1920x1080 drawn at
-1129x635 with FSR 3.1.6, the frame limit lifted, the patched RADV, the title's async compute
-off. Our boat save from the café cutscene to the pool, each run cut at 165 s (the boat's
-cutscene after it is not in these runs), filmed; the mean of six runs of `linux-wine` at
-1f46e28f04, on which the 0.3.2 release's last changes were measured (runs dpl1-on to dpl3-on,
-pgh1-on, fpr1-on, rcz1-on, 2026-12-14 evening):
+One PC: Radeon RX 7900 GRE 16 GB, Ryzen 9 9900X, 46 GB RAM, CachyOS (kernel 7.3.7), Mesa
+26.3.1, Proton Experimental. Series X profile, as `scripts/play-1080p.sh` launches it today
+(release 0.3.2): ray tracing on, 1920x1080 drawn at 1129x635 and brought up by FSR 3.1.6
+(`balanced`), the patched RADV that `scripts/build-radv-keep-chunks.sh` builds (see "Run it on
+Linux"), the title's async compute off. Our boat save from the café cutscene to the pool, each
+run cut at 165 s (the boat's cutscene after it is not in these runs), filmed; the mean of six
+runs of `linux-wine` at 1f46e28f04, on which the 0.3.2 release's last changes were measured
+(runs dpl1-on to dpl3-on, pgh1-on, fpr1-on, rcz1-on, 2026-12-14 evening):
 
 | Scene | Average | p90 low |
 |---|---|---|
@@ -25,125 +27,37 @@ pgh1-on, fpr1-on, rcz1-on, 2026-12-14 evening):
 | The pool (a crowded outdoor shot) | **41 fps** | 30 |
 | The slowest 8 s of the run (at the pool) | **40 fps** | 29 |
 
-With ray tracing on, the pool was at 32 fps on the morning of 2026-12-14 (before the pager's
-arena, 0.3.0) and the café at 56, the interview at 84 on 2026-12-11 (one run each). The changes
-of 0.3.2 measured against it by turns read within 1 fps either way (see the release's
-notes). 32 runs that evening: no crash, no card line.
-
-## Performance with ray tracing off (2026-12-09)
-
-One PC: Radeon RX 7900 GRE 16 GB, Ryzen 9 9900X, 46 GB RAM, CachyOS (kernel 7.3.7), Mesa
-26.3.1, Proton Experimental. Series X profile, ray tracing off (`VICTORY_HWRT=0` today), from `scripts/play-1080p.sh`
-with the frame limit lifted, on the patched RADV that `scripts/build-radv-keep-chunks.sh`
-builds (the script uses it when it is there, see "Run it on Linux"; the system's driver is
-compared further down). "Card busy" is the share of the time the card spends on the game's
-frames: at 100 % the card is what limits the frame rate, below it our processor side is.
-
-A 1920x1080 picture (the script as it is):
-
-| Scene | Average | p90 low | Worst second | Card busy |
-|---|---|---|---|---|
-| Café and police cutscene | **74 fps** | 62 | 59 | 96 % |
-| Lucia's interview (cutscene) | **101 fps** | 93 | 62 | 100 % |
-| The pool (a crowded outdoor shot) | **43 fps** | 31 | 32 | 82 % |
-| Jason's boat (cutscene) | **61 fps** | 56 | 54 | 100 % |
-| That whole run, 30 to 195 s | **81 fps** | 58 | 32 | |
-| Free roam, standing in a town car park | **68 fps** | 63 | 66 | 100 % |
-
-A 3840x2160 picture (`scripts/play-1080p.sh --lab`: drawn at 2560x1440, FSR 3.1.6 `quality`):
-
-| Scene | Average | p90 low | Worst second | Card busy |
-|---|---|---|---|---|
-| Café and police cutscene | **42 fps** | 40 | 36 | 100 % |
-| Lucia's interview (cutscene) | **49 fps** | 43 | 38 | 100 % |
-| The pool (a crowded outdoor shot) | **30 fps** | 25 | 25 | 88 % |
-| Jason's boat (cutscene) | **39 fps** | 35 | 34 | 100 % |
-| That whole run, 30 to 195 s | **44 fps** | 36 | 25 | |
-
-With FSR 3.1.6 `balanced` at that size (drawn at 2259x1271; what the launcher window's "Auto"
-picks at 3840x2160, `VICTORY_FSR_4K=balanced` on the script's line), by turns against `quality`,
-two runs a side (runs cmp-i131-fs1, fs2, 2026-12-09 afternoon): café 41 -> **47 fps** (p90 low
-39 -> 44), interview 49 -> **56** (43 -> 50), pool 26 -> **32** (18 -> 25; the two `quality`
-runs of that series read low), boat 39 -> **42** (35 -> 38).
-
-"p90 low" is the frame rate of the slowest tenth of the frames. The cutscenes are the mean of
-two runs of 215 s from our own save at each size, on the build of the 0.1.0 release (runs
-cmp-i131-hd1-keep, hd2-keep and cmp-i131-rk1-keep, rk2-keep; they differ by 0.2 to 1.2 fps);
-the car park is a save another player shared, standing with a step every few seconds (runs
-cmp-i131-pk1-keep, pk2-keep). No new run was made for these tables: they are the patched
-driver's side of the comparison below.
+"p90 low" is the frame rate of the slowest tenth of the frames. 32 runs that evening: no crash,
+no card line.
 
 What is in these figures:
 
-- **The script limits the title to 60 fps.** The tables are with
+- **The script limits the title to 60 fps.** The table is with
   `VICTORY_FRAME_INTERVAL_MS=8.333` (and MangoHud's own limit lifted,
   `MANGOHUD_CONFIG=read_cfg,fps_limit=0`); as launched, the interview and the café stop at 60.
-- **The picture is upscaled**: at 1920x1080 it is drawn at 1129x635 and brought up by FSR 3.1.6
-  (`balanced`).
 - **The detail is reduced**: two shadow cascades, low shadows, nearer levels of detail, small
-  objects culled (58 -> 64 fps in the car park), and three of the title's ray-tracing passes
-  that find nothing with ray tracing off are left out.
-- **The pool is the slow scene at both sizes**, and the card is not all that holds it there (82
-  to 88 % busy; on the system's driver 87 % at 3840x2160, 79 % before
-  `VICTORY_LIST_BY_SIZE`): 5,800 to 9,300 draws a frame, the title's
-  render thread and the card waiting for each other in turn
-  ([docs/linux-wine.md](docs/linux-wine.md), issue #131).
-- **The system's driver now has most of what the patched one gave; the patch is worth 1.5 fps
-  more at the pool (2026-12-09 evening).** Most of what held the pool is below this project:
-  the kernel makes every submission wait behind an unmap, and RADV unmaps a piece of a command
-  buffer each time one has grown. A large recording used to fall on any of 2,000 host command
-  lists, and each grew in its turn. Since `VICTORY_LIST_BY_SIZE=1` (on in the launchers) the
-  large recordings go round among the few lists that have grown and the small ones stay on
-  small lists: under 1,024 pieces freed in a run of the boat save for 3,072. The 3840x2160
-  run above, by turns: the system's driver without and with it, four runs a side (runs
-  cmp-i131-s8-j1 to j4), and the patched driver with it, three runs (runs cmp-i131-s8-c2, k1,
-  k2):
+  objects culled.
+- **The pool is the slow scene**: 5,800 to 9,300 draws a frame. The card is busy about 86 % of
+  the time there (the graphics engine's share in the kernel's fdinfo; the films' overlay reads
+  99-100 % because the script keeps a small counting program on a compute queue,
+  `VICTORY_CARD_AWAKE=1`). larp 86f734ef4f read 51 fps there on 2026-12-14 (by turns against
+  our 0.3.0, card busy about 90 %): per frame the card does about 2.5 ms more work for us (the
+  title's programs as we translate them, the ray-tracing structures' builds) and waits 2 to 3
+  ms more for our processor side, which prepares a frame in about 12 ms where larp takes 3
+  (issue #148).
+- **How it got here with ray tracing on**: the pool was at 32 fps on the morning of
+  2026-12-14 (before the pager's arena, 0.3.0) and the café at 56, the interview at 84 on
+  2026-12-11 (one run each). The changes of 0.3.2 measured against it by turns read within
+  1 fps either way (see the release's notes).
+- **Not measured with ray tracing on**: 3840x2160 (`scripts/play-1080p.sh --lab`), the car park
+  and driving through town since 0.3.0, the card's memory, a long session, the release build
+  (every figure is the diagnostics build), another card.
 
-  | Scene | System's RADV, before | System's RADV, now | Patched RADV, now |
-  |---|---|---|---|
-  | Café and police cutscene | 40.6 fps (p90 low 34.8) | **41.3** (37.5) | 41.9 (39.4) |
-  | Lucia's interview | 49.0 (42.7) | 49.2 (42.9) | 49.4 (43.1) |
-  | The pool | 24.7 (19.2) | **28.4** (22.3) | 30.0 (24.0) |
-  | Jason's boat | 37.2 (32.6) | **38.5** (35.2) | 38.4 (35.1) |
-
-  The patched driver itself reads the same with and without the switch. At 1920x1080 on the
-  system's driver, one run a side only (runs cmp-i131-s8-h1-off, -size): pool 36.8 -> 41.3
-  (p90 low 26.5 -> 28.7), boat 59.0 -> 61.3 (51.9 -> 56.8), café 69.6 -> 69.7 (55.3 -> 57.3),
-  interview 93.9 -> 92.1 (72.9 -> 61.4, the machine was busy when that run began). Not
-  measured with it: free roam, a long session.
-- **What the patched driver gave before that (2026-12-09 morning).** The RADV that
-  `scripts/build-radv-keep-chunks.sh` builds (one patch, see "Run it on Linux") keeps the
-  pieces instead of unmapping them. The 3840x2160 run above, the system's driver against it
-  on the same build, without `VICTORY_LIST_BY_SIZE`, by turns, two runs a side (runs
-  cmp-i131-rk1, rk2):
-
-  | Scene | System's RADV | Patched RADV |
-  |---|---|---|
-  | Café and police cutscene | 40.7 fps (p90 low 35.2) | **42.0** (39.6) |
-  | Lucia's interview | 49.3 (42.8) | 49.3 (42.9) |
-  | The pool | 25.8 (20.1) | **30.5** (24.8) |
-  | Jason's boat | 37.4 (32.8) | **38.7** (35.4) |
-
-  At 1920x1080 (`scripts/play-1080p.sh`'s size), the same way (runs cmp-i131-hd1, hd2), and
-  the car park of the free-roam save (one run against two, runs cmp-i131-pk1, pk2):
-
-  | Scene | System's RADV | Patched RADV |
-  |---|---|---|
-  | Café and police cutscene | 71.2 fps (p90 low 56.2) | **74.5** (62.0) |
-  | Lucia's interview | 100.4 (91.6) | 101.1 (93.1) |
-  | The pool | 37.0 (26.7) | **42.6** (30.9) |
-  | Jason's boat | 59.4 (52.4) | **61.2** (55.7) |
-  | Standing in a town car park | 66.9 (62.7) | 68.2 (63.3) |
-
-  The car park is the card's (100 % busy on both drivers): the patch changes nothing there.
-  The tables at the top are the patched driver's columns of these two. Not measured with it:
-  driving through town, a long session, another card.
-- **Memory**: 11 to 13 GB of the card's 16 GB, about 16 GB of RAM for the process.
-- **Not measured with these settings**: driving through town (about 30 fps driven on
-  2026-12-04, before the detail was reduced), a long session, another card.
-
-It was 2.3 fps in the first scene before this work, and about 30 when the game was first
-played through its opening on 2026-11-28 ([docs/playability.md](docs/playability.md)).
+The figures with ray tracing off (2026-12-09, 0.1.0: café 74, interview 101, pool 43 fps at
+1920x1080, and 3840x2160 from 1440p) are in
+[docs/performance-rt-off-2026-12-09.md](docs/performance-rt-off-2026-12-09.md). It was 2.3 fps
+in the first scene before this work, and about 30 when the game was first played through its
+opening on 2026-11-28 ([docs/playability.md](docs/playability.md)).
 
 ## What works, and what does not
 
@@ -165,7 +79,7 @@ Known to be wrong (the issues of this repository have the detail):
   here (car park 66 -> 57, the boat save's cafe 69 -> 56, its interview 95 -> 84; one run
   each) and the indirect light is weaker than the title's own builder gives. `VICTORY_HWRT=0`,
   or the launcher's "Ray tracing matériel" switch, gives the stand-ins and the frame rates of
-  the tables above. Not run: a night scene, a long drive, any other card.
+  [docs/performance-rt-off-2026-12-09.md](docs/performance-rt-off-2026-12-09.md). Not run: a night scene, a long drive, any other card.
   `docs/fork-ray-tracing.md`.
 
 ## Run it on Linux
@@ -222,6 +136,7 @@ Windows: [docs/windows.md](docs/windows.md) (figures of 2026-11-26, not taken ag
 | | |
 |---|---|
 | [docs/linux-wine.md](docs/linux-wine.md) | Everything found and measured under Wine, with the run behind each figure |
+| [docs/performance-rt-off-2026-12-09.md](docs/performance-rt-off-2026-12-09.md) | The frame rates with ray tracing off (2026-12-09, 0.1.0), 1080p and 4K, and the patched driver against the system's |
 | [docs/series-x-s.md](docs/series-x-s.md) | Frame-time work since December: FSR, the card's side, the processor's side |
 | [docs/findings.md](docs/findings.md) | What is different in this fork, and why |
 | [docs/architecture.md](docs/architecture.md) | How the layer is put together |
