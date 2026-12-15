@@ -150,6 +150,7 @@ pub(crate) fn count(what: What, at: usize, n: u64) {
 /// frame.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn lines(frames: f64) {
+    crate::arena::line(frames);
     if !on() {
         return;
     }

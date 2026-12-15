@@ -523,6 +523,7 @@ impl Memory {
             return;
         }
         let started = crate::clock::Instant::now();
+        crate::arena::named((first * PAGE) as usize, ((end - first) * PAGE) as usize, crate::arena::Reader::CardPage);
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
@@ -640,6 +641,7 @@ impl Memory {
             return false;
         };
         self.hold(page, at, copy);
+        crate::arena::named((page * PAGE) as usize, PAGE as usize, crate::arena::Reader::CardPage);
         crate::watch::wrote(self.entry(page) as usize, 8);
         // Remember the asking before the initial upload. Otherwise the next
         // refresh treats this page as never taken and sends the title's

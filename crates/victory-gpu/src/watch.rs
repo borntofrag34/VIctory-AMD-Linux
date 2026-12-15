@@ -3971,8 +3971,9 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
 /// The blocks of `[first, last)` that are neither clean nor known to be
 /// holes, onto `out`: those a refresh guards, and tells written. With
 /// `VICTORY_ARENA_GPU_ONLY=1` ([`crate::arena::gpu_only`]) not the pager
-/// arena's pages that hold no GPU chunk: they stay as they are, unguarded,
-/// and are never told written.
+/// arena's pages that hold no GPU chunk and that nothing read for the card
+/// named ([`crate::arena::unread`]): they stay as they are, unguarded, and
+/// are never told written.
 fn unknown_blocks(g: &Guards, first: usize, last: usize, out: &mut Vec<usize>) {
     let gpu_only = crate::arena::gpu_only();
     #[cfg(feature = "diagnostics")]

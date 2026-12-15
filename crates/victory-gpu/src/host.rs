@@ -8641,6 +8641,7 @@ impl HostList {
                     deferred.kept_in_place.push(shadow);
                 }
             } else {
+                crate::arena::named(from as usize, (to - from) as usize, crate::arena::Reader::Coming);
                 steps.push(Step::Refresh(shadow, from as usize, (to - from) as usize));
             }
         }
@@ -9571,6 +9572,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        // Read for the card: an arena page with no GPU chunk it touches is
+        // guarded from now on (`VICTORY_ARENA_GPU_ONLY`, issue #148).
+        crate::arena::named(address, len, crate::arena::Reader::Refresh);
         const SLOTS: usize = 64;
         thread_local! {
             static SEEN: std::cell::UnsafeCell<[(u64, usize, usize, usize); SLOTS]> =
