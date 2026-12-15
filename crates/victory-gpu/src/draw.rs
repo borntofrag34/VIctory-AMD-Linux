@@ -788,6 +788,14 @@ impl Drop for State {
 }
 
 impl State {
+    /// What this recording's cache of list views knows of the view whose
+    /// record is `words`: the epoch it was made readable at, the depth target
+    /// tested then, and whether it was that target (tests).
+    #[cfg(test)]
+    pub(crate) fn listed_ready(&self, words: [u32; 3]) -> Option<(u64, usize, bool)> {
+        crate::descriptor::host::with_listed_by_words(self.recording, words, |_, listed, _| listed.ready)
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -4819,6 +4827,9 @@ impl State {
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
                 let recording = self.recording;
+                // (Its own marks: the walk's whole time stays in `TG_WALK`.)
+                parts!(walk_parts);
+                let entry_ready = walk_entry_ready();
                 for u in &group.non_cbv_entries {
                     let k = u.table_offset_dwords / 8;
                     if (k as usize) < cached_words.len() && u.table_offset_dwords % 8 == 0 {
@@ -4826,21 +4837,59 @@ impl State {
                         if w[0] != crate::descriptor::VIEW_TAG {
                             continue;
                         }
-                        if crate::descriptor::host::with_listed_view_by_words(recording, w, |view| {
+                        if entry_ready {
+                            // As a making does (`MakeListed::Cached` below): a
+                            // shader view this recording made readable at this
+                            // epoch with this tested depth needs nothing more;
+                            // the depth bit is all it adds.
+                            let tested = TESTED_DEPTH.get();
+                            let found = crate::descriptor::host::with_listed_by_words(recording, w, |entry_idx, mut listed, view| {
+                                part!(walk_parts, WK_LOOKUP);
+                                if entry_left(u.kind, &listed, list.epoch(), tested.0) {
+                                    if listed.ready.2 {
+                                        TESTED_DEPTH.set((tested.0, true));
+                                    }
+                                    part!(walk_parts, WK_SKIPPED);
+                                    return None;
+                                }
+                                TESTED_DEPTH.set((tested.0, false));
+                                readable(list, u.kind, view);
+                                let depth = TESTED_DEPTH.get().1;
+                                TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                part!(walk_parts, WK_READABLE);
+                                (u.kind == ResourceType::Srv).then(|| {
+                                    listed.ready = (list.epoch(), tested.0, depth);
+                                    (entry_idx, listed)
+                                })
+                            });
+                            if let Some(noted) = found {
+                                // (Noted once the cache is no longer borrowed.)
+                                if let Some((entry_idx, listed)) = noted {
+                                    crate::descriptor::host::note_listed_at(recording, entry_idx, listed);
+                                }
+                                continue;
+                            }
+                        } else if crate::descriptor::host::with_listed_view_by_words(recording, w, |view| {
+                            part!(walk_parts, WK_LOOKUP);
                             readable(list, u.kind, view);
+                            part!(walk_parts, WK_READABLE);
                         })
                         .is_some()
                         {
                             continue;
                         }
                         if let Some(view) = crate::descriptor::view_at(w[1], w[2]) {
+                            part!(walk_parts, WK_LOOKUP);
                             readable(list, u.kind, &view);
+                            part!(walk_parts, WK_READABLE);
                         }
                         continue;
                     }
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
+                        part!(walk_parts, WK_LOOKUP);
                         readable(list, u.kind, &view);
+                        part!(walk_parts, WK_READABLE);
                     }
                 }
                 for &k in selected.iter() {
@@ -4877,6 +4926,7 @@ impl State {
                 made.push((slot, first * 32));
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::table_walked(walk, list.epoch());
+                part!(walk_parts, WK_END);
                 part!(parts, TG_WALK);
                 continue;
             }
@@ -4970,7 +5020,7 @@ impl State {
                             let was = (listed.ready, listed.tabled);
                             if let Some(kind) = kind {
                                 let tested = TESTED_DEPTH.get();
-                                if kind == ResourceType::Srv && listed.ready.0 == list_epoch && listed.ready.1 == tested.0 {
+                                if entry_left(kind, &listed, list_epoch, tested.0) {
                                     if listed.ready.2 {
                                         TESTED_DEPTH.set((tested.0, true));
                                     }
@@ -5003,6 +5053,7 @@ impl State {
                             if was != (listed.ready, listed.tabled) {
                                 crate::descriptor::host::note_listed_at(recording, entry_idx, listed);
                             }
+                            part!(parts, MK_TITLE);
                             continue;
                         }
                         crate::descriptor::host::MakeListed::NotCached(v) => {
@@ -5098,6 +5149,7 @@ impl State {
                                 host.mirror_after(list, title + k, table + u64::from(k) * 32);
                             }
                         }
+                        part!(parts, MK_TITLE);
                     }
                     None => {
                         host.make_null(index);
@@ -6082,6 +6134,25 @@ fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
 }
 
+/// Whether a walk of a known table leaves an entry its recording made
+/// readable at this epoch already, as the making of a table does
+/// (`VICTORY_WALK_ENTRY_READY`, on; `0`: every entry made readable again at
+/// every walk, as before). Most walks at the pool of the boat save are a
+/// table's first reuse by another stage's plan, at the epoch it was made in
+/// (issue #148).
+fn walk_entry_ready() -> bool {
+    crate::toggled!("VICTORY_WALK_ENTRY_READY")
+}
+
+/// Whether an entry of a table needs nothing more from `readable`: a shader
+/// view its recording made readable at this list's epoch with this tested
+/// depth. One rule for the making of a table (`MakeListed::Cached`) and for a
+/// walk of a known one: whatever the list does to a resource's state moves its
+/// epoch, so the same epoch means the same states.
+fn entry_left(kind: ResourceType, listed: &crate::descriptor::host::Listed, epoch: u64, tested: usize) -> bool {
+    kind == ResourceType::Srv && listed.ready.0 == epoch && listed.ready.1 == tested
+}
+
 /// A hash of records' words: 64 bits, two multiplications a record. (The
 /// standard library's took 3 % of the recording threads' time.)
 #[derive(Default)]
@@ -6504,6 +6575,28 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    /// One rule leaves an entry for the making of a table and for a walk of
+    /// a known one (`entry_left`): a shader view made readable at this epoch
+    /// with this depth target tested; never an unordered view, whose
+    /// preparation notes a write each time.
+    #[test]
+    fn an_entry_is_left_only_as_a_shader_view_ready_at_this_epoch_and_depth() {
+        use super::{ResourceType, entry_left};
+        use crate::descriptor::host::Listed;
+        let listed = |ready| Listed { kind: Some(ResourceType::Srv), texture: true, word: 0, ready, tabled: None };
+        let (epoch, depth) = (41, 0x5000);
+        for read_depth in [false, true] {
+            let ready = listed((epoch, depth, read_depth));
+            assert!(entry_left(ResourceType::Srv, &ready, epoch, depth), "ready, reads the target: {read_depth}");
+            assert!(!entry_left(ResourceType::Uav, &ready, epoch, depth), "unordered: prepared each time");
+            assert!(!entry_left(ResourceType::Cbv, &ready, epoch, depth));
+            assert!(!entry_left(ResourceType::Srv, &ready, epoch + 1, depth), "the epoch moved since");
+            assert!(!entry_left(ResourceType::Srv, &ready, epoch, 0), "another depth target tested");
+        }
+        // Never made readable in this recording (the cache's first use of it).
+        assert!(!entry_left(ResourceType::Srv, &listed((0, 0, false)), epoch, 0));
     }
 }
 

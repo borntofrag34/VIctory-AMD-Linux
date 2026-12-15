@@ -5343,3 +5343,45 @@ threads; 6.2 to 7.9 ms of them on the frame's chain):
 - Very few tables are the same (address, size, records) as one made earlier in the frame (36) or in the frame before (17).
 - Tables walked again after the list's epoch moved: 119 a frame.
 - The title's mip routine: 0.004 ms a frame.
+
+### Descriptor tables made anew: where their making goes (diagnostics, issue #148, 2026-12-15)
+
+With `VICTORY_CALL_KINDS=1`, the line "list views per frame" says how the entries of tables made anew find their view
+in the thread's cache of views (`make_listed`): found in this recording, found and checked alive, made and kept, not
+kept, with the time of each; and what became of the cache when its thread met another recording (kept, or cleared,
+and why). The making's parts gain "the title's slot of a cached entry" (the noting and mirroring of the title's own
+slots).
+
+At the pool of the boat save (runs pta1, pta2, ptc0):
+- `make_listed` takes 18-21 ms a frame on all threads, of which 14-16 ms are views made again after the thread's cache
+  was cleared. `buffers_changed` clears it 15-16 times a frame, `texture_changes` 3 times.
+- Checking that a record is still alive (`record_alive`, at its first use in a recording) costs 0.4 ms.
+- Most of the views made again are views of placed buffers the title writes anew. Only about a tenth had been made by
+  the same thread before its last clear: a cache kept per thread across lists and frames would find little.
+- "The title's slot of a cached entry" takes 0.6 µs a table.
+
+Tried and taken out: a table made anew noted ready for the reader that made it. It noted the tables, but took no walk
+away: the "never made ready" walks fell from 5,300 to 1 a frame and the "this reader not among its four" walks rose
+from 1,400 to 6,500, with the walks' time unchanged (6.7-7.1 ms). The reader that takes a table up again is nearly
+never the one that made it, mostly another stage's plan.
+
+#### Walks leave an entry ready at this epoch (`VICTORY_WALK_ENTRY_READY`, on)
+
+When the making of a table finds an entry its recording made readable at the list's epoch, with the same tested depth
+target, it leaves that entry alone. A walk of a known table (a table reused when it is not ready for its reader) used to
+run `readable` on every entry again. Most walks at the pool are a table's reuse by another stage's plan, at the epoch
+it was made in. With `VICTORY_WALK_ENTRY_READY` (on; `0`: as before), the walk applies the same rule as the making
+(`entry_left` in `draw.rs`) and notes what it made readable itself. Unordered views, indexed entries and entries
+outside the list's view cache are walked as before. The rule holds because what `readable` does to a shader view
+either moves the list's epoch (a texture's first use or change of state, a twin, an alias copy) or is already done once
+per epoch (refreshes named, keep-in-place, uploads the list asked for).
+
+Walks get their own parts under `VICTORY_CALL_KINDS=1` (line "walks by part"): view found, made readable, left,
+after. Pool of the boat save, ray tracing on, per frame on all threads (runs ptd1 with `=0`, ptd0 on):
+- walks 9.11 -> 6.64 ms, about 7,500 of them either way;
+- of which `readable` 6.98 -> 4.04 ms, and 0.37 ms for the entries left;
+- café 6.36 -> 4.83 ms.
+
+Series ptd (3 rounds by turns, filmed): pool 42.3 -> 42.1 fps, p90 low 31.8 -> 31.7. Café 62.9 -> 63.2, interview
+87.5 -> 87.7. Films alike, no card line. The walks run on the recording threads, which the chain does not always wait
+for at the pool, so the time saved there did not show as fps in this series.

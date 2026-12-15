@@ -1328,7 +1328,12 @@ pub(crate) mod part {
     pub(crate) const MK_CB: usize = 25;
     pub(crate) const MK_READABLE: usize = 26;
     pub(crate) const MK_OTHER: usize = 27;
-    pub(super) const COUNT: usize = 28;
+    pub(crate) const MK_TITLE: usize = 28;
+    pub(crate) const WK_LOOKUP: usize = 29;
+    pub(crate) const WK_READABLE: usize = 30;
+    pub(crate) const WK_SKIPPED: usize = 31;
+    pub(crate) const WK_END: usize = 32;
+    pub(super) const COUNT: usize = 33;
     pub(super) const NAMES: [&str; COUNT] = [
         "pipeline lookup and checks",
         "copies of the arguments and count found (find_any), signature",
@@ -1358,6 +1363,11 @@ pub(crate) mod part {
         "constant buffers (in place, from a copy, or a fill asked: list.constants)",
         "made readable (readable: states, refreshes named)",
         "the rest of an entry (records read, empty entries, mirrors)",
+        "the title's slot of a cached entry (tabled, mirrored, noted)",
+        "a walk: an entry's view found (list's cache, or the record read)",
+        "a walk: an entry made readable (readable)",
+        "a walk: an entry left, ready at this epoch already",
+        "a walk: after its entries (indexed entries, readers noted)",
     ];
 }
 
@@ -1402,6 +1412,10 @@ struct Local {
     /// mark of another part or [`parts`] on the thread (its bind): what is
     /// named is its arguments and count.
     args: bool,
+    /// [`listed_end`]: per way, calls, ns, ns until the entry was found.
+    listed: [[u64; 3]; listed::COUNT],
+    /// [`listed_switch`]: per way, switches, entries held then.
+    switches: [[u64; 2]; listed::SWITCHES],
 }
 
 impl Local {
@@ -1433,6 +1447,20 @@ impl Local {
                 }
             }
         }
+        for (all, own) in LISTED.iter().zip(&mut self.listed) {
+            for (all, own) in all.iter().zip(own.iter_mut()) {
+                if *own != 0 {
+                    all.fetch_add(std::mem::take(own), Relaxed);
+                }
+            }
+        }
+        for (all, own) in SWITCHES.iter().zip(&mut self.switches) {
+            for (all, own) in all.iter().zip(own.iter_mut()) {
+                if *own != 0 {
+                    all.fetch_add(std::mem::take(own), Relaxed);
+                }
+            }
+        }
         self.marks = 0;
     }
 }
@@ -1455,6 +1483,8 @@ fn with_local(f: impl FnOnce(&mut Local)) {
                 lists: [(0, 0); LIST_SLOTS],
                 epochs: Vec::new(),
                 args: false,
+                listed: [[0; 3]; listed::COUNT],
+                switches: [[0; 2]; listed::SWITCHES],
             })
         });
         f(l);
@@ -1662,6 +1692,156 @@ pub(crate) fn epoch_moved(line: u32) {
     });
 }
 
+/// The ways of `HostHeap::make_listed` (issue #148, `VICTORY_CALL_KINDS=1`):
+/// how an entry of a table made anew found its view in the thread's cache
+/// of views (`descriptor::host::ListViews`), and what happened to that
+/// cache when the thread went on to another recording.
+pub(crate) mod listed {
+    pub(crate) const HIT_SAME: u8 = 0;
+    pub(crate) const HIT_CHECKED: u8 = 1;
+    pub(crate) const HIT_GONE: u8 = 2;
+    pub(crate) const MADE: u8 = 3;
+    pub(crate) const NOT_KEPT: u8 = 4;
+    pub(crate) const NO_VIEW: u8 = 5;
+    pub(crate) const OTHER: u8 = 6;
+    pub(crate) const COUNT: usize = 7;
+    pub(super) const NAMES: [&str; COUNT] = [
+        "found, checked in this recording already",
+        "found, record checked alive (first use in this recording)",
+        "found, record gone",
+        "not found: made and kept",
+        "not found: not kept (constant, waiting texture, structure, full)",
+        "not found: no view",
+        "not a view, or no cache",
+    ];
+    pub(crate) const KEPT: u8 = 0;
+    pub(crate) const KEEP_OFF: u8 = 1;
+    pub(crate) const AGE: u8 = 2;
+    pub(crate) const BUFFERS: u8 = 3;
+    pub(crate) const TEXTURES: u8 = 4;
+    pub(crate) const FULL: u8 = 5;
+    pub(crate) const SWITCHES: usize = 6;
+    pub(super) const SWITCH_NAMES: [&str; SWITCHES] = [
+        "kept",
+        "cleared: keep off",
+        "cleared: 40 frames old",
+        "cleared: buffers changed",
+        "cleared: textures changed",
+        "cleared: full",
+    ];
+}
+
+/// `crate::shadow::buffers_changed`, `crate::resource::texture_changes` at the last line.
+static CHANGES_SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`listed::NAMES`]: calls, ns, ns until the entry was found.
+static LISTED: [[AtomicU64; 3]; listed::COUNT] = [const { [const { AtomicU64::new(0) }; 3] }; listed::COUNT];
+/// [`listed::SWITCH_NAMES`]: switches, entries the cache held then.
+static SWITCHES: [[AtomicU64; 2]; listed::SWITCHES] = [const { [const { AtomicU64::new(0) }; 2] }; listed::SWITCHES];
+
+thread_local! {
+    /// The way of the `make_listed` under way on this thread, when it began
+    /// and when its entry was found (ns of [`crate::clock`]; 0: not yet).
+    static LISTED_NOW: std::cell::Cell<(u8, crate::clock::Instant, u64)> =
+        std::cell::Cell::new((listed::OTHER, crate::clock::Instant::now(), 0));
+}
+
+/// A `make_listed` begins: timed if `VICTORY_CALL_KINDS=1`.
+pub(crate) fn listed_begin() -> bool {
+    if !kinds_on() {
+        return false;
+    }
+    LISTED_NOW.set((listed::OTHER, crate::clock::Instant::now(), 0));
+    true
+}
+
+/// The `make_listed` under way takes `way` ([`listed`]).
+#[inline]
+pub(crate) fn listed_way(way: u8) {
+    if kinds_on() {
+        let (_, began, found) = LISTED_NOW.get();
+        LISTED_NOW.set((way, began, found));
+    }
+}
+
+/// The `make_listed` under way found (or made) its entry.
+#[inline]
+pub(crate) fn listed_found() {
+    if kinds_on() {
+        let (way, began, _) = LISTED_NOW.get();
+        let ns = crate::clock::Instant::now().duration_since(began).as_nanos() as u64;
+        LISTED_NOW.set((way, began, ns.max(1)));
+    }
+}
+
+/// The `make_listed` begun ([`listed_begin`] said `true`) returns.
+pub(crate) fn listed_end(timed: bool) {
+    if !timed {
+        return;
+    }
+    let (way, began, found) = LISTED_NOW.get();
+    let ns = began.elapsed().as_nanos() as u64;
+    let found = if found == 0 { ns } else { found };
+    with_local(|l| {
+        let c = &mut l.listed[usize::from(way).min(listed::COUNT - 1)];
+        c[0] += 1;
+        c[1] += ns;
+        c[2] += found;
+    });
+}
+
+/// A thread's cache of views met another recording: `way` ([`listed`]),
+/// with `entries` held.
+pub(crate) fn listed_switch(way: u8, entries: usize) {
+    if !kinds_on() {
+        return;
+    }
+    with_local(|l| {
+        let c = &mut l.switches[usize::from(way).min(listed::SWITCHES - 1)];
+        c[0] += 1;
+        c[1] += entries as u64;
+    });
+}
+
+/// The line of [`LISTED`] and [`SWITCHES`], per frame.
+fn listed_line(frames: f64) {
+    let ways = LISTED.each_ref().map(|w| w.each_ref().map(|n| n.swap(0, Relaxed) as f64));
+    let switches = SWITCHES.each_ref().map(|w| w.each_ref().map(|n| n.swap(0, Relaxed) as f64));
+    let calls: f64 = ways.iter().map(|w| w[0]).sum();
+    if calls == 0.0 {
+        return;
+    }
+    let by: Vec<String> = listed::NAMES
+        .iter()
+        .zip(&ways)
+        .map(|(name, w)| {
+            format!(
+                "{name}: {:.0} calls {:.2} ms ({:.0} ns each, {:.0} until found)",
+                w[0] / frames,
+                w[1] / 1e6 / frames,
+                w[1] / w[0].max(1.0),
+                w[2] / w[0].max(1.0)
+            )
+        })
+        .collect();
+    let sw: Vec<String> = listed::SWITCH_NAMES
+        .iter()
+        .zip(&switches)
+        .map(|(name, w)| format!("{name}: {:.0} ({:.0} entries held)", w[0] / frames, w[1] / w[0].max(1.0)))
+        .collect();
+    let now = [crate::shadow::buffers_changed(), crate::resource::texture_changes()];
+    let moved = [0, 1].map(|i| now[i].saturating_sub(CHANGES_SEEN[i].swap(now[i], Relaxed)) as f64 / frames);
+    tracing::info!(
+        "list views per frame (VICTORY_CALL_KINDS, all threads, make_listed): {:.0} calls {:.2} ms; {}; the cache meeting another recording: {}; buffers changed {:.1}, textures changed {:.1}",
+        calls / frames,
+        ways.iter().map(|w| w[1]).sum::<f64>() / 1e6 / frames,
+        by.join("; "),
+        sw.join("; "),
+        moved[0],
+        moved[1]
+    );
+}
+
 /// The lines of [`PARTS`], [`NAMED`] and [`SUBMITTED`], per frame.
 fn parts_lines(frames: f64) {
     let all: Vec<Vec<[f64; 2]>> =
@@ -1681,7 +1861,7 @@ fn parts_lines(frames: f64) {
         );
     }
     let sum = |i: usize| [0, 1].map(|j| all.iter().map(|k| k[i][j]).sum::<f64>());
-    let making: Vec<(usize, [f64; 2])> = (part::MK_SLOTS..=part::MK_OTHER).chain([part::TG_NEW]).map(|i| (i, sum(i))).collect();
+    let making: Vec<(usize, [f64; 2])> = (part::MK_SLOTS..=part::MK_OTHER).chain([part::MK_TITLE, part::TG_NEW]).map(|i| (i, sum(i))).collect();
     let made = sum(part::TG_NEW)[0];
     if made > 0.0 {
         let total: f64 = making.iter().map(|(_, p)| p[1]).sum::<f64>() / 1e6 / frames;
@@ -1708,6 +1888,7 @@ fn parts_lines(frames: f64) {
         ("binds", part::BIND_SETUP..=part::BIND_END),
         ("descriptor tables", part::TABLES_SETUP..=part::TABLES_GROUPS),
         ("fresh groups", part::TG_KEY..=part::TG_NEW),
+        ("walks", part::WK_LOOKUP..=part::WK_END),
     ] {
         let first = *range.start();
         if all.iter().all(|k| k[first][0] == 0.0) {
@@ -1962,6 +2143,7 @@ pub(crate) fn log(frames: f64) {
     );
     kinds_line(frames);
     parts_lines(frames);
+    listed_line(frames);
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
