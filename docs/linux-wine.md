@@ -5417,6 +5417,11 @@ Counting runs at the pool of the boat save, ray tracing on, all threads, per fra
 12,300 twins copied, 2,300 made. A raw or structured buffer view's making went from 439 to 388 ns, and its device
 part from 214 to 157 ns: about 0.7 ms a frame on all recording threads.
 
+Series pvs (3 rounds by turns, filmed, `VICTORY_TWIN_COPY=0` against on):
+- Pool: 39.8 -> 41.5 fps, higher in all three pairs (+1.9, +2.4, +1.0); p90 low 26.5 -> 30.4.
+- Café: 62.5 -> 62.0 (lower in two pairs of three). Interview: 88.4 -> 87.7.
+- Films alike at the café and the pool, no card line.
+
 Wine test `twins_of_raw_views_are_copied_from_the_view`: the copied twin has the bytes of a twin made, and a typed or
 off-16 structured view keeps its creation. It fails with `VICTORY_TWIN_COPY=0`.
 
