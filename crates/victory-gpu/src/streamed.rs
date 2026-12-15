@@ -635,6 +635,59 @@ pub(crate) fn count(what: What, at: usize, n: u64) {
     OWNED[window][owner(&handed, start)][what as usize].fetch_add(n, Relaxed);
 }
 
+/// The pager arena's window B copies (issue #148), by the readers that named
+/// their 64 KiB pages since their hand-out (a bit each,
+/// `crate::arena::READER_NAMES`; 0: none), 4 KiB piece by piece, in placed
+/// chunks (the whole piece) or not: bytes copied, and bytes found as they
+/// were at the last copy of the same piece (by a hash of the title's bytes).
+#[cfg(feature = "diagnostics")]
+static BY_READER: [[[AtomicU64; 2]; 2]; 32] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 2] }; 32];
+
+/// The hash of each piece's bytes at its last copy, for [`BY_READER`].
+#[cfg(feature = "diagnostics")]
+static HASHES: std::sync::Mutex<Option<std::collections::HashMap<(usize, u32), u64>>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "diagnostics")]
+fn hash(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for c in bytes.chunks(8) {
+        let mut w = [0u8; 8];
+        w[..c.len()].copy_from_slice(c);
+        h = (h ^ u64::from_le_bytes(w)).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+/// [`BY_READER`] for a copy of `[from, to)`, in window B at offset `start`.
+#[cfg(feature = "diagnostics")]
+fn by_reader(placed: &BTreeMap<usize, Chunk>, from: usize, to: usize, start: usize) {
+    let mut pieces = Vec::new();
+    let mut buf = vec![0u8; SMALL];
+    let mut at = from;
+    while at < to {
+        let next = ((at / SMALL + 1) * SMALL).min(to);
+        let n = next - at;
+        if let Some((bits, _, true)) = crate::arena::read_by(at) {
+            let off = start + (at - from);
+            let mut within = 0;
+            inside(placed, off, off + n, |_, _, k| within += k);
+            let h = crate::host::read_into(at as *const u8, &mut buf[..n]).then(|| hash(&buf[..n]));
+            pieces.push(((at, n as u32), h, bits, within < n));
+        }
+        at = next;
+    }
+    let mut map = HASHES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(Default::default);
+    for (key, h, bits, outside) in pieces {
+        let same = h.is_some_and(|h| map.insert(key, h) == Some(h));
+        let c = &BY_READER[usize::from(bits) & 31][usize::from(outside)];
+        c[0].fetch_add(u64::from(key.1), Relaxed);
+        if same {
+            c[1].fetch_add(u64::from(key.1), Relaxed);
+        }
+    }
+}
+
 /// A host copy took title memory `[from, to)`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn copied(from: usize, to: usize) {
@@ -643,6 +696,9 @@ pub(crate) fn copied(from: usize, to: usize) {
     }
     let Some((window, start)) = place(from) else { return };
     let placed = PLACED.read().unwrap_or_else(|e| e.into_inner());
+    if window == 1 {
+        by_reader(&placed, from, to, start);
+    }
     let (mut first, mut again) = (0u64, 0u64);
     inside(&placed, start, start + (to - from), |at, chunk, n| {
         let (size, n) = ((chunk.end - at) as u64, n as u64);
@@ -842,6 +898,36 @@ pub(crate) fn lines(frames: f64) {
                 of(What::TextureBytes, 1e6),
             );
         }
+    }
+    // The arena's window B copies by who named their pages (issue #148).
+    let mut parts = Vec::new();
+    let mut all = [0.0f64; 4];
+    for (bits, c) in BY_READER.iter().enumerate() {
+        let v: [f64; 4] = std::array::from_fn(|i| c[i / 2][i % 2].swap(0, Relaxed) as f64 / frames / 1e6);
+        if v.iter().all(|x| *x == 0.0) {
+            continue;
+        }
+        for (a, x) in all.iter_mut().zip(v) {
+            *a += x;
+        }
+        let who: Vec<&str> = crate::arena::READER_NAMES.iter().enumerate().filter(|(n, _)| bits >> n & 1 != 0).map(|(_, s)| *s).collect();
+        let who = if who.is_empty() { "nothing".to_string() } else { who.join(" + ") };
+        parts.push(format!(
+            "named by {who}: {:.2} MB in placed chunks ({:.2} MB as they were), {:.2} MB outside ({:.2} MB as they were)",
+            v[0], v[1], v[2], v[3]
+        ));
+    }
+    if !parts.is_empty() {
+        tracing::info!(
+            "pager arena copies over window B per frame (issue #148), 4 KiB pieces by the readers that named their pages since \
+             their hand-out: all {:.2} MB in placed chunks ({:.2} MB as they were at their last copy), {:.2} MB outside ({:.2} \
+             MB as they were); {}",
+            all[0],
+            all[1],
+            all[2],
+            all[3],
+            parts.join("; ")
+        );
     }
 }
 

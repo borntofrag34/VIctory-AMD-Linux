@@ -56,56 +56,84 @@ pub enum Holds {
 /// to hold a GPU chunk is told mapped anew at its hand-out (`victory_hle`'s
 /// `pager_arena` `tell`), which takes what copies kept there with it.
 pub(crate) fn gpu_only() -> bool {
-    // (Off in unit tests unless one asks for it on its thread.)
+    level() >= 1
+}
+
+/// Whether, with [`gpu_only`], the guards also leave alone the arena's pages
+/// that hold a GPU chunk which nothing read for the card named since its
+/// hand-out (`VICTORY_ARENA_NAMED_ONLY=1`, off; A/B-able by that name). The
+/// construction is the same: every reader names its range before it asks
+/// (a refresh a list named, the heap pass's views, a texture, a page taken
+/// for the card), and a page named goes back under the guards until its next
+/// hand-out or release. What it leaves out: the span copies' pages between
+/// the views and ranges the readers named, and the title's writes into
+/// chunks handed out before anything reads them.
+pub(crate) fn named_only() -> bool {
+    level() >= 2
+}
+
+/// How much the guards leave alone: 0 nothing, 1 [`gpu_only`], 2 also
+/// [`named_only`].
+#[inline]
+fn level() -> u8 {
+    // (Nothing in unit tests unless one asks for it on its thread.)
     #[cfg(test)]
     {
-        GPU_ONLY_IN_TEST.get()
+        LEVEL_IN_TEST.get()
     }
     #[cfg(not(test))]
     {
-        let on = crate::toggled!("VICTORY_ARENA_GPU_ONLY");
+        let level = if crate::toggled!("VICTORY_ARENA_GPU_ONLY") {
+            1 + u8::from(crate::titlewrite::asked_for!("VICTORY_ARENA_NAMED_ONLY"))
+        } else {
+            0
+        };
         #[cfg(feature = "diagnostics")]
-        seen(on);
-        on
+        seen(level);
+        level
     }
 }
 
-/// While `VICTORY_AB` turns [`gpu_only`] (diagnostics builds): 1 when it was
-/// last seen on, 2 while a thread that saw it off clears what that left
-/// behind, 0 when nothing is.
+/// While `VICTORY_AB` turns [`gpu_only`] or [`named_only`] (diagnostics
+/// builds): the [`level`] last seen, or [`CLEARING`] while a thread that saw
+/// it lower clears what the higher one left behind.
 #[cfg(feature = "diagnostics")]
 static SEEN: AtomicU8 = AtomicU8::new(0);
 
-/// [`gpu_only`] was seen `on`. The pages left alone while it was on were
-/// published without a guard (`watch`'s `publish_unread`), and with it off
-/// nothing names them any more ([`named`]): so the first thread to see it
-/// off takes every arena page's bits away, in both windows, before it goes
-/// on, and the others wait for that. Every reader names its range before it
-/// asks, so no asking with the switch off finds a page still known by its
-/// bits (a publisher that saw it on looks again after setting a bit).
+#[cfg(feature = "diagnostics")]
+const CLEARING: u8 = 3;
+
+/// [`level`] was seen at `level`. The pages left alone at a higher level were
+/// published without a guard (`watch`'s `publish_unread`), and at a lower
+/// one nothing names them as it did ([`named`]): so the first thread to see
+/// it lower takes every arena page's bits away, in both windows, before it
+/// goes on, and the others wait for that. Every reader names its range
+/// before it asks, so no asking at the lower level finds a page still known
+/// by its bits (a publisher looks again after setting a bit). Seen higher,
+/// nothing is to be done: a page that is left alone from now on was read
+/// under the guards, and the next reader names it before it asks.
 #[cfg(feature = "diagnostics")]
 #[inline]
-fn seen(on: bool) {
+fn seen(level: u8) {
     let was = SEEN.load(Relaxed);
-    if on {
-        if was == 0 {
-            let _ = SEEN.compare_exchange(0, 1, SeqCst, Relaxed);
-        }
-    } else if was != 0 {
-        turned_off();
+    if level > was && was != CLEARING {
+        let _ = SEEN.compare_exchange(was, level, SeqCst, Relaxed);
+    } else if level < was {
+        lowered(level);
     }
 }
 
 #[cfg(feature = "diagnostics")]
 #[cold]
-fn turned_off() {
-    if SEEN.compare_exchange(1, 2, SeqCst, Relaxed).is_ok() {
+fn lowered(level: u8) {
+    let was = SEEN.load(SeqCst);
+    if was != CLEARING && was > level && SEEN.compare_exchange(was, CLEARING, SeqCst, Relaxed).is_ok() {
         if let Some(ar) = ARENA.get() {
             crate::watch::arena_asked_again(ar.a, ar.b, ar.len);
         }
-        SEEN.store(0, SeqCst);
+        SEEN.store(level, SeqCst);
     } else {
-        while SEEN.load(SeqCst) == 2 {
+        while SEEN.load(SeqCst) == CLEARING {
             std::thread::yield_now();
         }
     }
@@ -113,20 +141,21 @@ fn turned_off() {
 
 #[cfg(test)]
 thread_local! {
-    /// [`gpu_only`], for what this thread does.
-    static GPU_ONLY_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`level`], for what this thread does.
+    static LEVEL_IN_TEST: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether the 64 KiB block at `at` is an arena page the guards may leave
-/// alone: it holds a CPU chunk or nothing (in either window), and nothing
-/// read for the card named it since its last hand-out or release.
+/// alone: it holds a CPU chunk or nothing (in either window), or with
+/// [`named_only`] a GPU chunk too, and nothing read for the card named it
+/// since its last hand-out or release.
 #[inline]
 pub(crate) fn unread(at: usize) -> bool {
     let Some((ar, page, _)) = page_of(at) else { return false };
     // (In this order with [`named`]: a publisher that sets a page's bit
     // looks here after, a namer clears the bit after naming the page.)
     let v = ar.pages[page].load(SeqCst);
-    v & NAMED == 0 && v & !NAMED != Holds::Gpu as u8
+    v & NAMED == 0 && (v & !NAMED != Holds::Gpu as u8 || named_only())
 }
 
 /// What reads title memory for the card, for [`named`]'s counts.
@@ -167,7 +196,8 @@ pub(crate) fn named(at: usize, len: usize, who: Reader) {
     if len == 0 {
         return;
     }
-    let mark = gpu_only();
+    let level = level();
+    let (mark, gpu_too) = (level >= 1, level >= 2);
     if !mark && !cfg!(feature = "diagnostics") {
         return;
     }
@@ -183,10 +213,27 @@ pub(crate) fn named(at: usize, len: usize, who: Reader) {
     let end = off.saturating_add(len).min(ar.len);
     let mut touched = false;
     let mut anew = 0u64;
+    #[cfg(feature = "diagnostics")]
+    let mut gpu_anew = 0u64;
+    #[cfg(feature = "diagnostics")]
+    let by = crate::streamed::on();
     for page in off / PAGE..end.div_ceil(PAGE) {
         let slot = &ar.pages[page];
         let v = slot.load(Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if by {
+            ar.read_by[page].fetch_or(1 << who as u8, Relaxed);
+        }
         if v & !NAMED == Holds::Gpu as u8 {
+            // With [`named_only`] a GPU chunk's page is named too (and not
+            // counted below, which is for the pages no GPU chunk holds).
+            if gpu_too && v & NAMED == 0 && slot.fetch_or(NAMED, SeqCst) & NAMED == 0 {
+                #[cfg(feature = "diagnostics")]
+                {
+                    gpu_anew += 1;
+                }
+                crate::watch::arena_page_asked_again(ar.a + page * PAGE, ar.b + page * PAGE);
+            }
             continue;
         }
         touched = true;
@@ -197,6 +244,10 @@ pub(crate) fn named(at: usize, len: usize, who: Reader) {
             // asking goes to the guards, which tell it written.
             crate::watch::arena_page_asked_again(ar.a + page * PAGE, ar.b + page * PAGE);
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    if gpu_anew != 0 {
+        GPU_NAMED_ANEW[who as usize].fetch_add(gpu_anew, Relaxed);
     }
     #[cfg(feature = "diagnostics")]
     if touched {
@@ -229,6 +280,11 @@ pub(crate) fn named(at: usize, len: usize, who: Reader) {
 #[cfg(feature = "diagnostics")]
 static NAMED_COUNT: [[std::sync::atomic::AtomicU64; 3]; READERS] =
     [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; READERS];
+
+/// Diagnostics, since the last line: for each [`Reader`], the pages holding
+/// a GPU chunk it named anew ([`named_only`]).
+#[cfg(feature = "diagnostics")]
+static GPU_NAMED_ANEW: [std::sync::atomic::AtomicU64; READERS] = [const { std::sync::atomic::AtomicU64::new(0) }; READERS];
 
 /// The first case of each reader was said.
 #[cfg(feature = "diagnostics")]
@@ -274,6 +330,7 @@ pub(crate) fn line(frames: f64) {
     let c: [[f64; 3]; READERS] =
         std::array::from_fn(|r| std::array::from_fn(|i| NAMED_COUNT[r][i].swap(0, Relaxed) as f64 / frames.max(1.0)));
     let left = LEFT_LINE.swap(0, Relaxed) as f64 / frames.max(1.0);
+    let g: [f64; READERS] = std::array::from_fn(|r| GPU_NAMED_ANEW[r].swap(0, Relaxed) as f64 / frames.max(1.0));
     let part = |r: Reader| {
         let c = c[r as usize];
         format!("{:.1} ({:.2} MB, {:.1} pages named anew)", c[0], c[1] / 1e6, c[2])
@@ -281,13 +338,20 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "pager arena per frame (issue #148, VICTORY_ARENA_GPU_ONLY is {}): read for the card in pages holding no GPU \
          chunk: refreshes named {}, refreshes found beside {}, textures {}, pages taken for the card {}, the heap's \
-         buffer views (their own ranges) {}; blocks the guards left as they were {left:.1}",
+         buffer views (their own ranges) {}; blocks the guards left as they were {left:.1}; pages holding a GPU chunk \
+         named anew (VICTORY_ARENA_NAMED_ONLY is {}): by refreshes named {:.1}, textures {:.1}, pages taken for the card \
+         {:.1}, the heap's buffer views {:.1}",
         if gpu_only() { "on" } else { "off" },
         part(Reader::Refresh),
         part(Reader::Coming),
         part(Reader::Texture),
         part(Reader::CardPage),
         part(Reader::HeapView),
+        if named_only() { "on" } else { "off" },
+        g[Reader::Refresh as usize],
+        g[Reader::Texture as usize],
+        g[Reader::CardPage as usize],
+        g[Reader::HeapView as usize],
     );
 }
 
@@ -296,6 +360,11 @@ struct Arena {
     b: usize,
     len: usize,
     pages: Box<[AtomicU8]>,
+    /// Diagnostics (the count of the streamed chunks): per page, a bit per
+    /// [`Reader`] that named it since its last hand-out or release, GPU
+    /// chunks' pages too ([`read_by`]).
+    #[cfg(feature = "diagnostics")]
+    read_by: Box<[AtomicU8]>,
 }
 
 static ARENA: OnceLock<Arena> = OnceLock::new();
@@ -304,7 +373,14 @@ static ARENA: OnceLock<Arena> = OnceLock::new();
 /// nothing handed out yet.
 pub fn arena_opened(a: usize, b: usize, len: usize) {
     let pages = (0..len / PAGE).map(|_| AtomicU8::new(Holds::Nothing as u8)).collect();
-    let _ = ARENA.set(Arena { a, b, len, pages });
+    let _ = ARENA.set(Arena {
+        a,
+        b,
+        len,
+        pages,
+        #[cfg(feature = "diagnostics")]
+        read_by: (0..len / PAGE).map(|_| AtomicU8::new(0)).collect(),
+    });
 }
 
 /// The arena pages over `[at, at + len)` (window A addresses) hold `what`
@@ -316,6 +392,8 @@ pub fn arena_holds(at: usize, len: usize, what: Holds) {
     let end = off.saturating_add(len).min(ar.len);
     for page in off / PAGE..end.div_ceil(PAGE) {
         ar.pages[page].store(what as u8, SeqCst);
+        #[cfg(feature = "diagnostics")]
+        ar.read_by[page].store(0, Relaxed);
         crate::watch::arena_page_asked_again(ar.a + page * PAGE, ar.b + page * PAGE);
     }
 }
@@ -346,6 +424,27 @@ pub(crate) fn kind(at: usize) -> Option<(Holds, bool)> {
     Some((what, in_b))
 }
 
+/// Diagnostics: for the arena page of `at` (either window), the readers
+/// that named it since its last hand-out or release (a bit per [`Reader`],
+/// counted with `VICTORY_STREAMED_COUNT` only), what it holds, and whether
+/// `at` is window B's; `None` outside the arena.
+#[cfg(feature = "diagnostics")]
+#[inline]
+pub(crate) fn read_by(at: usize) -> Option<(u8, Holds, bool)> {
+    let (ar, page, in_b) = page_of(at)?;
+    let what = match ar.pages[page].load(Relaxed) & !NAMED {
+        1 => Holds::Gpu,
+        2 => Holds::Cpu,
+        _ => Holds::Nothing,
+    };
+    Some((ar.read_by[page].load(Relaxed), what, in_b))
+}
+
+/// The names of the [`Reader`]s, by their bit.
+#[cfg(feature = "diagnostics")]
+pub(crate) const READER_NAMES: [&str; READERS] =
+    ["list refreshes", "spans found beside", "textures", "pages taken for the card", "the heap's buffer views"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,7 +465,7 @@ mod tests {
         // Switch off: counted, not named.
         named(0x40_0000_0000 + 2 * PAGE, 10, Reader::Refresh);
         assert!(unread(0x40_0000_0000 + 2 * PAGE));
-        GPU_ONLY_IN_TEST.set(true);
+        LEVEL_IN_TEST.set(1);
         // A range read for the card over the CPU chunk's second page, a free
         // page and the GPU chunk: those two pages are guarded from now on, in
         // both windows; the CPU chunk's first page is not.
@@ -380,5 +479,25 @@ mod tests {
         assert_eq!(kind(0x10_0000_0000 + 3 * PAGE), Some((Holds::Nothing, false)));
         assert!(unread(0x10_0000_0000 + 3 * PAGE));
         assert!(!unread(0x10_0000_0000 + 4 * PAGE));
+        // With `VICTORY_ARENA_NAMED_ONLY` a GPU chunk's page nothing named
+        // since its hand-out is left alone too, until a reader names it.
+        arena_holds(0x10_0000_0000 + 7 * PAGE, PAGE, Holds::Gpu);
+        assert!(!unread(0x40_0000_0000 + 7 * PAGE));
+        LEVEL_IN_TEST.set(2);
+        assert!(unread(0x40_0000_0000 + 7 * PAGE));
+        // (Page 5 was read with the level at 1, which names no GPU chunk's
+        // page: left alone too, until its next reader names it.)
+        assert!(unread(0x10_0000_0000 + 5 * PAGE));
+        named(0x40_0000_0000 + 7 * PAGE + 64, 64, Reader::HeapView);
+        assert!(!unread(0x10_0000_0000 + 7 * PAGE));
+        assert!(unread(0x10_0000_0000 + 5 * PAGE));
+        named(0x10_0000_0000 + 5 * PAGE, 1, Reader::Texture);
+        assert!(!unread(0x40_0000_0000 + 5 * PAGE));
+        assert_eq!(kind(0x40_0000_0000 + 7 * PAGE), Some((Holds::Gpu, true)));
+        arena_holds(0x10_0000_0000 + 7 * PAGE, PAGE, Holds::Gpu);
+        assert!(unread(0x40_0000_0000 + 7 * PAGE));
+        LEVEL_IN_TEST.set(1);
+        assert!(!unread(0x40_0000_0000 + 7 * PAGE));
+        LEVEL_IN_TEST.set(0);
     }
 }
