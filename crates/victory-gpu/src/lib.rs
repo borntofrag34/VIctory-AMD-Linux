@@ -71,6 +71,7 @@ pub mod frame;
 mod framegen;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
+mod hairtables;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
