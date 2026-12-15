@@ -303,6 +303,8 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   on the compute programs (`VICTORY_INDEX_TABLES=compute`, off until validated; issue #148).
   From larp 86f734ef4f's `crates/larp-gpu/src/host.rs` (`scratch_buffer`, `card_mapped_buffer`): lists'
   scratch chunks in the card's memory the CPU maps where offered (`VICTORY_SCRATCH_IN_CARD=1`, off; issue #148).
+  From larp 86f734ef4f's `crates/larp-shader/src/emit/bitcode/opt.rs` (`FIXED`): a read of the lists of view
+  slots as one value past stores and below its block, narrowed to `t252` (`VICTORY_LISTS_FIXED`; issue #148).
   From larp's `apps/larp/src/subrender.rs`, `crates/larp-game/src/subrender.rs`
   and `subrender_table.rs`, and its loader's `relocate.rs`, `replay.rs`, `after.rs` and
   `detour.rs` (86f734ef4f): more recording threads than the title's five, its 52 arrays by
