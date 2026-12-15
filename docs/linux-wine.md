@@ -5385,3 +5385,21 @@ after. Pool of the boat save, ray tracing on, per frame on all threads (runs ptd
 Series ptd (3 rounds by turns, filmed): pool 42.3 -> 42.1 fps, p90 low 31.8 -> 31.7. Café 62.9 -> 63.2, interview
 87.5 -> 87.7. Films alike, no card line. The walks run on the recording threads, which the chain does not always wait
 for at the pool, so the time saved there did not show as fps in this series.
+
+#### A table's descriptor copies handed over as they came (`VICTORY_FLAT_COPIES`, on)
+
+A table made anew batches its descriptor copies (views from the list's cache, null descriptors) and hands them to one
+`CopyDescriptors` call when its entries are done. The copies used to be joined into ranges first, on both sides. The
+sources are scattered, so the driver copied them one at a time anyway, and finding the ranges cost more than the copy.
+With `VICTORY_FLAT_COPIES` (on; `0`: as before) the batch keeps its copies as two lists of handles and passes them with
+no range sizes, which D3D12 reads as one descriptor a range: the same pairs in the same order.
+
+Finer parts of a table's making under `VICTORY_CALL_KINDS=1` (line "tables made anew by finer part"). Pool of the boat
+save, ray tracing on, per frame on all threads (runs ptg1 with `=0`, ptg2 on):
+- the end of a table's batch 397 -> 335 ns a table (5.24 -> 4.64 ms a frame);
+- `CopyDescriptors` itself 7 ns a descriptor either way (about 10.5 descriptors a table).
+
+Series pth (3 rounds by turns, filmed): pool 42.8 -> 43.0 fps, p90 low 31.9 -> 32.2. Café 64.0 -> 63.3 (lower in each
+of the three pairs), interview 89.3 -> 89.4. Films alike, no card line. The time saved is about 0.6 ms a frame on all
+recording threads, too little to show as fps; the café's 0.6 fps is not explained by the change (the same copies, in
+the same order, and the copy itself costs the same either way).
