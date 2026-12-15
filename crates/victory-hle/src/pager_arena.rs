@@ -467,6 +467,7 @@ impl State {
     /// A block nothing holds any more goes back to the free ones, unless a
     /// storage read still writes it: then it rests.
     fn give(&mut self, page: u32, order: usize) {
+        victory_gpu::arena_holds(self.address(page), PAGE << order, victory_gpu::ArenaHolds::Nothing);
         if self.written(page, order) {
             self.resting.push((page, order));
             add(Count::Rested, 1);
@@ -497,6 +498,11 @@ impl State {
         self.settle();
         let page = self.buddy.take(order)?;
         self.blocks.insert(page, Block { order: order as u8, kind });
+        victory_gpu::arena_holds(
+            self.address(page),
+            PAGE << order,
+            if kind == Kind::Gpu { victory_gpu::ArenaHolds::Gpu } else { victory_gpu::ArenaHolds::Cpu },
+        );
         self.shown(page, shown, kind == Kind::Gpu);
         Some(self.address(page))
     }
@@ -577,6 +583,11 @@ impl State {
         let page = self.buddy.take(0)?;
         t.set_used(t.used().saturating_add(PAGE as u64));
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
+        victory_gpu::arena_holds(
+            self.address(page),
+            PAGE,
+            if gpu { victory_gpu::ArenaHolds::Gpu } else { victory_gpu::ArenaHolds::Cpu },
+        );
         // The title's small pages are mapped in both windows.
         self.shown(page, 1, true);
         add(Count::SmallPages, 1);
@@ -1072,6 +1083,8 @@ fn open() {
         return;
     };
     let ar = Arena { a: got, b: gb, len, handle, offset };
+    // What each page holds, for the GPU side (issue #148).
+    victory_gpu::arena_opened(got, gb, len);
     *state() = Some(State::new(ar));
     let _ = ARENA.set(ar);
     tracing::info!(
@@ -1114,7 +1127,7 @@ fn say_counts() {
             "pager arena (since the start): {} maps handed out ({} blocks, {} small chunks, {} small pages made), {} chunks \
              given back ({} small pages emptied, {} rested for a read, {} trims); {} refused for the budget; {} maps the title's \
              way for want of room, {} released the title's way; {} broken invariants; live now {blocks} blocks, {small} small \
-             pages, {resting} resting; used {} MB of {} MB",
+             pages, {resting} resting; used {} MB of {} MB; {} blocks the guards left as they were (VICTORY_ARENA_GPU_ONLY)",
             c(Count::Maps),
             c(Count::Blocks),
             c(Count::Slots),
@@ -1128,7 +1141,8 @@ fn say_counts() {
             c(Count::TitleFreed),
             c(Count::Breaches),
             read(USED) >> 20,
-            read(BUDGET) >> 20
+            read(BUDGET) >> 20,
+            victory_gpu::arena_left_out()
         );
     }
 }

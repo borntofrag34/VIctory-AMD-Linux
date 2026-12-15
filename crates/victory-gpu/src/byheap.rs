@@ -108,6 +108,11 @@ pub(crate) const WHATS: usize = 19;
 #[cfg(feature = "diagnostics")]
 static COUNT: [[AtomicU64; WHATS]; SLOTS] = [const { [const { AtomicU64::new(0) }; WHATS] }; SLOTS];
 
+/// The same for the pager arena's pages (`crate::arena`), told apart from the
+/// windows around them: by window (A, B) and by what the page holds.
+#[cfg(feature = "diagnostics")]
+static ARENA_COUNT: [[[AtomicU64; WHATS]; 3]; 2] = [const { [const { [const { AtomicU64::new(0) }; WHATS] }; 3] }; 2];
+
 /// `VICTORY_BY_RESERVATION`: `1` counts and writes the lines (as does the
 /// count of the streamed chunks, which is these counts for the physical
 /// pages' two windows told apart further).
@@ -131,7 +136,12 @@ pub(crate) fn count(what: What, at: usize, n: u64) {
     if !on() {
         return;
     }
-    COUNT[slot(at)][what as usize].fetch_add(n, Relaxed);
+    // The pager arena's pages apart, by window and by what they hold
+    // (issue #148).
+    match crate::arena::kind(at) {
+        Some((holds, in_b)) => ARENA_COUNT[usize::from(in_b)][holds as usize][what as usize].fetch_add(n, Relaxed),
+        None => COUNT[slot(at)][what as usize].fetch_add(n, Relaxed),
+    };
     #[cfg(windows)]
     crate::streamed::count(what, at, n);
 }
@@ -151,7 +161,6 @@ pub(crate) fn lines(frames: f64) {
         if c.iter().all(|&v| v == 0.0) {
             continue;
         }
-        let of = |w: What| c[w as usize];
         let (start, end) = (AT[i][0].load(Relaxed), AT[i][1].load(Relaxed));
         let (flags, word) = (ASKED[i][0].load(Relaxed), ASKED[i][1].load(Relaxed));
         let what = if i == 0 {
@@ -164,32 +173,53 @@ pub(crate) fn lines(frames: f64) {
                 word as u32
             )
         };
-        tracing::info!(
-            "by reservation per frame (issue #138), {what}: refreshes named {:.0} ({:.0} MB); spans brought up to date {:.0} \
-             ({:.1} MB looked at, {:.2} MB copied, {:.2} ms on all threads); questions to the write watch {:.0}, {:.0} of them \
-             the guards'; kernel askings {:.0} ({:.0} MB walked, {:.2} ms, {:.0} pages of 4 KiB written); guards: {:.0} blocks' \
-             protection changed {:.2} ms, {:.0} write faults {:.2} ms; textures: {:.0} refreshes {:.2} ms, {:.1} MB read",
-            of(What::Steps),
-            of(What::StepBytes) / 1e6,
-            of(What::Spans),
-            of(What::SpanBytes) / 1e6,
-            of(What::Copied) / 1e6,
-            of(What::SpanNs) / 1e6,
-            of(What::Questions),
-            of(What::Guarded),
-            of(What::Askings),
-            of(What::AskedKib) / 1024.0,
-            of(What::AskingNs) / 1e6,
-            of(What::Written),
-            of(What::Protected),
-            of(What::ProtectNs) / 1e6,
-            of(What::Faults),
-            of(What::FaultNs) / 1e6,
-            of(What::Textures),
-            of(What::TextureNs) / 1e6,
-            of(What::TextureBytes) / 1e6,
-        );
+        line(&what, &c);
     }
+    for (window, by) in ARENA_COUNT.iter().enumerate() {
+        for (holds, counts) in by.iter().enumerate() {
+            let c: [f64; WHATS] = std::array::from_fn(|w| counts[w].swap(0, Relaxed) as f64 / frames.max(1.0));
+            if c.iter().all(|&v| v == 0.0) {
+                continue;
+            }
+            let what = format!(
+                "the pager arena in window {}, {} (0x0+0 MB, flags 0x0, protection 0x0)",
+                ["A", "B"][window],
+                ["pages holding nothing", "GPU chunks' pages", "CPU chunks' pages"][holds]
+            );
+            line(&what, &c);
+        }
+    }
+}
+
+/// One reservation's line, of the counts `c` a frame.
+#[cfg(feature = "diagnostics")]
+fn line(what: &str, c: &[f64; WHATS]) {
+    let of = |w: What| c[w as usize];
+    tracing::info!(
+        "by reservation per frame (issue #138), {what}: refreshes named {:.0} ({:.0} MB); spans brought up to date {:.0} \
+         ({:.1} MB looked at, {:.2} MB copied, {:.2} ms on all threads); questions to the write watch {:.0}, {:.0} of them \
+         the guards'; kernel askings {:.0} ({:.0} MB walked, {:.2} ms, {:.0} pages of 4 KiB written); guards: {:.0} blocks' \
+         protection changed {:.2} ms, {:.0} write faults {:.2} ms; textures: {:.0} refreshes {:.2} ms, {:.1} MB read",
+        of(What::Steps),
+        of(What::StepBytes) / 1e6,
+        of(What::Spans),
+        of(What::SpanBytes) / 1e6,
+        of(What::Copied) / 1e6,
+        of(What::SpanNs) / 1e6,
+        of(What::Questions),
+        of(What::Guarded),
+        of(What::Askings),
+        of(What::AskedKib) / 1024.0,
+        of(What::AskingNs) / 1e6,
+        of(What::Written),
+        of(What::Protected),
+        of(What::ProtectNs) / 1e6,
+        of(What::Faults),
+        of(What::FaultNs) / 1e6,
+        of(What::Textures),
+        of(What::TextureNs) / 1e6,
+        of(What::TextureBytes) / 1e6,
+    );
 }
 
 #[cfg(all(test, feature = "diagnostics"))]
