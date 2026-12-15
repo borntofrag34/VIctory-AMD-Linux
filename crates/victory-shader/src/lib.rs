@@ -86,7 +86,11 @@ pub mod structure;
 /// words, `emit::SLOT_TABLES`, with `VICTORY_INDEX_TABLES=compute`, issue #148;
 /// off, the translations are the same as 0x4c00_0016's: 0 of 25,694 came out
 /// different; on, 2,663 do; 195 refused either way.)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_0017;
+/// (0x4c00_0018: a read of the lists is one value past stores and below its
+/// block, `bitcode::opt::FIXED`, `VICTORY_LISTS_FIXED`, on, keyed when off;
+/// counted on 0x4c00_0017: off 0 of 25,694 came out different, on 2,372 do;
+/// 195 refused either way.)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_0018;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

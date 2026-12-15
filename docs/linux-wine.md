@@ -5412,3 +5412,14 @@ and in upload memory otherwise. No code of ours reads them back on the CPU (a re
 bytes at a time): every user writes them, and the card reads them. The card marks of the list form (`pic1-off` /
 `pic1-on`) showed its loss as card time spread over the compute programs, about 1 ms a frame, which looks like one
 trip over the bus a dispatch for its words.
+
+### Reads of the lists as one value (VICTORY_LISTS_FIXED, on with VICTORY_INDEX_TABLES; issue #148, 2026-12-15)
+
+The lowering reads a table's word from `t252` at each use of the table, and the clean-up (`bitcode::opt`) joined two
+reads of one place only within a block with no store, atomic or barrier between them. A compute program that writes
+or waits between two uses of a table read its word again, and made the handle again from it. With the list form the
+clean-up now takes a read of the lists as a value without an effect (`bitcode::opt::FIXED`, after larp 86f734ef4f's
+`FIXED`, narrowed to `t252`): the host writes the lists before the program runs and nothing changes them while it
+does, so a read of the same place in a block above gives it. `VICTORY_LISTS_FIXED=0` reads them each time as before
+(in the shader cache's key when off). Counted at 0x4c00_0017: with the list form on, 2,372 of the 2,663 programs that
+read lists change; off, none.

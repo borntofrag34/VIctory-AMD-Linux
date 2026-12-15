@@ -190,6 +190,10 @@ fn build() -> [u8; 32] {
         // off): only when on, so the default's translations keep their key.
         if victory_shader::emit::index_tables() && !index_tables_unkeyed() {
             bytes.extend_from_slice(b"VICTORY_INDEX_TABLES=compute\0");
+            // Their reads of the lists as one value (on): only when off.
+            if !victory_shader::emit::lists_fixed() {
+                bytes.extend_from_slice(b"VICTORY_LISTS_FIXED=0\0");
+            }
         }
         // One latch a loop where lanes are read (`VICTORY_SINGLE_LATCH`, on
         // under Wine). Only when on, likewise: Windows keeps its key.

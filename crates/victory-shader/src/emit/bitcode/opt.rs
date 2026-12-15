@@ -26,6 +26,14 @@
 //!   with an effect stands between them (another thread's unsynchronised
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
+//! - [`FIXED`]: with [`REUSE`], a read of the host's lists of view slots
+//!   (`t<SLOT_TABLES>`, `VICTORY_INDEX_TABLES`) is a value without an
+//!   effect: the host writes the lists before the program runs and nothing
+//!   changes them while it does, so a read of the same place in a block
+//!   above, past stores, atomics and barriers, gives it. The handle made from
+//!   the slot read is then one value too. After larp 86f734ef4f's `FIXED`,
+//!   narrowed to the lists; added to the passes of a program that reads its
+//!   tables through lists (`VICTORY_LISTS_FIXED`, `emit::lists_fixed`).
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -60,6 +68,10 @@ pub const FIRST: u32 = 32;
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
+/// Reads of the host's lists of view slots reused as values (with [`REUSE`]).
+/// Not one `VICTORY_SHADER_OPT` names: the translation of a program that
+/// reads its tables through lists adds it (`emit::lists_fixed`).
+pub const FIXED: u32 = 128;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
@@ -237,7 +249,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -731,6 +743,32 @@ impl Module {
         }
     }
 
+    /// [`FIXED`]: whether `i` is a raw read of `t<SLOT_TABLES>` in the root
+    /// views' space, the host's lists of view slots
+    /// (`emit::Shader::root_srv_handle`: a binding's handle, annotated).
+    fn reads_lists(&self, i: u32) -> bool {
+        let call = |v: V, name: &str| -> Option<&[V]> {
+            let V::Inst(i) = v else { return None };
+            let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+            let called = &self.funcs[*f as usize].name;
+            called.strip_prefix("dx.op.")?.starts_with(name).then_some(args.as_slice())
+        };
+        let lists = || -> Option<bool> {
+            let read = call(V::Inst(i), "rawBufferLoad")?;
+            let annotated = call(*read.get(1)?, "annotateHandle")?;
+            let made = call(*annotated.get(1)?, "createHandleFromBinding")?;
+            let V::Const(bind) = *made.get(1)? else { return None };
+            let Const::Aggregate(fields) = &self.consts[bind as usize].1 else { return None };
+            let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+                Const::Int(x) => Some(x),
+                _ => None,
+            };
+            let (slot, space) = (i64::from(crate::emit::SLOT_TABLES), i64::from(crate::emit::ROOT_CBV_SPACE));
+            Some(field(0)? == slot && field(1)? == slot && field(2)? == space && field(3)? == 0)
+        };
+        lists().unwrap_or(false)
+    }
+
     fn key(&self, i: u32) -> Option<Key> {
         let inst = &self.insts[i as usize];
         Some(match &inst.op {
@@ -902,7 +940,10 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i);
+                let mut class = self.class(&effects, i);
+                if passes & FIXED != 0 && class == Effect::Reads && self.reads_lists(i) {
+                    class = Effect::Pure;
+                }
                 if passes & REUSE != 0
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)
@@ -1717,6 +1758,62 @@ mod tests {
         // crashes AMD's DXIL compiler on multi-block heap-handle shaders).
         assert_eq!(stores(&m, then)[0], [below, below]);
         assert_ne!(below, first);
+        m.write();
+    }
+
+    /// A module whose entry and the block below it read the lists
+    /// (`t<SLOT_TABLES>`) and another root view at the same place, before
+    /// and after a store; the reads in store order.
+    fn lists_read_around_stores() -> (Module, usize, usize, [V; 6]) {
+        let Diamond {
+            k: Kit { mut m, b, writes, .. },
+            then,
+            ..
+        } = diamond();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let make_ty = m.func_ty(i32t, vec![i32t, bind_ty, i32t]);
+        let make = m.function("dx.op.createHandleFromBinding", make_ty, Some(Attr::ReadNone), false);
+        let ann_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let raw_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let raw = m.function("dx.op.rawBufferLoad.i32", raw_ty, Some(Attr::ReadOnly), false);
+        let handle = |m: &mut Module, slot: u8| {
+            let s = m.i32(u32::from(slot));
+            let space = m.i32(crate::emit::ROOT_CBV_SPACE);
+            let class = m.i8(0);
+            let bind = m.aggregate(bind_ty, &[s, s, space, class]);
+            let op = m.i32(217);
+            let h = m.call(b, make, vec![op, bind, s]);
+            let op = m.i32(216);
+            m.call(b, ann, vec![op, h])
+        };
+        let lists = handle(&mut m, crate::emit::SLOT_TABLES);
+        let other = handle(&mut m, crate::emit::SLOT_TABLES - 1);
+        let (op, at) = (m.i32(139), m.i32(8));
+        let mut reads = Vec::new();
+        for block in [b, b, then] {
+            let word = m.call(block, raw, vec![op, lists, at]);
+            let elsewhere = m.call(block, raw, vec![op, other, at]);
+            m.call(block, writes, vec![word, elsewhere]);
+            reads.extend([word, elsewhere]);
+        }
+        (m, b, then, reads.try_into().unwrap())
+    }
+
+    #[test]
+    fn a_read_of_the_lists_is_reused_past_stores_and_below_its_block_only_with_fixed() {
+        let (mut m, b, then, [word, elsewhere, _, elsewhere_again, _, elsewhere_below]) = lists_read_around_stores();
+        m.optimise(DEAD | REUSE | LOADS | FIXED);
+        assert_eq!(stores(&m, b), [vec![word, elsewhere], vec![word, elsewhere_again]]);
+        assert_eq!(stores(&m, then), [vec![word, elsewhere_below]]);
+        m.write();
+        // Without FIXED, as before: a read each, past the store.
+        let (mut m, b, then, [word, elsewhere, again, elsewhere_again, below, elsewhere_below]) = lists_read_around_stores();
+        m.optimise(DEAD | REUSE | LOADS);
+        assert_eq!(stores(&m, b), [vec![word, elsewhere], vec![again, elsewhere_again]]);
+        assert_eq!(stores(&m, then), [vec![below, elsewhere_below]]);
         m.write();
     }
 

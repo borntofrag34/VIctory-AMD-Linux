@@ -307,6 +307,17 @@ pub(crate) fn index_lists() -> bool {
     INDEX_LISTS.with(std::cell::Cell::get)
 }
 
+/// Whether a program that reads its tables through lists ([`index_lists`])
+/// has its reads of them taken as one value past stores and below their
+/// block (`bitcode::opt::FIXED`, after larp 86f734ef4f): on;
+/// `VICTORY_LISTS_FIXED=0`, a read each as before. The host writes the
+/// lists before the program runs and nothing changes them while it does.
+/// Part of the translation: the shader cache keys on it when off.
+pub fn lists_fixed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LISTS_FIXED").is_none_or(|v| v != "0"))
+}
+
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {
     #[cfg(test)]
@@ -836,7 +847,10 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        if index_lists() && lists_fixed() && passes & super::bitcode::opt::REUSE != 0 {
+            passes |= super::bitcode::opt::FIXED;
+        }
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
