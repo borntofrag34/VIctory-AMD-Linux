@@ -1416,8 +1416,8 @@ struct Local {
     listed: [[u64; 3]; listed::COUNT],
     /// [`listed_switch`]: per way, switches, entries held then.
     switches: [[u64; 2]; listed::SWITCHES],
-    /// [`title_class`]: per class of the title's slot part, entries.
-    title: [u64; title::COUNT],
+    /// [`title_class`]: per class of the title's slot part, entries and ns.
+    title: [[u64; 2]; title::COUNT],
     /// [`title_class`]: (recording, title slot, read, record words) last seen,
     /// direct-mapped: what comes again in the same list.
     title_seen: [(u64, u32, u32, u32); title::SLOTS],
@@ -1467,8 +1467,10 @@ impl Local {
             }
         }
         for (all, own) in TITLE.iter().zip(&mut self.title) {
-            if *own != 0 {
-                all.fetch_add(std::mem::take(own), Relaxed);
+            for (all, own) in all.iter().zip(own.iter_mut()) {
+                if *own != 0 {
+                    all.fetch_add(std::mem::take(own), Relaxed);
+                }
             }
         }
         self.marks = 0;
@@ -1495,7 +1497,7 @@ fn with_local(f: impl FnOnce(&mut Local)) {
                 args: false,
                 listed: [[0; 3]; listed::COUNT],
                 switches: [[0; 2]; listed::SWITCHES],
-                title: [0; title::COUNT],
+                title: [[0; 2]; title::COUNT],
                 title_seen: [(0, 0, 0, 0); title::SLOTS],
             })
         });
@@ -1524,6 +1526,11 @@ pub(crate) fn parts() -> Parts {
 }
 
 impl Parts {
+    /// The ns since the last mark (0: not timed).
+    pub(crate) fn since(&self) -> u64 {
+        self.last.map_or(0, |last| last.elapsed().as_nanos() as u64)
+    }
+
     /// `part` ends here.
     pub(crate) fn mark(&mut self, part: usize) {
         let Some(last) = self.last else { return };
@@ -1779,13 +1786,14 @@ pub(crate) mod title {
     ];
 }
 
-/// [`title::NAMES`]: entries.
-static TITLE: [AtomicU64; title::COUNT] = [const { AtomicU64::new(0) }; title::COUNT];
+/// [`title::NAMES`]: entries, ns.
+static TITLE: [[AtomicU64; 2]; title::COUNT] = [const { [const { AtomicU64::new(0) }; 2] }; title::COUNT];
 
-/// An entry's title part took `class` ([`title`]). For the tabled classes,
-/// `again` is worked out here from (recording, slot, read, record words).
+/// An entry's title part took `class` ([`title`]) and `ns` (from the part's
+/// start, without this count). For the tabled classes, `again` is worked out
+/// here from (recording, slot, read, record words).
 #[inline]
-pub(crate) fn title_class(class: u8, recording: u64, slot: u32, read: bool, words: [u32; 3]) {
+pub(crate) fn title_class(class: u8, ns: u64, recording: u64, slot: u32, read: bool, words: [u32; 3]) {
     if !kinds_on() {
         return;
     }
@@ -1803,17 +1811,23 @@ pub(crate) fn title_class(class: u8, recording: u64, slot: u32, read: bool, word
             }
             other => other,
         };
-        l.title[usize::from(class).min(title::COUNT - 1)] += 1;
+        let c = &mut l.title[usize::from(class).min(title::COUNT - 1)];
+        c[0] += 1;
+        c[1] += ns;
     });
 }
 
 /// The line of [`TITLE`], per frame.
 fn title_line(frames: f64) {
-    let n = TITLE.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
-    if n.iter().all(|&c| c == 0.0) {
+    let n = TITLE.each_ref().map(|c| c.each_ref().map(|v| v.swap(0, Relaxed) as f64));
+    if n.iter().all(|c| c[0] == 0.0) {
         return;
     }
-    let by: Vec<String> = title::NAMES.iter().zip(&n).map(|(name, c)| format!("{name}: {c:.0}")).collect();
+    let by: Vec<String> = title::NAMES
+        .iter()
+        .zip(&n)
+        .map(|(name, c)| format!("{name}: {:.0} ({:.2} ms, {:.0} ns each)", c[0] / frames, c[1] / 1e6 / frames, c[1] / c[0].max(1.0)))
+        .collect();
     tracing::info!(
         "title slots of tables made anew per frame (VICTORY_CALL_KINDS, all threads, entries): {}",
         by.join("; ")

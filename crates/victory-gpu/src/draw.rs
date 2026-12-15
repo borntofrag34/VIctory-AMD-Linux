@@ -5069,7 +5069,7 @@ impl State {
                                 }
                             }
                             #[cfg(feature = "diagnostics")]
-                            crate::copystat::title_class(title_class, recording, title_first.unwrap_or(0) + k, kind.is_some(), words);
+                            crate::copystat::title_class(title_class, parts.since(), recording, title_first.unwrap_or(0) + k, kind.is_some(), words);
                             part!(parts, MK_TITLE);
                             continue;
                         }
@@ -5173,7 +5173,7 @@ impl State {
                             }
                         }
                         #[cfg(feature = "diagnostics")]
-                        crate::copystat::title_class(title_class, recording, title_first.unwrap_or(0) + k, kind.is_some(), words);
+                        crate::copystat::title_class(title_class, parts.since(), recording, title_first.unwrap_or(0) + k, kind.is_some(), words);
                         part!(parts, MK_TITLE);
                     }
                     None => {
