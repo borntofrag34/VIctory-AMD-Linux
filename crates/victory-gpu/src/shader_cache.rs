@@ -195,8 +195,10 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(b"VICTORY_LISTS_FIXED=0\0");
             }
             // The probe of the lists' read (diagnostics; off): only when on.
-            if victory_shader::emit::lists_probe() {
-                bytes.extend_from_slice(b"VICTORY_LISTS_PROBE=1\0");
+            match victory_shader::emit::lists_probe_mode() {
+                0 => {}
+                1 => bytes.extend_from_slice(b"VICTORY_LISTS_PROBE=1\0"),
+                _ => bytes.extend_from_slice(b"VICTORY_LISTS_PROBE=2\0"),
             }
         }
         // One latch a loop where lanes are read (`VICTORY_SINGLE_LATCH`, on

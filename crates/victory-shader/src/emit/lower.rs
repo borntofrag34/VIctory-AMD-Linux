@@ -9176,8 +9176,16 @@ impl<'a> Lower<'a> {
             // `VICTORY_LISTS_PROBE`: word 0 of a view the host keeps at 0, added to the
             // heap index: the list form's dependent read, on words that stay put.
             let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-            let zero = self.s.m.i32(0);
-            let w = self.raw_dwords(h, zero, 1)[0];
+            let byte = if super::shader::lists_probe_mode() == 2 {
+                // A word of each entry's own, in the 64 words the host keeps at 0.
+                let mask = self.s.m.i32(63);
+                let place = self.s.m.bin(c, Bin::And, index, mask);
+                let two = self.s.m.i32(2);
+                self.s.m.bin(c, Bin::Shl, place, two)
+            } else {
+                self.s.m.i32(0)
+            };
+            let w = self.raw_dwords(h, byte, 1)[0];
             return self.s.m.bin(c, Bin::Add, index, w);
         }
         // In the chunk the lists lie in, whatever the host binds

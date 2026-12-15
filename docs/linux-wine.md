@@ -5443,3 +5443,19 @@ view still costs +0.98 ms a frame of card time at the café and +0.98 at the int
 +0.85 in `pid1`). The view's read was not where the loss lies, and neither were the words' memory nor how often they
 are read: the form stops here for this tree (issue #148). Every switch of it stays off: `VICTORY_INDEX_TABLES`,
 `VICTORY_SCRATCH_IN_CARD`, `VICTORY_LISTS_ROOT` (`VICTORY_LISTS_FIXED` acts only under the first).
+
+### Where the list form's card time goes (VICTORY_LISTS_SIGNATURE, VICTORY_LISTS_PROBE; off; issue #148, 2026-12-15)
+
+Two diagnostics that split the list form's loss. Both are off and change nothing when off.
+
+- `VICTORY_LISTS_SIGNATURE=1` gives every compute root signature that has a table the list words' root parameter
+  (`t252`, a one-view table) and binds a view there at each dispatch, as the list form does, while the shaders stay the
+  default translations. RADV inlines only the push constants a shader reads, so the code that runs is the same as off,
+  instruction for instruction (checked on four programs' ISA). It measures the signature and its bind alone.
+- `VICTORY_LISTS_PROBE=1`, with `VICTORY_INDEX_TABLES=compute`: a program that would read its tables as lists reads
+  word 0 of its list view instead and adds it to the heap index it computes as off. The host binds there a view of 256
+  bytes of zeros written once, and leaves the tables' dwords as the heap's slots. That is the list form's chain of
+  dependent scalar loads (`t252`'s descriptor, the word, then the descriptor the word names) on a word that stays in the
+  card's caches; the clean-up joins the reads of word 0, so a program pays the chain once. `VICTORY_LISTS_PROBE=2`
+  reads word `index & 63` instead, a word of each entry's own, as many reads as the list form. Both are in the shader
+  cache's key.

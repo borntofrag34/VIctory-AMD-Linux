@@ -339,10 +339,21 @@ pub fn lists_fixed() -> bool {
 /// binds there a view whose words stay 0 (written once, so the card's caches keep them) and
 /// leaves the tables' dwords the heap's: the same chain of dependent reads before each table's
 /// descriptors as the list form, without its words written anew at each bind. Part of the
-/// translation: the shader cache keys on it when on.
+/// translation: the shader cache keys on it when on. `VICTORY_LISTS_PROBE=2`: word
+/// `index & 63` instead of word 0, so that each table entry reads a word of its own (as many
+/// reads as the list form, which the clean-up does not join), all of them 0.
 pub fn lists_probe() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LISTS_PROBE").is_some_and(|v| v == "1"))
+    lists_probe_mode() != 0
+}
+
+/// See [`lists_probe`]: 0 off, 1 word 0, 2 word `index & 63`.
+pub fn lists_probe_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_LISTS_PROBE").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
