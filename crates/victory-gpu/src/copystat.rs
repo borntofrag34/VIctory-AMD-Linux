@@ -1418,6 +1418,13 @@ struct Local {
     switches: [[u64; 2]; listed::SWITCHES],
     /// [`sub`]: per finer part of a table's making, entries and ns.
     sub: [[u64; 2]; finer::COUNT],
+    /// [`view_made`], [`view_again`], [`views_cleared`], [`view_not_kept`].
+    views_made: [[u64; 6]; views::CLASSES],
+    views_home: [[u64; views::HOMES]; views::CLASSES],
+    views_again: [[u64; views::AGAIN]; 2],
+    views_cleared: [u64; 4],
+    views_not_kept: [u64; views::NOT_KEPT],
+    views_twins: [u64; views::TWINS],
 }
 
 impl Local {
@@ -1470,6 +1477,19 @@ impl Local {
                 }
             }
         }
+        let rows = VIEWS_MADE.iter().zip(self.views_made.iter_mut()).map(|(a, o)| (&a[..], &mut o[..]));
+        let rows = rows.chain(VIEWS_HOME.iter().zip(self.views_home.iter_mut()).map(|(a, o)| (&a[..], &mut o[..])));
+        let rows = rows.chain(VIEWS_AGAIN.iter().zip(self.views_again.iter_mut()).map(|(a, o)| (&a[..], &mut o[..])));
+        let rows = rows
+            .chain([(&VIEWS_CLEARED[..], &mut self.views_cleared[..]), (&VIEWS_NOT_KEPT[..], &mut self.views_not_kept[..])])
+            .chain([(&VIEWS_TWINS[..], &mut self.views_twins[..])]);
+        for (all, own) in rows {
+            for (all, own) in all.iter().zip(own.iter_mut()) {
+                if *own != 0 {
+                    all.fetch_add(std::mem::take(own), Relaxed);
+                }
+            }
+        }
         self.marks = 0;
     }
 }
@@ -1495,6 +1515,12 @@ fn with_local(f: impl FnOnce(&mut Local)) {
                 listed: [[0; 3]; listed::COUNT],
                 switches: [[0; 2]; listed::SWITCHES],
                 sub: [[0; 2]; finer::COUNT],
+                views_made: [[0; 6]; views::CLASSES],
+                views_home: [[0; views::HOMES]; views::CLASSES],
+                views_again: [[0; views::AGAIN]; 2],
+                views_cleared: [0; 4],
+                views_not_kept: [0; views::NOT_KEPT],
+                views_twins: [0; views::TWINS],
             })
         });
         f(l);
@@ -1744,6 +1770,189 @@ pub(crate) mod listed {
         "cleared: textures changed",
         "cleared: full",
     ];
+}
+
+/// The views a thread's cache of views made anew (issue #148, views kept,
+/// `VICTORY_CALL_KINDS=1`): by class, the copy a buffer view was made on,
+/// what the making's time went to, what a clear for buffers dropped, and
+/// whether the same record had been made before, by which thread.
+pub(crate) mod views {
+    pub(crate) const TEXTURE: u8 = 0;
+    pub(crate) const RAW_SRV: u8 = 1;
+    pub(crate) const RAW_UAV: u8 = 2;
+    pub(crate) const STRUCT_SRV: u8 = 3;
+    pub(crate) const STRUCT_UAV: u8 = 4;
+    pub(crate) const TYPED_SRV: u8 = 5;
+    pub(crate) const TYPED_UAV: u8 = 6;
+    pub(crate) const OTHER: u8 = 7;
+    pub(crate) const CLASSES: usize = 8;
+    pub(super) const CLASS_NAMES: [&str; CLASSES] = [
+        "texture",
+        "raw buffer shader view",
+        "raw buffer unordered view",
+        "structured buffer shader view",
+        "structured buffer unordered view",
+        "typed buffer shader view",
+        "typed buffer unordered view",
+        "other",
+    ];
+    pub(crate) const IN_PLACE: u8 = 0;
+    pub(crate) const COPY: u8 = 1;
+    pub(crate) const WINDOW_IN_PLACE: u8 = 2;
+    pub(crate) const WINDOW_COPY: u8 = 3;
+    pub(crate) const OWN: u8 = 4;
+    pub(crate) const NO_COPY: u8 = 5;
+    pub(crate) const HOMES: usize = 6;
+    pub(super) const HOME_NAMES: [&str; HOMES] =
+        ["in place", "a buffer's copy", "window in place", "window copy", "own bytes", "none found"];
+    pub(crate) const FIRST: u8 = 0;
+    pub(crate) const SAME_THREAD: u8 = 1;
+    pub(crate) const ALIVE: u8 = 3;
+    pub(crate) const CLEARED: u8 = 5;
+    /// (Each of the three before `FIRST`'s next is followed by its "copy moved".)
+    pub(crate) const AGAIN: usize = 7;
+    pub(super) const AGAIN_NAMES: [&str; AGAIN] = [
+        "first in 8 frames",
+        "by this thread before its clear, same copy",
+        "by this thread before its clear, copy moved",
+        "alive in another thread's cache, same copy",
+        "alive in another thread's cache, copy moved",
+        "by another thread that cleared since, same copy",
+        "by another thread that cleared since, copy moved",
+    ];
+    pub(crate) const CB_IN_PLACE: u8 = 0;
+    pub(crate) const CB_COPY: u8 = 1;
+    pub(crate) const CB_NONE: u8 = 2;
+    pub(crate) const NOT_KEPT_OTHER: u8 = 3;
+    pub(crate) const NOT_KEPT: usize = 4;
+    pub(super) const NOT_KEPT_NAMES: [&str; NOT_KEPT] =
+        ["constant buffer in place", "constant buffer on a copy", "constant buffer without a copy yet", "other"];
+    /// Raw twins of buffer views (all makings, not only `make_listed`'s).
+    pub(crate) const TWIN_COPIED: u8 = 0;
+    pub(crate) const TWIN_SAME_MADE: u8 = 1;
+    pub(crate) const TWIN_OTHER: u8 = 2;
+    pub(crate) const TWINS: usize = 3;
+    pub(super) const TWIN_NAMES: [&str; TWINS] =
+        ["copied from the view", "same description made (switch off or a slot not copied from)", "another description made"];
+}
+
+/// [`views`]: per class, made, ns making, ns of `view_at`, ns of the
+/// device's makings, ns of a warm lookup of the copy (the probe), views of
+/// placed memory; per class, by copy.
+static VIEWS_MADE: [[AtomicU64; 6]; views::CLASSES] = [const { [const { AtomicU64::new(0) }; 6] }; views::CLASSES];
+static VIEWS_HOME: [[AtomicU64; views::HOMES]; views::CLASSES] =
+    [const { [const { AtomicU64::new(0) }; views::HOMES] }; views::CLASSES];
+/// [`views::AGAIN_NAMES`], of buffer views and of the others.
+static VIEWS_AGAIN: [[AtomicU64; views::AGAIN]; 2] = [const { [const { AtomicU64::new(0) }; views::AGAIN] }; 2];
+/// Clears for buffers: clears, entries dropped, buffer views on the same
+/// copy still, on another or none.
+static VIEWS_CLEARED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static VIEWS_NOT_KEPT: [AtomicU64; views::NOT_KEPT] = [const { AtomicU64::new(0) }; views::NOT_KEPT];
+static VIEWS_TWINS: [AtomicU64; views::TWINS] = [const { AtomicU64::new(0) }; views::TWINS];
+
+/// A view made anew of `class` ([`views`]), of placed memory or not, on a
+/// copy of kind `home` (buffers), in `ns`: the making, `view_at`, the
+/// device's makings, the probe.
+pub(crate) fn view_made(class: u8, placed: bool, home: Option<u8>, ns: [u64; 4]) {
+    if !kinds_on() {
+        return;
+    }
+    with_local(|l| {
+        let c = usize::from(class).min(views::CLASSES - 1);
+        let m = &mut l.views_made[c];
+        m[0] += 1;
+        for (m, n) in m[1..5].iter_mut().zip(ns) {
+            *m += n;
+        }
+        m[5] += u64::from(placed);
+        if let Some(home) = home {
+            l.views_home[c][usize::from(home).min(views::HOMES - 1)] += 1;
+        }
+    });
+}
+
+/// A view made anew was made before as `way` ([`views::AGAIN_NAMES`]).
+pub(crate) fn view_again(buffer: bool, way: u8) {
+    if kinds_on() {
+        with_local(|l| l.views_again[usize::from(!buffer)][usize::from(way).min(views::AGAIN - 1)] += 1);
+    }
+}
+
+/// A clear of the thread's cache for buffers dropped `dropped` entries, of
+/// which `same` buffer views on the copy they were made on still and
+/// `moved` on another or none.
+pub(crate) fn views_cleared(dropped: u64, same: u64, moved: u64) {
+    if kinds_on() {
+        with_local(|l| {
+            for (c, n) in l.views_cleared.iter_mut().zip([1, dropped, same, moved]) {
+                *c += n;
+            }
+        });
+    }
+}
+
+/// A view not kept, as `way` ([`views::NOT_KEPT_NAMES`]).
+pub(crate) fn view_not_kept(way: u8) {
+    if kinds_on() {
+        with_local(|l| l.views_not_kept[usize::from(way).min(views::NOT_KEPT - 1)] += 1);
+    }
+}
+
+/// A raw twin of a buffer view made as `way` ([`views::TWIN_NAMES`]).
+pub(crate) fn view_twin(way: u8) {
+    if kinds_on() {
+        with_local(|l| l.views_twins[usize::from(way).min(views::TWINS - 1)] += 1);
+    }
+}
+
+/// The line of [`views`], per frame.
+fn views_line(frames: f64) {
+    let made = VIEWS_MADE.each_ref().map(|c| c.each_ref().map(|n| n.swap(0, Relaxed) as f64));
+    let homes = VIEWS_HOME.each_ref().map(|c| c.each_ref().map(|n| n.swap(0, Relaxed) as f64));
+    let again = VIEWS_AGAIN.each_ref().map(|c| c.each_ref().map(|n| n.swap(0, Relaxed) as f64));
+    let cleared = VIEWS_CLEARED.each_ref().map(|n| n.swap(0, Relaxed) as f64);
+    let not_kept = VIEWS_NOT_KEPT.each_ref().map(|n| n.swap(0, Relaxed) as f64);
+    let twins = VIEWS_TWINS.each_ref().map(|n| n.swap(0, Relaxed) as f64);
+    if made.iter().all(|c| c[0] == 0.0) {
+        return;
+    }
+    let classes: Vec<String> = views::CLASS_NAMES
+        .iter()
+        .zip(made.iter().zip(&homes))
+        .map(|(name, (m, h))| {
+            let each = |i: usize| m[i] / m[0].max(1.0);
+            let by: Vec<String> =
+                views::HOME_NAMES.iter().zip(h).map(|(home, n)| format!("{home} {:.0}", n / frames)).collect();
+            format!(
+                "{name}: {:.0} made {:.2} ms ({:.0} ns each, view_at {:.0}, device {:.0}, probe {:.0}), placed {:.0}, copies {}",
+                m[0] / frames,
+                m[1] / 1e6 / frames,
+                each(1),
+                each(2),
+                each(3),
+                each(4),
+                m[5] / frames,
+                by.join(" / ")
+            )
+        })
+        .collect();
+    let ways = |w: &[f64; views::AGAIN]| {
+        views::AGAIN_NAMES.iter().zip(w).map(|(name, n)| format!("{name} {:.0}", n / frames)).collect::<Vec<_>>().join(" / ")
+    };
+    let nk: Vec<String> = views::NOT_KEPT_NAMES.iter().zip(&not_kept).map(|(name, n)| format!("{name} {:.0}", n / frames)).collect();
+    let tw: Vec<String> = views::TWIN_NAMES.iter().zip(&twins).map(|(name, n)| format!("{name} {:.0}", n / frames)).collect();
+    tracing::info!(
+        "views made anew by class per frame (VICTORY_CALL_KINDS, all threads, make_listed): {}; not kept: {}; clears for buffers: {:.1} clears {:.0} entries dropped, buffer views on the same copy still {:.0}, on another or none {:.0}; made before, buffer views: {}; made before, other views: {}; raw twins (all makings): {}",
+        classes.join("; "),
+        nk.join(" / "),
+        cleared[0] / frames,
+        cleared[1] / frames,
+        cleared[2] / frames,
+        cleared[3] / frames,
+        ways(&again[0]),
+        ways(&again[1]),
+        tw.join(" / ")
+    );
 }
 
 /// Finer parts of a table's making (issue #148, `VICTORY_CALL_KINDS=1`):
@@ -2330,6 +2539,7 @@ pub(crate) fn log(frames: f64) {
     kinds_line(frames);
     parts_lines(frames);
     listed_line(frames);
+    views_line(frames);
     finer_line(frames);
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));

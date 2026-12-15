@@ -5402,3 +5402,43 @@ save, ray tracing on, per frame on all threads (runs ptg1 with `=0`, ptg2 on):
 Series pth and pti (6 rounds by turns, filmed): pool 42.6 -> 42.8 fps, p90 low 31.9 -> 31.9. Café 63.8 -> 63.6 (lower
 in the three pairs of pth, higher in the three of pti), interview 89.3 -> 89.2. Films alike, no card line. The time
 saved is about 0.6 ms a frame on all recording threads, too little to show as fps.
+
+### Raw twins copied from their view (`VICTORY_TWIN_COPY`, on; issue #148, 2026-12-15)
+
+A buffer view that a shader may read raw gets a twin: a raw view of the same bytes, made in the slot beside it. The twin
+was made with a second `CreateShaderResourceView` (or unordered view). When the twin's description is exactly the
+view's own (a raw view, or a structured one made a raw window, that begins on 16 bytes and is not cut by its copy's
+end), the twin is now copied from the view just made (`CopyDescriptorsSimple`). The copy is only made where D3D12 allows
+it: from a slot of a heap the card does not see, here the thread's staged slots or its list cache (`ListViews`).
+`VICTORY_TWIN_COPY=0` makes the twin as before. Typed views, and structured views off 16 bytes, keep a twin of another
+description and are still made.
+
+Counting runs at the pool of the boat save, ray tracing on, all threads, per frame (pvc0 before; pvc3 with the copy):
+12,300 twins copied, 2,300 made. A raw or structured buffer view's making went from 439 to 388 ns, and its device
+part from 214 to 157 ns: about 0.7 ms a frame on all recording threads.
+
+Series pvs and pvt (6 rounds by turns, filmed, `VICTORY_TWIN_COPY=0` against on):
+- Pool: 40.2 -> 42.3 fps, higher in all six pairs; p90 low 27.9 -> 31.1.
+- Café: 62.8 -> 62.9 fps; 0.5 fps or more lower in 2 pairs of 6.
+- Interview: 88.8 -> 88.2 fps; 0.5 fps or more lower in 4 pairs of 6.
+- Films alike at the café, the interview, the pool and the boat; no card line.
+
+Wine test `twins_of_raw_views_are_copied_from_the_view`: the copied twin has the bytes of a twin made, and a typed or
+off-16 structured view keeps its creation. It fails with `VICTORY_TWIN_COPY=0`.
+
+vkd3d-proton's handles of heaps the card does not see carry, in their 5 low bits, the log2 of the offset of the
+slot's metadata (`d3d12_desc_decode_embedded_resource_va`). The descriptor begins that many bytes below the handle:
+18 for the staged heap, 19 for a list cache. Bytes read at the handle itself are partly the next slot's. Tests read
+the descriptor below the handle, and its metadata at that offset. This is why
+`views_are_made_beside_the_heap_and_copied_in` fails, and why `move_raw`, which reads at the handle, never finds its
+view there (it is only used with `VICTORY_TWIN_EXACT=0`).
+
+Tried and taken out: a cache of raw and structured buffer views shared by the recording threads. Its entries held the
+pair made and the copy's resource. An entry was served only when the making's own lookup (`shadow::find`, then
+`view_home`) gave the same copies again. Counting runs pvc2 (with it) and pvc3 (without), pool:
+- A view served took 546 ns, against 388 ns for a making.
+- A making kept for the other threads cost about 330 ns more.
+- `make_listed` took 20.8 ms a frame on all threads with the cache, 18.0 without.
+
+The proof of a served view is most of a making's cost; the device's part of a making is about 160 ns of 390. The code
+is in the history of PR #169.
