@@ -757,7 +757,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 pub(crate) fn sync_line(frames: f64) {
     crate::port_descriptors::line(frames);
     crate::draw::in_place_indirect_line(frames);
-    let [twins, moved, lost, exact] = [0, 1, 2, 3].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let [twins, moved, lost, exact] = host::twins_taken();
     if exact > 0 {
         tracing::info!(exact, "raw twins made from their own dword, not on 16 bytes (VICTORY_TWIN_EXACT=0: null views), since the last line");
     }

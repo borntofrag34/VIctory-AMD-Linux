@@ -5585,8 +5585,83 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
 
 /// Raw twins ([`raw_twins`]) made since the last frame line, and those of them that
 /// do not begin on 16 bytes, as a raw view must ([`move_raw`]), and those of
-/// these that could not be moved there (null).
-pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// these that could not be moved there (null); counted here with
+/// `VICTORY_THREAD_VIEW_COUNTS=0` ([`view_counts`]), read by [`twins_taken`].
+static TWINS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether the counters of buffer view makings that only log lines read
+/// ([`TWINS`], [`VIEW_MARGINS`]) are counted in the counting thread's own
+/// cache line ([`view_counts`]) and summed by the readers (on by default;
+/// `VICTORY_THREAD_VIEW_COUNTS=0`: in the atomics all threads share, as
+/// before). The lines say the same numbers both ways. Issue #148: ~24,000
+/// twins and ~17,500 margins counted a frame at the pool by the recording
+/// threads; an add on the shared line took ~200 cycles (a fifth of them 400
+/// to 1,600, the line on another core), one on a thread's own line ~13.
+fn thread_view_counts() -> bool {
+    crate::toggled!("VICTORY_THREAD_VIEW_COUNTS")
+}
+
+/// Counters of [`thread_view_counts`]: banks of a cache line pair each, a
+/// thread taking one in turn at its first count (past [`view_counts::BANKS`]
+/// threads, two share one: their adds stay whole).
+mod view_counts {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    pub(super) const BANKS: usize = 64;
+    /// (128 bytes: the line and the one the core fetches with it.)
+    #[repr(align(128))]
+    struct Bank<const N: usize>([AtomicU64; N]);
+    /// `N` counters, a bank of them to a thread.
+    pub(super) struct Counts<const N: usize>([Bank<N>; BANKS]);
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static MINE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+
+    impl<const N: usize> Counts<N> {
+        pub(super) const fn new() -> Self {
+            Self([const { Bank([const { AtomicU64::new(0) }; N]) }; BANKS])
+        }
+
+        /// Counts one at `i` in this thread's bank.
+        pub(super) fn add(&self, i: usize) {
+            let bank = MINE.with(|mine| {
+                if mine.get() == usize::MAX {
+                    mine.set(NEXT.fetch_add(1, Relaxed) % BANKS);
+                }
+                mine.get()
+            });
+            self.0[bank].0[i].fetch_add(1, Relaxed);
+        }
+
+        /// The sum of the banks at `i`; taken (left at 0) when `take`.
+        pub(super) fn sum(&self, i: usize, take: bool) -> u64 {
+            self.0.iter().map(|b| if take { b.0[i].swap(0, Relaxed) } else { b.0[i].load(Relaxed) }).sum()
+        }
+    }
+}
+
+/// [`TWINS`] and [`VIEW_MARGINS`] counted on the counting thread's line.
+static THREAD_TWINS: view_counts::Counts<4> = view_counts::Counts::new();
+static THREAD_MARGINS: view_counts::Counts<2> = view_counts::Counts::new();
+
+/// Counts one at [`TWINS`]`[i]` ([`thread_view_counts`]).
+fn count_twin(i: usize) {
+    if thread_view_counts() {
+        THREAD_TWINS.add(i);
+    } else {
+        TWINS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// [`TWINS`] since the last call, counted either way.
+pub(crate) fn twins_taken() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed) + THREAD_TWINS.sum(i, true))
+}
+
+/// [`VIEW_MARGINS`] since the start, counted either way.
+pub(crate) fn view_margins() -> [u64; 2] {
+    [0, 1].map(|i| VIEW_MARGINS[i].load(std::sync::atomic::Ordering::Relaxed) + THREAD_MARGINS.sum(i, false))
+}
 
 /// Whether raw twins of buffer views that do not begin on 16 bytes begin at
 /// the view's own dword (on by default; `VICTORY_TWIN_EXACT=0`: a null view,
@@ -5681,14 +5756,24 @@ fn typed_view_margin() -> bool {
 }
 
 /// Buffer views given [`TYPED_VIEW_MARGIN`] (widened), and those whose host
-/// copy had no room past their last element (left as the title made them).
-pub(crate) static VIEW_MARGINS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// copy had no room past their last element (left as the title made them);
+/// counted here with `VICTORY_THREAD_VIEW_COUNTS=0` ([`view_counts`]), read by
+/// [`view_margins`].
+static VIEW_MARGINS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Counts one at [`VIEW_MARGINS`]`[i]` ([`thread_view_counts`]).
+fn count_margin(i: usize) {
+    if thread_view_counts() {
+        THREAD_MARGINS.add(i);
+    } else {
+        VIEW_MARGINS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// `count` elements of `element` bytes from `first`, and up to
 /// [`TYPED_VIEW_MARGIN`] bytes more where the copy of `width` bytes has
 /// them. A view the host would refuse as it is keeps its count.
 fn with_margin(first: u64, count: u32, element: u64, width: u64) -> u32 {
-    use std::sync::atomic::Ordering::Relaxed;
     if element == 0 || count == 0 || !typed_view_margin() {
         return count;
     }
@@ -5697,11 +5782,11 @@ fn with_margin(first: u64, count: u32, element: u64, width: u64) -> u32 {
     let more = room.min(TYPED_VIEW_MARGIN / element);
     if more == 0 {
         if end <= width / element {
-            VIEW_MARGINS[1].fetch_add(1, Relaxed);
+            count_margin(1);
         }
         return count;
     }
-    VIEW_MARGINS[0].fetch_add(1, Relaxed);
+    count_margin(0);
     count.saturating_add(u32::try_from(more).unwrap_or(0))
 }
 
@@ -5742,8 +5827,7 @@ pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, 
 /// view (first dword, dwords, and the bytes past that dword it begins: a raw
 /// view begins on 16 bytes); of a buffer of `width` bytes.
 fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> Option<(u64, u32, u32)> {
-    use std::sync::atomic::Ordering::Relaxed;
-    TWINS[0].fetch_add(1, Relaxed);
+    count_twin(0);
     let element = if raw {
         4
     } else if stride > 0 {
@@ -5759,7 +5843,7 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     }
     let dwords = u32::try_from((end - from) / 4).ok()?;
     if from != start {
-        TWINS[1].fetch_add(1, Relaxed);
+        count_twin(1);
     }
     Some((from / 4, dwords, (start - from) as u32))
 }
@@ -5869,13 +5953,13 @@ fn buffer_srv(
             if by > 0 && twin_exact() {
                 // The raw twin from the view's own first dword (on 4 bytes, not
                 // 16), not a null view ([`twin_exact`]).
-                TWINS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                count_twin(3);
                 desc.Anonymous.Buffer.FirstElement = first + u64::from(by / 4);
                 desc.Anonymous.Buffer.NumElements = count - by / 4;
                 // SAFETY: a live buffer and a slot of our heap.
                 unsafe { host.device.CreateShaderResourceView(&shadow.buffer, Some(&desc), twin) };
             } else if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                count_twin(2);
                 null_buffer_view(twin);
             }
         } else {
@@ -6014,13 +6098,13 @@ fn buffer_uav(
             if by > 0 && twin_exact() {
                 // The raw twin from the view's own first dword (on 4 bytes, not
                 // 16), not a null view ([`twin_exact`]).
-                TWINS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                count_twin(3);
                 desc.Anonymous.Buffer.FirstElement = first + u64::from(by / 4);
                 desc.Anonymous.Buffer.NumElements = count - by / 4;
                 // SAFETY: a live buffer and a slot of our heap.
                 unsafe { host.device.CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin) };
             } else if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                count_twin(2);
                 null_buffer_view(twin);
             }
         } else {
@@ -8134,6 +8218,33 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
             bytes.extend_from_slice(&beside);
         }
         bytes
+    }
+
+    /// Counters counted on each thread's own line sum to what one shared
+    /// atomic counts ([`thread_view_counts`]): the log lines say the same
+    /// numbers both ways.
+    #[test]
+    fn thread_counts_sum_to_the_shared_count() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static OWN: view_counts::Counts<2> = view_counts::Counts::new();
+        static SHARED: AtomicU64 = AtomicU64::new(0);
+        let threads = view_counts::BANKS + 6;
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                s.spawn(move || {
+                    for _ in 0..1000 + t {
+                        OWN.add(1);
+                        SHARED.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+        });
+        let shared = SHARED.load(Relaxed);
+        assert_eq!(shared, (0..threads as u64).map(|t| 1000 + t).sum::<u64>());
+        assert_eq!(OWN.sum(0, false), 0);
+        assert_eq!(OWN.sum(1, false), shared, "read");
+        assert_eq!(OWN.sum(1, true), shared, "taken");
+        assert_eq!(OWN.sum(1, false), 0, "left at 0");
     }
 
     /// What a slot is made as is made beside the heap and copied in whole: the
