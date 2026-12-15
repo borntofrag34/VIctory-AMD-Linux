@@ -1425,6 +1425,7 @@ struct Local {
     views_cleared: [u64; 4],
     views_not_kept: [u64; views::NOT_KEPT],
     views_twins: [u64; views::TWINS],
+    atoms: [[u64; 6]; atoms::COUNT],
 }
 
 impl Local {
@@ -1482,7 +1483,8 @@ impl Local {
         let rows = rows.chain(VIEWS_AGAIN.iter().zip(self.views_again.iter_mut()).map(|(a, o)| (&a[..], &mut o[..])));
         let rows = rows
             .chain([(&VIEWS_CLEARED[..], &mut self.views_cleared[..]), (&VIEWS_NOT_KEPT[..], &mut self.views_not_kept[..])])
-            .chain([(&VIEWS_TWINS[..], &mut self.views_twins[..])]);
+            .chain([(&VIEWS_TWINS[..], &mut self.views_twins[..])])
+            .chain(ATOMS.iter().zip(self.atoms.iter_mut()).map(|(a, o)| (&a[..], &mut o[..])));
         for (all, own) in rows {
             for (all, own) in all.iter().zip(own.iter_mut()) {
                 if *own != 0 {
@@ -1521,6 +1523,7 @@ fn with_local(f: impl FnOnce(&mut Local)) {
                 views_cleared: [0; 4],
                 views_not_kept: [0; views::NOT_KEPT],
                 views_twins: [0; views::TWINS],
+                atoms: [[0; 6]; atoms::COUNT],
             })
         });
         f(l);
@@ -1850,6 +1853,95 @@ static VIEWS_CLEARED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static VIEWS_NOT_KEPT: [AtomicU64; views::NOT_KEPT] = [const { AtomicU64::new(0) }; views::NOT_KEPT];
 static VIEWS_TWINS: [AtomicU64; views::TWINS] = [const { AtomicU64::new(0) }; views::TWINS];
 
+/// The shared atomics of a buffer view's making, timed in TSC cycles (issue
+/// #148, `VICTORY_CALL_KINDS=1`): what each costs, and how often its cache
+/// line came from another core (the slow buckets).
+pub(crate) mod atoms {
+    /// The timer alone (two serialized TSC reads).
+    pub(crate) const EMPTY: u8 = 0;
+    /// A `fetch_add` on this thread's own atomic: the uncontended reference.
+    pub(crate) const LOCAL_ADD: u8 = 1;
+    /// `descriptor::host::TWINS` `fetch_add` (`twin_window`).
+    pub(crate) const TWINS_ADD: u8 = 2;
+    /// `descriptor::host::VIEW_MARGINS` `fetch_add` (`with_margin`).
+    pub(crate) const MARGINS_ADD: u8 = 3;
+    /// `shadow::find` answered by the thread's own cache (a `Weak` upgraded).
+    pub(crate) const FIND_QUICK: u8 = 4;
+    /// `shadow::find` through the map of buffers (its read lock, then a clone).
+    pub(crate) const FIND_MAP: u8 = 5;
+    /// The `Arc<Shadow>` cloned for `view_home`.
+    pub(crate) const ARC_CLONE: u8 = 6;
+    /// An `Arc<Shadow>` let go in the making (after `view_home`, at its end).
+    pub(crate) const ARC_DROP: u8 = 7;
+    /// The resource kept with the view (`ID3D12Resource` `AddRef`).
+    pub(crate) const ADDREF: u8 = 8;
+    /// A list cache's entries dropped at its clear (per entry: its resource's
+    /// `Release`, its view).
+    pub(crate) const RELEASE: u8 = 9;
+    pub(crate) const COUNT: usize = 10;
+    pub(super) const NAMES: [&str; COUNT] = [
+        "timer alone",
+        "own atomic add (reference)",
+        "TWINS add",
+        "VIEW_MARGINS add",
+        "find from the thread's cache",
+        "find through the map",
+        "Arc<Shadow> clone",
+        "Arc<Shadow> drop",
+        "resource AddRef",
+        "list cache clear, per entry",
+    ];
+    /// Bucket bounds in cycles: under 100, 100-399, 400-1599, 1600 and over.
+    pub(super) const BOUNDS: [u64; 3] = [100, 400, 1600];
+}
+
+/// [`atoms`]: per op, count, cycles, then the four buckets.
+static ATOMS: [[AtomicU64; 6]; atoms::COUNT] = [const { [const { AtomicU64::new(0) }; 6] }; atoms::COUNT];
+
+/// TSC cycles now, serialized against the work around (diagnostics timing).
+#[inline(always)]
+pub(crate) fn tsc() -> u64 {
+    // SAFETY: plain x86-64 instructions.
+    unsafe {
+        core::arch::x86_64::_mm_lfence();
+        let t = core::arch::x86_64::_rdtsc();
+        core::arch::x86_64::_mm_lfence();
+        t
+    }
+}
+
+/// Whether [`atoms`] are timed (`VICTORY_CALL_KINDS=1`).
+#[inline]
+pub(crate) fn atoms_on() -> bool {
+    kinds_on()
+}
+
+/// `f`, timed as op `op` ([`atoms`]) when they are.
+#[inline(always)]
+pub(crate) fn timed<T>(op: u8, f: impl FnOnce() -> T) -> T {
+    if !kinds_on() {
+        return f();
+    }
+    let t = tsc();
+    let r = f();
+    atom(op, 1, tsc().wrapping_sub(t));
+    r
+}
+
+/// `n` of op `op` ([`atoms`]) took `cycles` in all.
+pub(crate) fn atom(op: u8, n: u64, cycles: u64) {
+    if n == 0 || !kinds_on() {
+        return;
+    }
+    with_local(|l| {
+        let a = &mut l.atoms[usize::from(op).min(atoms::COUNT - 1)];
+        a[0] += n;
+        a[1] += cycles;
+        let each = cycles / n;
+        a[2 + atoms::BOUNDS.iter().filter(|&&b| each >= b).count()] += n;
+    });
+}
+
 /// A view made anew of `class` ([`views`]), of placed memory or not, on a
 /// copy of kind `home` (buffers), in `ns`: the making, `view_at`, the
 /// device's makings, the probe.
@@ -1903,6 +1995,42 @@ pub(crate) fn view_twin(way: u8) {
     if kinds_on() {
         with_local(|l| l.views_twins[usize::from(way).min(views::TWINS - 1)] += 1);
     }
+}
+
+/// The line of [`atoms`], per frame, with the TSC's rate measured since the
+/// first line.
+fn atoms_line(frames: f64) {
+    static START: std::sync::OnceLock<(crate::clock::Instant, u64)> = std::sync::OnceLock::new();
+    let (t0, c0) = *START.get_or_init(|| (crate::clock::Instant::now(), tsc()));
+    let ns = t0.elapsed().as_nanos() as f64;
+    let ghz = if ns > 1e8 { (tsc().wrapping_sub(c0)) as f64 / ns } else { 0.0 };
+    let a = ATOMS.each_ref().map(|o| o.each_ref().map(|n| n.swap(0, Relaxed) as f64));
+    if a.iter().all(|o| o[0] == 0.0) || ghz == 0.0 {
+        return;
+    }
+    let parts: Vec<String> = atoms::NAMES
+        .iter()
+        .zip(&a)
+        .filter(|(_, o)| o[0] > 0.0)
+        .map(|(name, o)| {
+            let each = o[1] / o[0];
+            format!(
+                "{name}: {:.0} {:.3} ms ({:.0} cycles {:.1} ns each; under 100 {:.1} %, 100-399 {:.1} %, 400-1599 {:.1} %, 1600+ {:.1} %)",
+                o[0] / frames,
+                o[1] / ghz / 1e6 / frames,
+                each,
+                each / ghz,
+                100.0 * o[2] / o[0],
+                100.0 * o[3] / o[0],
+                100.0 * o[4] / o[0],
+                100.0 * o[5] / o[0]
+            )
+        })
+        .collect();
+    tracing::info!(
+        "shared atomics of buffer view makings per frame (VICTORY_CALL_KINDS, all threads, TSC {ghz:.3} GHz): {}",
+        parts.join("; ")
+    );
 }
 
 /// The line of [`views`], per frame.
@@ -2540,6 +2668,7 @@ pub(crate) fn log(frames: f64) {
     parts_lines(frames);
     listed_line(frames);
     views_line(frames);
+    atoms_line(frames);
     finer_line(frames);
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
