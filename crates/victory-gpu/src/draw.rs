@@ -5040,6 +5040,8 @@ impl State {
                                 }
                             }
                             part!(parts, MK_READABLE);
+                            #[cfg(feature = "diagnostics")]
+                            let mut title_class = crate::copystat::title::CACHED_NONE;
                             if let Some(title) = title_first
                                 && listed.texture
                                 && listed.tabled != Some((title + k, kind.is_some()))
@@ -5049,10 +5051,25 @@ impl State {
                                 if kind.is_some() {
                                     host.mirror_after(list, title + k, handle);
                                 }
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    title_class = crate::copystat::title::CACHED_FIRST;
+                                }
+                            } else if title_first.is_some() && listed.texture {
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    title_class = crate::copystat::title::CACHED_KNOWN;
+                                }
                             }
                             if was != (listed.ready, listed.tabled) {
                                 crate::descriptor::host::note_listed_at(recording, entry_idx, listed);
+                                #[cfg(feature = "diagnostics")]
+                                if title_class != crate::copystat::title::CACHED_FIRST {
+                                    title_class = crate::copystat::title::CACHED_NOTED;
+                                }
                             }
+                            #[cfg(feature = "diagnostics")]
+                            crate::copystat::title_class(title_class, recording, title_first.unwrap_or(0) + k, kind.is_some(), words);
                             part!(parts, MK_TITLE);
                             continue;
                         }
@@ -5141,6 +5158,8 @@ impl State {
                         // (its texture is up to date now), and made in
                         // place as the texture pass would have made it,
                         // for a shader that picks it by index all the same.
+                        #[cfg(feature = "diagnostics")]
+                        let mut title_class = crate::copystat::title::MADE_NONE;
                         if let Some(title) = title_first
                             && crate::descriptor::host::is_texture_view(&view)
                         {
@@ -5148,7 +5167,13 @@ impl State {
                             if kind.is_some() {
                                 host.mirror_after(list, title + k, table + u64::from(k) * 32);
                             }
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                title_class = crate::copystat::title::MADE_FIRST;
+                            }
                         }
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::title_class(title_class, recording, title_first.unwrap_or(0) + k, kind.is_some(), words);
                         part!(parts, MK_TITLE);
                     }
                     None => {

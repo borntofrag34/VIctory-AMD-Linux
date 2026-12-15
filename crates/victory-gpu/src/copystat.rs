@@ -1416,6 +1416,11 @@ struct Local {
     listed: [[u64; 3]; listed::COUNT],
     /// [`listed_switch`]: per way, switches, entries held then.
     switches: [[u64; 2]; listed::SWITCHES],
+    /// [`title_class`]: per class of the title's slot part, entries.
+    title: [u64; title::COUNT],
+    /// [`title_class`]: (recording, title slot, read, record words) last seen,
+    /// direct-mapped: what comes again in the same list.
+    title_seen: [(u64, u32, u32, u32); title::SLOTS],
 }
 
 impl Local {
@@ -1461,6 +1466,11 @@ impl Local {
                 }
             }
         }
+        for (all, own) in TITLE.iter().zip(&mut self.title) {
+            if *own != 0 {
+                all.fetch_add(std::mem::take(own), Relaxed);
+            }
+        }
         self.marks = 0;
     }
 }
@@ -1485,6 +1495,8 @@ fn with_local(f: impl FnOnce(&mut Local)) {
                 args: false,
                 listed: [[0; 3]; listed::COUNT],
                 switches: [[0; 2]; listed::SWITCHES],
+                title: [0; title::COUNT],
+                title_seen: [(0, 0, 0, 0); title::SLOTS],
             })
         });
         f(l);
@@ -1729,6 +1741,83 @@ pub(crate) mod listed {
         "cleared: textures changed",
         "cleared: full",
     ];
+}
+
+/// The classes of the part "the title's slot of a cached entry" of a table's
+/// making (issue #148, `VICTORY_CALL_KINDS=1`): what an entry did there, and
+/// whether the same title slot with the same view and the same read came in
+/// the same list already (a table of other words over the same slots, or the
+/// same slots made again).
+pub(crate) mod title {
+    /// A cached entry: no title slot, or not a texture view.
+    pub(crate) const CACHED_NONE: u8 = 0;
+    /// A cached entry, noted already for this slot and read: only checked.
+    pub(crate) const CACHED_KNOWN: u8 = 1;
+    /// A cached entry whose ready mark only changed: noted.
+    pub(crate) const CACHED_NOTED: u8 = 2;
+    /// A cached entry tabled and mirrored, first time in this list.
+    pub(crate) const CACHED_FIRST: u8 = 3;
+    /// A cached entry tabled and mirrored, the same slot, view and read again in this list.
+    pub(crate) const CACHED_AGAIN: u8 = 4;
+    /// An entry made: a texture view tabled and mirrored, first time in this list.
+    pub(crate) const MADE_FIRST: u8 = 5;
+    /// An entry made: the same slot, view and read again in this list.
+    pub(crate) const MADE_AGAIN: u8 = 6;
+    /// An entry made: no title slot, or not a texture view.
+    pub(crate) const MADE_NONE: u8 = 7;
+    pub(crate) const COUNT: usize = 8;
+    pub(super) const SLOTS: usize = 1024;
+    pub(super) const NAMES: [&str; COUNT] = [
+        "cached, nothing (not a texture or no title slot)",
+        "cached, its slot noted already (checked only)",
+        "cached, only its ready mark noted",
+        "cached, tabled and mirrored, first in the list",
+        "cached, tabled and mirrored, again in the list",
+        "made, tabled and mirrored, first in the list",
+        "made, tabled and mirrored, again in the list",
+        "made, nothing (not a texture or no title slot)",
+    ];
+}
+
+/// [`title::NAMES`]: entries.
+static TITLE: [AtomicU64; title::COUNT] = [const { AtomicU64::new(0) }; title::COUNT];
+
+/// An entry's title part took `class` ([`title`]). For the tabled classes,
+/// `again` is worked out here from (recording, slot, read, record words).
+#[inline]
+pub(crate) fn title_class(class: u8, recording: u64, slot: u32, read: bool, words: [u32; 3]) {
+    if !kinds_on() {
+        return;
+    }
+    with_local(|l| {
+        let class = match class {
+            title::CACHED_FIRST | title::MADE_FIRST => {
+                let key = (recording, slot, u32::from(read), words[1] ^ words[2].rotate_left(16));
+                let at = (slot as usize ^ (recording as usize).wrapping_mul(0x9e37_79b9)) % title::SLOTS;
+                if l.title_seen[at] == key {
+                    if class == title::CACHED_FIRST { title::CACHED_AGAIN } else { title::MADE_AGAIN }
+                } else {
+                    l.title_seen[at] = key;
+                    class
+                }
+            }
+            other => other,
+        };
+        l.title[usize::from(class).min(title::COUNT - 1)] += 1;
+    });
+}
+
+/// The line of [`TITLE`], per frame.
+fn title_line(frames: f64) {
+    let n = TITLE.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+    if n.iter().all(|&c| c == 0.0) {
+        return;
+    }
+    let by: Vec<String> = title::NAMES.iter().zip(&n).map(|(name, c)| format!("{name}: {c:.0}")).collect();
+    tracing::info!(
+        "title slots of tables made anew per frame (VICTORY_CALL_KINDS, all threads, entries): {}",
+        by.join("; ")
+    );
 }
 
 /// `crate::shadow::buffers_changed`, `crate::resource::texture_changes` at the last line.
@@ -2144,6 +2233,7 @@ pub(crate) fn log(frames: f64) {
     kinds_line(frames);
     parts_lines(frames);
     listed_line(frames);
+    title_line(frames);
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
