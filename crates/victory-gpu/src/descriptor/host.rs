@@ -3931,6 +3931,15 @@ impl HostHeap {
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
     pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> MakeListed {
+        #[cfg(feature = "diagnostics")]
+        let began = crate::copystat::listed_begin();
+        let made = self.make_listed_inner(recording, words, index);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::listed_end(began);
+        made
+    }
+
+    fn make_listed_inner(&self, recording: u64, words: [u32; 3], index: u32) -> MakeListed {
         if self.sampler || words[0] != super::VIEW_TAG {
             return MakeListed::Empty;
         }
@@ -3958,6 +3967,24 @@ impl HostHeap {
                     && views.buf_gen == buf_gen
                     && views.tex_gen == tex_gen
                     && (2 * views.entries.len() as u32) < ListViews::SLOTS.saturating_sub(512);
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::listed as l;
+                    let why = if keep {
+                        l::KEPT
+                    } else if !list_views_keep() {
+                        l::KEEP_OFF
+                    } else if frame.saturating_sub(views.cleared_frame) >= 40 {
+                        l::AGE
+                    } else if views.buf_gen != buf_gen {
+                        l::BUFFERS
+                    } else if views.tex_gen != tex_gen {
+                        l::TEXTURES
+                    } else {
+                        l::FULL
+                    };
+                    crate::copystat::listed_switch(why, views.entries.len());
+                }
                 if !keep {
                     views.index.clear();
                     views.entries.clear();
@@ -3984,17 +4011,28 @@ impl HostHeap {
                 let entry = &mut views.entries[entry_idx as usize];
                 if entry.recording != recording {
                     if !super::record_alive(words) {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::listed_way(crate::copystat::listed::HIT_GONE);
                         return MakeListed::Empty;
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::listed_way(crate::copystat::listed::HIT_CHECKED);
                     entry.recording = recording;
                     entry.listed.ready = (0, 0, false);
                     entry.listed.tabled = None;
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::listed_way(crate::copystat::listed::HIT_SAME);
                 }
                 entry_idx as usize
             } else {
                 let Some(view) = super::view_at(words[1], words[2]) else {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::listed_way(crate::copystat::listed::NO_VIEW);
                     return MakeListed::Empty;
                 };
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::listed_way(crate::copystat::listed::NOT_KEPT);
                 let at = 2 * views.entries.len() as u32;
                 // Transient per-draw ring-buffer CBVs are handled directly on the
                 // dynamic slot via `constant_raw_at_known` without polluting
@@ -4034,8 +4072,12 @@ impl HostHeap {
                 views.entries.push(ListView { recording, view, at, twin, kept, listed });
                 views.index.insert(key, entry_idx);
                 views.fast[fslot] = (key, entry_idx);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::listed_way(crate::copystat::listed::MADE);
                 entry_idx as usize
             };
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::listed_found();
             let made = &views.entries[entry_idx];
             let main_dst = self.cpu(index).ptr;
             let main_src = views.slot(made.at).ptr;

@@ -5343,3 +5343,33 @@ threads; 6.2 to 7.9 ms of them on the frame's chain):
 - Very few tables are the same (address, size, records) as one made earlier in the frame (36) or in the frame before (17).
 - Tables walked again after the list's epoch moved: 119 a frame.
 - The title's mip routine: 0.004 ms a frame.
+
+### A descriptor table ready for the reader that made it (issue #148, 2026-12-15)
+
+At the pool of the boat save, a list makes some 14,000 descriptor tables a frame anew, and walks a known table again
+(`State::tables`) about 7,500 times a frame. 5,300 of those walks were counted as "never made ready": the table had
+just been made and no reader had been noted as having it ready.
+
+**Switch.** `VICTORY_READY_AT_MAKING`, on; `=0`: a table made anew has no reader noted, as before (read once; A/B-able
+by that name). A table made anew is noted ready for the reader that made it, as a walk would leave it (the list's
+epoch taken after the entries; whether they read the depth target the draw only tests, for that table alone). Only
+where the making goes through every entry such a walk goes through: no indexed entry and no unordered view, and every
+entry other than a constant buffer on a descriptor of its own, the one the making reads for it, decided once per
+shader's plan (`TableGroup::ready_at_making`). A table forgotten at its making (an entry with no view) is not noted.
+
+**What it does at the pool: nothing it was meant to.** With it on (counting run ptc0), the "never made ready" walks
+fall from 5,300 to 1, but the "this reader not among its four" walks rise from 1,400 to 6,500, and the walks' time
+stays 6.7-7.1 ms a frame on all threads: the reader that takes a table up again is nearly never the one that made it
+(another stage's plan, mostly). The filmed series `ptb` (3 rounds by turns, ray tracing on) read pool 42.6 → 42.9 fps,
+p90 low 31.2 → 32.9, café 64.2 → 63.9, interview 89.4 → 89.4, films alike, no card line; with no walk taken away,
+that gap is not the switch's.
+
+**Diagnostics.** With `VICTORY_CALL_KINDS=1`, the line "list views per frame" says how the entries of tables made anew
+find their view in the thread's cache of views (`make_listed`): found in this recording, found and checked alive,
+made and kept, not kept, with the time of each; and what became of the cache when its thread met another recording
+(kept, or cleared, and why). At the pool (runs pta1, pta2, ptc0): of 18-21 ms a frame on all threads, 14-16 ms are
+views made again after a clear, which `buffers_changed` causes 15-16 times a frame. Most of those are views of placed
+buffers the title writes anew; only about a tenth had been made by the same thread before its last clear, so a cache
+kept per thread across lists and frames would find little. Checking that a record is still alive (`record_alive`)
+costs 0.4 ms. The making's part "the title's slot of a cached entry" times the noting and mirroring of the title's own
+slots (0.6 µs a table).
