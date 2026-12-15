@@ -5402,3 +5402,27 @@ save, ray tracing on, per frame on all threads (runs ptg1 with `=0`, ptg2 on):
 Series pth and pti (6 rounds by turns, filmed): pool 42.6 -> 42.8 fps, p90 low 31.9 -> 31.9. Café 63.8 -> 63.6 (lower
 in the three pairs of pth, higher in the three of pti), interview 89.3 -> 89.2. Films alike, no card line. The time
 saved is about 0.6 ms a frame on all recording threads, too little to show as fps.
+
+#### The hair's colour tables read when their copy is recorded (`VICTORY_HAIR_TABLES`, on)
+
+Issue #66, after iceboerg00/larp-amd PR #1322 (its three commits: a847980d7, 1b679c163, 0785aff8d), itself after
+larpcity/larp #3450. The title keeps the colours of the hair on screen in two small textures, a row for each, and
+copies both whole from a buffer every frame. A copy out of title memory into a texture goes through an upload buffer
+filled at the list's submission (`copy_texture_region`, `HostList::defer_fill_buffer`). By then the title can have
+the next frame's rows in that buffer, and a hair whose entry still named its old row took another's colour for a
+frame: hair, wigs and beards, most at a 30 fps cap (larp's #3450 and #4295).
+
+The hair resolve (`CS_ResolveToGBufferTiled_0` to `_7`, eight programs known by their hash) names the two textures in
+its first descriptor table, at bytes 31*32 and 32*32. Each of its dispatches, direct or indirect, notes them
+(`crate::hairtables`). A buffer-to-texture copy into either is then read when it is recorded (`HostList::fill_now`);
+with written-down lists (`VICTORY_THIN=1`) that is when our thread translates the call, still ahead of the
+submission. Every other copy is as before. Two differences from larp:
+- a copy whose list already holds a step that writes any of its source (a buffer copy, a copy at its place, shader
+  writes, or title memory copied on the CPU) is left to the submission, as before, and counted apart;
+- larp forgets a released texture at the resource's drop. Here each noted table keeps the serial of its host copy,
+  and a copy counts as one into a table only if its destination still has that host copy. A texture made later at
+  the same address is copied as any other.
+
+`VICTORY_HAIR_TABLES=0` reads them at the submission as before (A/B-able with `VICTORY_AB` in diagnostics builds).
+The log says when the first resolve names the tables, then at each power of two how many copies were read when
+recorded and how many were left to the submission. No shader change, no new setting in the cache key.
