@@ -9110,7 +9110,8 @@ impl<'a> Lower<'a> {
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let index = self.s.m.bin(c, Bin::LShr, at, shift);
-        Ok(self.listed(root, sampler, index))
+        let slot = self.x.native.layout.get(a.param).map(|p| p.slot);
+        Ok(self.listed(root, sampler, index, slot, None))
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -9151,7 +9152,11 @@ impl<'a> Lower<'a> {
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let index = self.s.m.bin(c, Bin::LShr, addr, shift);
-        Ok(self.listed(root, sampler, index))
+        // The byte offset from the table's dword, when the code fixes it.
+        let fixed = (a.dynamic.is_none() && matches!(soffset, Operand::Scalar { code: NULL, .. }))
+            .then(|| a.offset.wrapping_add(*offset as u32).wrapping_add(4 * u32::from(first)));
+        let slot = self.x.native.layout.get(a.param).map(|p| p.slot);
+        Ok(self.listed(root, sampler, index, slot, fixed))
     }
 
     /// Whether this program reads its tables of views as lists
@@ -9167,8 +9172,22 @@ impl<'a> Lower<'a> {
     /// a word in [`super::shader::SLOT_TABLES`]: the slot that word holds.
     /// Either way the caller clamps it as a slot (`raw_twin`, `heap_handle_at`,
     /// the strides' bound).
-    fn listed(&mut self, root: RootType, sampler: bool, index: V) -> V {
-        if sampler || root != RootType::Table || !self.lists_tables() {
+    ///
+    /// `slot` and `fixed`: the table's root parameter and the byte offset from its dword
+    /// when the code fixes it, for `VICTORY_LISTS_SIZES` (`super::shader::with_list_reads`)
+    /// and `VICTORY_LISTS_SIGNATURE=K` (`super::shader::lists_consts`).
+    fn listed(&mut self, root: RootType, sampler: bool, index: V, slot: Option<u8>, fixed: Option<u32>) -> V {
+        if sampler || root != RootType::Table || self.x.native.stage != HwStage::Cs {
+            return index;
+        }
+        if let Some(slot) = slot {
+            super::shader::note_list_read(slot, fixed);
+        }
+        let k = super::shader::lists_consts();
+        if k > 0 && !self.lists_tables() {
+            return self.list_consts_added(index, fixed, k);
+        }
+        if !self.lists_tables() {
             return index;
         }
         let c = self.cur;
@@ -9198,6 +9217,30 @@ impl<'a> Lower<'a> {
         let byte = self.s.m.bin(c, Bin::Shl, index, two);
         let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
         self.raw_dwords(h, byte, 1)[0]
+    }
+
+    /// `VICTORY_LISTS_SIGNATURE=K` (`super::shader::lists_consts`): `index` plus root
+    /// constant `entry % K` of the `k` the host binds at 0 (constant 0 for an entry picked at
+    /// run time), plus all `k` at the first read, each loaded in the entry block at a fixed
+    /// place, as list words passed as root constants would be.
+    fn list_consts_added(&mut self, index: V, fixed: Option<u32>, k: u32) -> V {
+        let c = self.cur;
+        let h = self.s.list_consts_handle(k);
+        let entry = self.s.entry;
+        let load = |me: &mut Self, n: u32| {
+            let row = me.s.m.i32(n / 4);
+            let r = me.s.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, me.s.t.cbuf_ret, 59, &[h, row]);
+            me.s.m.extract(entry, r, n % 4)
+        };
+        let mut x = load(self, fixed.map_or(0, |b| (b / 32) % k));
+        if !self.s.list_consts_all {
+            self.s.list_consts_all = true;
+            for n in 0..k {
+                let v = load(self, n);
+                x = self.s.m.bin(c, Bin::Add, x, v);
+            }
+        }
+        self.s.m.bin(c, Bin::Add, index, x)
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

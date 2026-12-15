@@ -396,12 +396,17 @@ const _: () = assert!(crate::host::SCRATCH_CHUNK == victory_shader::emit::LIST_W
 /// `VICTORY_INDEX_TABLES` off, the card then runs the default translations under
 /// the list form's root signature: what the signature and its bind cost alone,
 /// without a read of the lists.
+/// `=1` only: other values are [`victory_shader::emit::lists_consts`]' K.
 pub(crate) fn lists_signature() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on("VICTORY_LISTS_SIGNATURE");
+        let on = std::env::var("VICTORY_LISTS_SIGNATURE").is_ok_and(|v| v.trim() == "1");
         if on {
             tracing::info!(on, "list words' root parameter without a read of them (VICTORY_LISTS_SIGNATURE)");
+        }
+        let k = victory_shader::emit::lists_consts();
+        if k > 0 {
+            tracing::info!(k, "list words as K root constants at 0, read by compute programs (VICTORY_LISTS_SIGNATURE)");
         }
         on
     })
@@ -440,6 +445,9 @@ pub(crate) struct Stage {
     /// [`Stage::lists`] is there for [`lists_signature`] alone: the shader does not
     /// read the lists, its tables' dwords stay the heap's.
     pub(crate) lists_unread: bool,
+    /// The root parameter of `VICTORY_LISTS_SIGNATURE=K`'s K root constants
+    /// ([`victory_shader::emit::lists_consts`]), bound at 0 (`draw::index_tables`).
+    pub(crate) list_consts: Option<u32>,
 }
 
 impl Stage {
@@ -553,6 +561,7 @@ impl HostPipeline {
                 root_uavs: Vec::new(),
                 lists: None,
                 lists_unread: false,
+                list_consts: None,
             };
             // `VICTORY_LISTS_SIGNATURE`: the list words' parameter first among the root
             // views, where a program that reads its tables as lists has it (its first
@@ -576,6 +585,26 @@ impl HostPipeline {
                             ShaderRegister: 0,
                             RegisterSpace: USER_DATA_SPACE,
                             Num32BitValues: dwords,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
+            // `VICTORY_LISTS_SIGNATURE=K`: the K root constants a compute program that reads a
+            // table of views reads (the translation adds them to its heap indices).
+            let k = victory_shader::emit::lists_consts();
+            if compute.is_some()
+                && k > 0
+                && t.user_data.iter().any(|u| u.root == victory_shader::RootType::Table)
+            {
+                stage.list_consts = Some(params.len() as u32);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: victory_shader::emit::LIST_CONSTS_REGISTER,
+                            RegisterSpace: USER_DATA_SPACE,
+                            Num32BitValues: k,
                         },
                     },
                     ShaderVisibility: visibility,

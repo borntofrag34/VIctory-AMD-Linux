@@ -5469,3 +5469,24 @@ with the words being written anew at every bind: the same reads cost that much m
 earlier dispatch read. The 26.3.1 RADV invalidates the card's L2 at every barrier after shader writes to a buffer
 (`radv_src_access_flush`: no image, so never coherent), so a fresh word likely comes from memory each time. That is a
 likely reason, not checked.
+
+### List words as root constants: what fits (VICTORY_LISTS_SIGNATURE=K, VICTORY_LISTS_SIZES; off; issue #148, 2026-12-16)
+
+Two more diagnostics, both off, that ask whether a table's words could reach a compute program as root constants,
+which the driver keeps in the wave's user SGPRs, so the program reads no memory for them.
+
+- `VICTORY_LISTS_SIGNATURE=K`, with K from 2 to 32 (`=1` is still the signature alone): a compute program translated
+  without lists that reads a table of views gets K root constants (register 1 of the user data's space), which the host
+  binds at 0 at each bind. It reads them: each table entry adds constant `entry % K` to its heap index, and the first
+  one all K, so that the driver counts all K as used. Off translations are unchanged (counted: 0 of 25,694 differ). It
+  is in the shader cache's key.
+- `VICTORY_LISTS_SIZES=1`: while it translates, a line for each compute program that reads tables of views, with
+  each table's entries fixed in the code (counted once) and its reads of entries picked at run time. In a run whose
+  tables go through the lists' path, a line every 1,200 frames with the binds of each program and the tables made
+  afresh for it.
+
+RADV (26.3.1) gives a compute program 16 user SGPRs. The two heap pointers take 2. If every push constant the program
+reads fits in what is left, plus the one the pointer would take, all of them are inlined. Otherwise it passes a
+pointer, inlines 8 and loads the rest from memory. Of the four programs looked at (`9146291b`, `9938c251`, `17af15c4`,
+`764ca63d`, which read 3 to 6 push constants without lists), K = 4 and 8 stay in SGPRs in all four, with no load of a
+push constant. With K = 12 all four take the pointer and load 2 or 3 of them from memory.
