@@ -678,6 +678,12 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Since the last wait recorded in place of a batch's pass on this list
+    /// (`crate::indirect::open_unclamped`): a dispatch was recorded, a
+    /// draw that may store (`VICTORY_BARRIER_CENSUS=1`'s count of those
+    /// waits, [`UNCLAMPED_AFTER`]).
+    #[cfg(feature = "diagnostics")]
+    since_wait: [bool; 2],
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -5210,10 +5216,22 @@ impl State {
     }
 }
 
+/// Since the last census line (`crate::host::rec`): the waits recorded in
+/// place of a batch's pass (`crate::indirect::open_unclamped`) after a
+/// dispatch on their list (or its first one), after a draw that may store
+/// but no dispatch, and after neither (a copy, or the title's sync after
+/// the last wait's dispatches).
+#[cfg(feature = "diagnostics")]
+pub(crate) static UNCLAMPED_AFTER: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        {
+            self.since_wait[0] = true;
+        }
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -5225,6 +5243,10 @@ impl State {
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
+            #[cfg(feature = "diagnostics")]
+            {
+                self.since_wait[1] = true;
+            }
         }
         if let Some(p) = p
             && p.stages.iter().any(|s| s.shader.probe.is_some())
@@ -5264,6 +5286,10 @@ impl State {
         // Another host list, or this one after its reset ([`windows`]).
         if list.first_use(BATCH_USE) {
             self.batch = None;
+            #[cfg(feature = "diagnostics")]
+            {
+                self.since_wait = [true, false];
+            }
         }
         // A draw after dispatches waits for them.
         if kind != DISPATCH && self.batch.as_ref().is_some_and(|b| b.wrote) {
@@ -5288,6 +5314,16 @@ impl State {
         }
         self.batch = None;
         if plain {
+            #[cfg(feature = "diagnostics")]
+            {
+                let after = match self.since_wait {
+                    [true, _] => 0,
+                    [false, true] => 1,
+                    [false, false] => 2,
+                };
+                UNCLAMPED_AFTER[after].fetch_add(1, Ordering::Relaxed);
+                self.since_wait = [false; 2];
+            }
             crate::indirect::open_unclamped(list);
             self.batch = Some(Batch { table: None, scratch: args.buffer.clone(), wrote: false, waited: false });
             IN_PLACE_INDIRECT[2].fetch_add(u64::from(in_place), Ordering::Relaxed);

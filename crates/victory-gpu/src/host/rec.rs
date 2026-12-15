@@ -333,6 +333,17 @@ pub(crate) mod census {
         let Some((sums, calls, all)) = SUMS.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
+        let after = crate::draw::UNCLAMPED_AFTER
+            .each_ref()
+            .map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+        tracing::info!(
+            "waits in place of a batch's pass (VICTORY_UNCLAMPED), per frame: {:.1} after a \
+             dispatch on their list, {:.1} after a draw that may store and no dispatch, {:.1} \
+             after neither",
+            after[0],
+            after[1],
+            after[2]
+        );
         let mut v: Vec<_> = sums.into_values().collect();
         v.sort_by_key(|a| std::cmp::Reverse(a.0));
         let top: Vec<String> = v.iter().take(24).map(|(n, what)| format!("{what} {:.1}", *n as f64 / frames)).collect();
