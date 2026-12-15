@@ -4091,9 +4091,9 @@ impl HostHeap {
                     if !b.on {
                         return false;
                     }
-                    b.copies.push((main_dst, main_src));
+                    b.push_copy(main_dst, main_src);
                     if has_twin {
-                        b.copies.push((twin_dst, twin_src));
+                        b.push_copy(twin_dst, twin_src);
                         b.set_twin(&self.twins[(index >> 6) as usize], 1u64 << (index & 63));
                     }
                     if dynamic_slot {
@@ -4802,6 +4802,10 @@ impl HostHeap {
     }
 
     fn mirror_inner(&self, index: u32, handle: u64, for_draw: bool, record_change: bool) -> Option<View> {
+        #[cfg(feature = "diagnostics")]
+        let mut lap = if for_draw { crate::copystat::lap_clock() } else { None };
+        #[cfg(feature = "diagnostics")]
+        use crate::copystat::{finer, lap as lapped};
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -4850,11 +4854,15 @@ impl HostHeap {
             return None;
         };
         if shown != key {
+            #[cfg(feature = "diagnostics")]
+            lapped(finer::MIRROR_LOCK, 1, &mut lap);
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
             // (When this slot's lock is let go: a lock at a time.)
             let stale = self.note_buffer_inner(index, Some(&view), for_draw, record_change);
+            #[cfg(feature = "diagnostics")]
+            lapped(finer::MIRROR_NOTE, 1, &mut lap);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
@@ -4939,6 +4947,8 @@ impl HostHeap {
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
                 self.unmake_stale(index, stale);
+                #[cfg(feature = "diagnostics")]
+                lapped(finer::MIRROR_LATER, 1, &mut lap);
                 return Some(view);
             }
             #[cfg(feature = "diagnostics")]
@@ -4947,11 +4957,23 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
+            #[cfg(feature = "diagnostics")]
+            lapped(finer::MIRROR_CHECKS, 1, &mut lap);
             let kept = if later {
                 None
             } else {
                 make_twinned(&view, self.at(index), self.twin(index), self.sampler)
             };
+            #[cfg(feature = "diagnostics")]
+            lapped(
+                match view {
+                    View::Shader(..) if is_texture_view(&view) => finer::MAKE_SHADER,
+                    View::Placed(false, ..) if is_texture_view(&view) => finer::MAKE_PLACED,
+                    _ => finer::MAKE_OTHER,
+                },
+                1,
+                &mut lap,
+            );
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
@@ -4963,7 +4985,11 @@ impl HostHeap {
             self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
+            #[cfg(feature = "diagnostics")]
+            lapped(finer::MIRROR_REST, 1, &mut lap);
             self.unmake_stale(index, stale);
+            #[cfg(feature = "diagnostics")]
+            lapped(finer::MIRROR_STALE, 1, &mut lap);
         }
         Some(view)
     }
@@ -5030,6 +5056,23 @@ impl HostHeap {
     /// would find before it did nothing for one that holds no view.
     pub(crate) fn shows_none(&self, index: u32) -> bool {
         self.made.get(index).unwrap_or(0) == 0
+    }
+
+    /// Whether title slot `index` shows the view of the record at `handle`
+    /// already, as [`HostHeap::mirror`]'s quick path finds it
+    /// (`VICTORY_QUICK_MIRROR`): nothing to make there again. (Diagnostics:
+    /// the mirror counted by path, issue #148.)
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn shows_record(&self, index: u32, handle: u64) -> bool {
+        if index >= self.count || !quick_mirror() {
+            return false;
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        tag == VIEW_TAG
+            && self.quick.get(index as usize).is_some_and(|k| {
+                k.load(std::sync::atomic::Ordering::Acquire) == u64::from(generation) << 32 | u64::from(i)
+            })
     }
 
     /// Slot `index` is made from record `key` and stays so (0: not). Under
@@ -8746,6 +8789,9 @@ pub(crate) fn table_batch() -> bool {
 
 struct TableBatch {
     on: bool,
+    /// The copies go to `to_starts` and `from_starts` as they come, one
+    /// descriptor a range ([`flat_copies`]; read at [`copies_begin`]).
+    flat: bool,
     copies: Vec<(usize, usize)>,
     /// Coalesced `(word_ptr, bitmask)` twin bitmap updates flushed once per
     /// 64-slot word in `copies_flush` to avoid per-slot `lock or` cache-line
@@ -8767,6 +8813,7 @@ impl Default for TableBatch {
     fn default() -> Self {
         Self {
             on: false,
+            flat: false,
             copies: Vec::new(),
             twin_sets: Vec::new(),
             retired: Vec::new(),
@@ -8785,9 +8832,19 @@ impl TableBatch {
     #[inline]
     fn copy(&mut self, to: usize, from: usize) -> bool {
         if self.on {
-            self.copies.push((to, from));
+            self.push_copy(to, from);
         }
         self.on
+    }
+
+    #[inline]
+    fn push_copy(&mut self, to: usize, from: usize) {
+        if self.flat {
+            self.to_starts.push(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: to });
+            self.from_starts.push(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: from });
+        } else {
+            self.copies.push((to, from));
+        }
     }
 
     #[inline]
@@ -8892,6 +8949,7 @@ pub(crate) fn copies_begin(recording: u64) -> TableBatchGuard {
         TABLE_BATCH.with(|b| {
             let mut b = b.borrow_mut();
             b.on = true;
+            b.flat = flat_copies();
             if recording == 0 || b.kept_recording != recording {
                 b.kept_seen = [0; 64];
                 b.kept_recording = recording;
@@ -8901,6 +8959,15 @@ pub(crate) fn copies_begin(recording: u64) -> TableBatchGuard {
     } else {
         TableBatchGuard { active: false }
     }
+}
+
+/// Whether a table's batch of descriptor copies goes to `CopyDescriptors` as
+/// it came, one descriptor a range (`VICTORY_FLAT_COPIES`, on; `=0`: joined
+/// into ranges first, as before). The sources are scattered (the list's
+/// cache of views, null descriptors): the driver copies them one at a time
+/// either way, and the ranges cost more to find than they save (issue #148).
+pub(crate) fn flat_copies() -> bool {
+    crate::toggled!("VICTORY_FLAT_COPIES")
 }
 
 fn fill_ranges(
@@ -8923,11 +8990,16 @@ fn fill_ranges(
 }
 
 fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
-    let (mut copies, mut twin_sets, mut retired, mut kept_dynamic, mut to_starts, mut to_sizes, mut from_starts, mut from_sizes) =
+    #[cfg(feature = "diagnostics")]
+    let mut lap = crate::copystat::lap_clock();
+    #[cfg(feature = "diagnostics")]
+    use crate::copystat::{finer, lap as lapped};
+    let (flat, mut copies, mut twin_sets, mut retired, mut kept_dynamic, mut to_starts, mut to_sizes, mut from_starts, mut from_sizes) =
         TABLE_BATCH.with(|b| {
             let mut b = b.borrow_mut();
             b.on = false;
             (
+                b.flat,
                 std::mem::take(&mut b.copies),
                 std::mem::take(&mut b.twin_sets),
                 std::mem::take(&mut b.retired),
@@ -8938,6 +9010,10 @@ fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
                 std::mem::take(&mut b.from_sizes),
             )
         });
+    #[cfg(feature = "diagnostics")]
+    lapped(finer::FLUSH_TAKEN, 1, &mut lap);
+    #[cfg(feature = "diagnostics")]
+    let words = twin_sets.len() as u64;
     for (word, mask) in twin_sets.drain(..) {
         // SAFETY: `TableBatchGuard` is scoped inside `State::tables` while the
         // `HostHeap` owning `self.twins` / `self.strides_nonzero` is borrowed and live.
@@ -8945,6 +9021,10 @@ fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
             (&*word).fetch_or(mask, std::sync::atomic::Ordering::AcqRel);
         }
     }
+    #[cfg(feature = "diagnostics")]
+    lapped(finer::FLUSH_BITS, words, &mut lap);
+    #[cfg(feature = "diagnostics")]
+    let kept_n = kept_dynamic.len() as u64;
     if !kept_dynamic.is_empty() {
         if let Some(out) = keep_out {
             out.append(&mut kept_dynamic);
@@ -8955,34 +9035,48 @@ fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
     } else if keep_out.is_none() {
         TABLE_BATCH.with(|b| b.borrow_mut().kept_recording = 0);
     }
-    if !copies.is_empty()
+    #[cfg(feature = "diagnostics")]
+    lapped(finer::FLUSH_KEPT, kept_n, &mut lap);
+    if !(if flat { to_starts.is_empty() } else { copies.is_empty() })
         && let Some(host) = host()
     {
-        static STEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        // SAFETY: a plain query.
-        let step = *STEP.get_or_init(|| unsafe {
-            host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize
-        });
-        fill_ranges(step, copies.iter().map(|c| c.0), &mut to_starts, &mut to_sizes);
-        fill_ranges(step, copies.iter().map(|c| c.1), &mut from_starts, &mut from_sizes);
+        if !flat {
+            static STEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            // SAFETY: a plain query.
+            let step = *STEP.get_or_init(|| unsafe {
+                host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize
+            });
+            fill_ranges(step, copies.iter().map(|c| c.0), &mut to_starts, &mut to_sizes);
+            fill_ranges(step, copies.iter().map(|c| c.1), &mut from_starts, &mut from_sizes);
+        }
+        #[cfg(feature = "diagnostics")]
+        lapped(finer::FLUSH_RANGES, 1, &mut lap);
         // SAFETY: slots of our view heaps and non-shader-visible CPU descriptor heaps;
         // equal total descriptor count on both sides.
         unsafe {
             host.device.CopyDescriptors(
                 to_starts.len() as u32,
                 to_starts.as_ptr(),
-                Some(to_sizes.as_ptr()),
+                (!flat).then_some(to_sizes.as_ptr()),
                 from_starts.len() as u32,
                 from_starts.as_ptr(),
-                Some(from_sizes.as_ptr()),
+                (!flat).then_some(from_sizes.as_ptr()),
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             );
         }
+        #[cfg(feature = "diagnostics")]
+        lapped(finer::END_COPY, if flat { to_starts.len() } else { copies.len() } as u64, &mut lap);
     }
+    #[cfg(feature = "diagnostics")]
+    let retired_n = retired.len() as u64;
     if !retired.is_empty() {
         crate::host::retire_resources(retired.drain(..));
     }
+    #[cfg(feature = "diagnostics")]
+    lapped(finer::FLUSH_RETIRED, retired_n, &mut lap);
     copies.clear();
+    to_starts.clear();
+    from_starts.clear();
     retired.clear();
     kept_dynamic.clear();
     TABLE_BATCH.with(|b| {
@@ -9012,6 +9106,8 @@ fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
             b.from_sizes = from_sizes;
         }
     });
+    #[cfg(feature = "diagnostics")]
+    lapped(finer::FLUSH_BACK, 1, &mut lap);
 }
 
 #[cfg(test)]
@@ -9025,6 +9121,29 @@ mod table_batch_tests {
         fill_ranges(32, [100, 132, 164, 500, 532, 100].into_iter(), &mut starts, &mut sizes);
         let got: Vec<(usize, u32)> = starts.iter().map(|h| h.ptr).zip(sizes.iter().copied()).collect();
         assert_eq!(got, vec![(100, 3), (500, 2), (100, 1)]);
+    }
+
+    /// `VICTORY_FLAT_COPIES` (on): a table's copies go to the driver as they
+    /// came, the same descriptor pairs the ranges would make. (Fails at `=0`.)
+    #[test]
+    fn a_batch_hands_its_copies_as_they_came() {
+        // One table's copies: the sources scattered, a run in the middle.
+        let pairs = vec![(1000, 50_000), (1032, 70_000), (1064, 70_032), (1096, 9_000), (2000, 9_032)];
+        let mut b = super::TableBatch { on: true, flat: super::flat_copies(), ..Default::default() };
+        for &(to, from) in &pairs {
+            assert!(b.copy(to, from));
+        }
+        assert!(b.copies.is_empty(), "the copies wait to be joined into ranges (VICTORY_FLAT_COPIES=0)");
+        let flat: Vec<(usize, usize)> = b.to_starts.iter().zip(&b.from_starts).map(|(t, f)| (t.ptr, f.ptr)).collect();
+        assert_eq!(flat, pairs);
+        let (mut to, mut to_sizes, mut from, mut from_sizes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        fill_ranges(32, pairs.iter().map(|c| c.0), &mut to, &mut to_sizes);
+        fill_ranges(32, pairs.iter().map(|c| c.1), &mut from, &mut from_sizes);
+        let each = |starts: &[super::D3D12_CPU_DESCRIPTOR_HANDLE], sizes: &[u32]| -> Vec<usize> {
+            starts.iter().zip(sizes).flat_map(|(s, &n)| (0..n as usize).map(move |k| s.ptr + k * 32)).collect()
+        };
+        let ranged: Vec<(usize, usize)> = each(&to, &to_sizes).into_iter().zip(each(&from, &from_sizes)).collect();
+        assert_eq!(ranged, flat);
     }
 }
 

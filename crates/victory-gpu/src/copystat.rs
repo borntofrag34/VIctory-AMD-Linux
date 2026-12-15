@@ -1416,6 +1416,8 @@ struct Local {
     listed: [[u64; 3]; listed::COUNT],
     /// [`listed_switch`]: per way, switches, entries held then.
     switches: [[u64; 2]; listed::SWITCHES],
+    /// [`sub`]: per finer part of a table's making, entries and ns.
+    sub: [[u64; 2]; finer::COUNT],
 }
 
 impl Local {
@@ -1461,6 +1463,13 @@ impl Local {
                 }
             }
         }
+        for (all, own) in FINER.iter().zip(&mut self.sub) {
+            for (all, own) in all.iter().zip(own.iter_mut()) {
+                if *own != 0 {
+                    all.fetch_add(std::mem::take(own), Relaxed);
+                }
+            }
+        }
         self.marks = 0;
     }
 }
@@ -1485,6 +1494,7 @@ fn with_local(f: impl FnOnce(&mut Local)) {
                 args: false,
                 listed: [[0; 3]; listed::COUNT],
                 switches: [[0; 2]; listed::SWITCHES],
+                sub: [[0; 2]; finer::COUNT],
             })
         });
         f(l);
@@ -1512,6 +1522,11 @@ pub(crate) fn parts() -> Parts {
 }
 
 impl Parts {
+    /// The ns since the last mark (0: not timed).
+    pub(crate) fn since(&self) -> u64 {
+        self.last.map_or(0, |last| last.elapsed().as_nanos() as u64)
+    }
+
     /// `part` ends here.
     pub(crate) fn mark(&mut self, part: usize) {
         let Some(last) = self.last else { return };
@@ -1729,6 +1744,177 @@ pub(crate) mod listed {
         "cleared: textures changed",
         "cleared: full",
     ];
+}
+
+/// Finer parts of a table's making (issue #148, `VICTORY_CALL_KINDS=1`):
+/// what an entry did in the part "the title's slot of a cached entry", and
+/// the parts "slots taken", "descriptors written" and "after its entries"
+/// cut finer. (Names without ':' or ';': the line's separators.)
+pub(crate) mod finer {
+    /// A cached entry: no title slot, or not a texture view.
+    pub(crate) const CACHED_NONE: u8 = 0;
+    /// A cached entry, noted already for this slot and read: only checked.
+    pub(crate) const CACHED_KNOWN: u8 = 1;
+    /// A cached entry whose ready mark only changed: noted.
+    pub(crate) const CACHED_NOTED: u8 = 2;
+    /// A cached entry tabled and mirrored.
+    pub(crate) const CACHED_TABLED: u8 = 3;
+    /// An entry made: a texture view tabled and mirrored.
+    pub(crate) const MADE_TABLED: u8 = 4;
+    /// An entry made: no title slot, or not a texture view.
+    pub(crate) const MADE_NONE: u8 = 5;
+    /// Of [`CACHED_TABLED`]: the time of `texture_slot_tabled` alone.
+    pub(crate) const TABLED_ALONE: u8 = 6;
+    /// Of [`CACHED_TABLED`] read: the mirror found the slot showing the record already.
+    pub(crate) const MIRROR_SHOWN: u8 = 7;
+    /// Of [`CACHED_TABLED`] read: the mirror made the slot (another view, or none).
+    pub(crate) const MIRROR_MADE: u8 = 8;
+    /// Slots: the known table not found, the dynamic slots taken.
+    pub(crate) const SLOTS_TAKEN: u8 = 9;
+    /// Slots: the table noted in `fresh_tables`.
+    pub(crate) const SLOTS_NOTED: u8 = 10;
+    /// Slots: the diagnostics count of tables made (`table_made`).
+    pub(crate) const SLOTS_COUNTED: u8 = 11;
+    /// Slots: the title's slots marked a table's (`slot_tabled_range`).
+    pub(crate) const SLOTS_TITLE: u8 = 12;
+    /// Slots: switches, the recording, `copies_begin`.
+    pub(crate) const SLOTS_BEGIN: u8 = 13;
+    /// Writes: a cached entry's word.
+    pub(crate) const WRITE_CACHED: u8 = 14;
+    /// Writes: a made entry's word and view.
+    pub(crate) const WRITE_MADE: u8 = 15;
+    /// After the entries: `finish_into` (`copies_flush`).
+    pub(crate) const END_FLUSH: u8 = 16;
+    /// Of [`END_FLUSH`]: `CopyDescriptors` (entries: the descriptors copied).
+    pub(crate) const END_COPY: u8 = 17;
+    /// After the entries: the rest (`forget`, `made`).
+    pub(crate) const END_REST: u8 = 18;
+    /// Of [`END_FLUSH`]: the batch taken from the thread.
+    pub(crate) const FLUSH_TAKEN: u8 = 19;
+    /// Of [`END_FLUSH`]: the twin and stride bits set (entries: words).
+    pub(crate) const FLUSH_BITS: u8 = 20;
+    /// Of [`END_FLUSH`]: the resources kept for the list (entries: resources).
+    pub(crate) const FLUSH_KEPT: u8 = 21;
+    /// Of [`END_FLUSH`]: the ranges of the copies.
+    pub(crate) const FLUSH_RANGES: u8 = 22;
+    /// Of [`END_FLUSH`]: resources let go (entries: resources).
+    pub(crate) const FLUSH_RETIRED: u8 = 23;
+    /// Of [`END_FLUSH`]: the batch's vectors given back to the thread.
+    pub(crate) const FLUSH_BACK: u8 = 24;
+    /// A mirror for a draw that makes its slot (`HostHeap::mirror_inner`):
+    /// the record read and the slot's lock taken.
+    pub(crate) const MIRROR_LOCK: u8 = 25;
+    /// Of it: the views of the memory it shows told (`note_buffer_inner`).
+    pub(crate) const MIRROR_NOTE: u8 = 26;
+    /// Of it: the view made, a shader view of a texture object.
+    pub(crate) const MAKE_SHADER: u8 = 27;
+    /// Of it: the view made, a view of a texture the title placed.
+    pub(crate) const MAKE_PLACED: u8 = 28;
+    /// Of it: the view made, another view.
+    pub(crate) const MAKE_OTHER: u8 = 29;
+    /// Of it: put in place, twin, kept resource, keys.
+    pub(crate) const MIRROR_REST: u8 = 30;
+    /// Of it: the stale slots let go (`unmake_stale`).
+    pub(crate) const MIRROR_STALE: u8 = 31;
+    /// Of it: the slot shown later (a texture new to it), not made.
+    pub(crate) const MIRROR_LATER: u8 = 32;
+    /// Of it: the checks before the making (kept views, shown later).
+    pub(crate) const MIRROR_CHECKS: u8 = 33;
+    pub(crate) const COUNT: usize = 34;
+    pub(super) const NAMES: [&str; COUNT] = [
+        "title, cached, nothing (not a texture or no title slot)",
+        "title, cached, its slot noted already (checked only)",
+        "title, cached, only its ready mark noted",
+        "title, cached, tabled and mirrored",
+        "title, made, tabled and mirrored",
+        "title, made, nothing (not a texture or no title slot)",
+        "title, of cached tabled, texture_slot_tabled alone",
+        "title, of cached tabled read, mirror, the slot shows the record already",
+        "title, of cached tabled read, mirror, the slot made again",
+        "slots, known table not found, dynamic slots taken",
+        "slots, noted in fresh_tables",
+        "slots, diagnostics count table_made",
+        "slots, title slots marked (slot_tabled_range)",
+        "slots, switches, recording, copies_begin",
+        "writes, a cached entry's word",
+        "writes, a made entry's word and view",
+        "end, finish_into (copies_flush)",
+        "end, of it CopyDescriptors (descriptors)",
+        "end, the rest (forget, made)",
+        "end, of it the batch taken",
+        "end, of it twin and stride bits set (words)",
+        "end, of it resources kept for the list (resources)",
+        "end, of it the copies' ranges",
+        "end, of it resources let go (resources)",
+        "end, of it the vectors given back",
+        "mirror made, record read and lock taken",
+        "mirror made, memory told (note_buffer_inner)",
+        "mirror made, view made, texture object",
+        "mirror made, view made, placed texture",
+        "mirror made, view made, other",
+        "mirror made, put, twin, kept, keys",
+        "mirror made, stale slots let go",
+        "mirror made, shown later instead (new texture)",
+        "mirror made, checks before the making",
+    ];
+}
+
+/// [`finer::NAMES`]: entries, ns.
+static FINER: [[AtomicU64; 2]; finer::COUNT] = [const { [const { AtomicU64::new(0) }; 2] }; finer::COUNT];
+
+/// `n` entries of finer part `class` ([`finer`]) took `ns`.
+#[inline]
+pub(crate) fn sub(class: u8, n: u64, ns: u64) {
+    if !kinds_on() {
+        return;
+    }
+    with_local(|l| {
+        let c = &mut l.sub[usize::from(class).min(finer::COUNT - 1)];
+        c[0] += n;
+        c[1] += ns;
+    });
+}
+
+/// A clock for [`lap`]s: `None` without `VICTORY_CALL_KINDS=1`.
+#[inline]
+pub(crate) fn lap_clock() -> Option<crate::clock::Instant> {
+    kinds_on().then(crate::clock::Instant::now)
+}
+
+/// `n` entries of finer part `class` took the time since `at`, which moves to now.
+#[inline]
+pub(crate) fn lap(class: u8, n: u64, at: &mut Option<crate::clock::Instant>) {
+    if let Some(at) = at {
+        let now = crate::clock::Instant::now();
+        sub(class, n, now.duration_since(*at).as_nanos() as u64);
+        *at = now;
+    }
+}
+
+/// [`sub`] of one entry, timed from `at` (ns of `parts` since its last mark)
+/// to now; returns now.
+#[inline]
+pub(crate) fn sub_since(class: u8, parts: &Parts, at: u64) -> u64 {
+    let now = parts.since();
+    sub(class, 1, now.saturating_sub(at));
+    now
+}
+
+/// The line of [`FINER`], per frame.
+fn finer_line(frames: f64) {
+    let n = FINER.each_ref().map(|c| c.each_ref().map(|v| v.swap(0, Relaxed) as f64));
+    if n.iter().all(|c| c[0] == 0.0) {
+        return;
+    }
+    let by: Vec<String> = finer::NAMES
+        .iter()
+        .zip(&n)
+        .map(|(name, c)| format!("{name}: {:.0} ({:.2} ms, {:.0} ns each)", c[0] / frames, c[1] / 1e6 / frames, c[1] / c[0].max(1.0)))
+        .collect();
+    tracing::info!(
+        "tables made anew by finer part per frame (VICTORY_CALL_KINDS, all threads, entries): {}",
+        by.join("; ")
+    );
 }
 
 /// `crate::shadow::buffers_changed`, `crate::resource::texture_changes` at the last line.
@@ -2144,6 +2330,7 @@ pub(crate) fn log(frames: f64) {
     kinds_line(frames);
     parts_lines(frames);
     listed_line(frames);
+    finer_line(frames);
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
