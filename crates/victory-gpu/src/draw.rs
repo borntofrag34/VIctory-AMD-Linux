@@ -4774,6 +4774,7 @@ impl State {
             let tested_depth = TESTED_DEPTH.get().0;
             let reader = (std::ptr::from_ref(plan) as usize | usize::from(STORES.get()), tested_depth);
             let part = self.part;
+            part!(parts, TG_KEY);
             if let Some(known) =
                 self.fresh_tables.get_mut(&key).filter(|known| known.part == part || !made_before_a_cut(crate::toggled!("VICTORY_CUT_TABLES")))
             {
@@ -4791,8 +4792,11 @@ impl State {
                         TESTED_DEPTH.set((tested_depth, true));
                     }
                     made.push((slot, first * 32));
+                    part!(parts, TG_READY);
                     continue;
                 }
+                #[cfg(feature = "diagnostics")]
+                let walk = crate::copystat::table_walk(once, known.epoch, list.epoch());
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
                 let recording = self.recording;
@@ -4852,6 +4856,9 @@ impl State {
                     }
                 }
                 made.push((slot, first * 32));
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::table_walked(walk, list.epoch());
+                part!(parts, TG_WALK);
                 continue;
             }
             let Some(first) = host.dynamic(n) else {
@@ -5066,6 +5073,7 @@ impl State {
                 self.fresh_tables.remove(&key);
             }
             made.push((slot, first * 32));
+            part!(parts, TG_NEW);
         }
         part!(parts, TABLES_GROUPS);
         made

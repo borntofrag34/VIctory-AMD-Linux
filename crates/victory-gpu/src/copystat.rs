@@ -1318,7 +1318,11 @@ pub(crate) mod part {
     pub(crate) const TABLES_SETUP: usize = 15;
     pub(crate) const TABLES_DIRECT: usize = 16;
     pub(crate) const TABLES_GROUPS: usize = 17;
-    pub(super) const COUNT: usize = 18;
+    pub(crate) const TG_KEY: usize = 18;
+    pub(crate) const TG_READY: usize = 19;
+    pub(crate) const TG_WALK: usize = 20;
+    pub(crate) const TG_NEW: usize = 21;
+    pub(super) const COUNT: usize = 22;
     pub(super) const NAMES: [&str; COUNT] = [
         "pipeline lookup and checks",
         "copies of the arguments and count found (find_any), signature",
@@ -1338,6 +1342,10 @@ pub(crate) mod part {
         "snapshot choice and half views",
         "direct entries",
         "fresh tables",
+        "a group's checks and key (its records hashed)",
+        "known and ready: nothing to do again",
+        "known, walked again (readable)",
+        "made anew",
     ];
 }
 
@@ -1375,6 +1383,9 @@ struct Local {
     /// Copies a list named, by the list's refresh epoch (direct-mapped: a
     /// copy whose slot another took counts as new again).
     lists: [(u64, usize); LIST_SLOTS],
+    /// Epoch moves (`HostList::changed_something`) by the line of host.rs
+    /// that moved it.
+    epochs: Vec<(u32, u64)>,
     /// From an indirect execution's [`part::EI_FIND`] mark to the next
     /// mark of another part or [`parts`] on the thread (its bind): what is
     /// named is its arguments and count.
@@ -1391,6 +1402,15 @@ impl Local {
                     if *own != 0 {
                         all.fetch_add(std::mem::take(own), Relaxed);
                     }
+                }
+            }
+        }
+        if !self.epochs.is_empty() {
+            let mut all = EPOCHS.lock().unwrap_or_else(|e| e.into_inner());
+            for (line, n) in self.epochs.drain(..) {
+                match all.iter_mut().find(|e| e.0 == line) {
+                    Some(e) => e.1 += n,
+                    None => all.push((line, n)),
                 }
             }
         }
@@ -1421,6 +1441,7 @@ fn with_local(f: impl FnOnce(&mut Local)) {
                 named: [[0; 4]; 5],
                 marks: 0,
                 lists: [(0, 0); LIST_SLOTS],
+                epochs: Vec::new(),
                 args: false,
             })
         });
@@ -1532,6 +1553,54 @@ pub(crate) fn submitted_span(shadow: usize) {
     });
 }
 
+/// Epoch moves by host.rs line, added from the threads' [`Local`]s.
+static EPOCHS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Known fresh tables walked again (`State::tables`), by why the ready
+/// path was not taken: not a table it is taken for (indexed entries, an
+/// unordered view, `VICTORY_READY_ONCE=0`), never made ready, the list's
+/// epoch moved since, or this reader not among those it was ready for;
+/// each: walks, and walks during which the epoch moved (the walk itself
+/// changed a state).
+static WALKS: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+
+/// A known fresh table is walked again: why ([`WALKS`]), and the list's
+/// epoch before the walk.
+pub(crate) fn table_walk(once: bool, ready_at: u64, now: u64) -> (usize, u64) {
+    let why = if !once {
+        0
+    } else if ready_at == 0 {
+        1
+    } else if ready_at != now {
+        2
+    } else {
+        3
+    };
+    (why, now)
+}
+
+/// The walk of [`table_walk`] is done; the list's epoch is `now`.
+pub(crate) fn table_walked((why, before): (usize, u64), now: u64) {
+    if !kinds_on() {
+        return;
+    }
+    WALKS[why][0].fetch_add(1, Relaxed);
+    if now != before {
+        WALKS[why][1].fetch_add(1, Relaxed);
+    }
+}
+
+/// A host list's epoch moved, from host.rs `line`.
+pub(crate) fn epoch_moved(line: u32) {
+    if !kinds_on() {
+        return;
+    }
+    with_local(|l| match l.epochs.iter_mut().find(|e| e.0 == line) {
+        Some(e) => e.1 += 1,
+        None => l.epochs.push((line, 1)),
+    });
+}
+
 /// The lines of [`PARTS`], [`NAMED`] and [`SUBMITTED`], per frame.
 fn parts_lines(frames: f64) {
     let all: Vec<Vec<[f64; 2]>> =
@@ -1550,7 +1619,11 @@ fn parts_lines(frames: f64) {
             parts.join("; ")
         );
     }
-    for (what, range) in [("binds", part::BIND_SETUP..=part::BIND_END), ("descriptor tables", part::TABLES_SETUP..=part::TABLES_GROUPS)] {
+    for (what, range) in [
+        ("binds", part::BIND_SETUP..=part::BIND_END),
+        ("descriptor tables", part::TABLES_SETUP..=part::TABLES_GROUPS),
+        ("fresh groups", part::TG_KEY..=part::TG_NEW),
+    ] {
         let first = *range.start();
         if all.iter().all(|k| k[first][0] == 0.0) {
             continue;
@@ -1572,6 +1645,26 @@ fn parts_lines(frames: f64) {
             all[kind::DISPATCH][first][0] / frames,
             all[kind::INDIRECT][first][0] / frames,
             parts.join("; ")
+        );
+    }
+    let walks = WALKS.each_ref().map(|w| [0, 1].map(|i| w[i].swap(0, Relaxed) as f64 / frames));
+    let mut epochs: Vec<(u32, u64)> = std::mem::take(&mut *EPOCHS.lock().unwrap_or_else(|e| e.into_inner()));
+    if walks.iter().flatten().any(|&n| n > 0.0) || !epochs.is_empty() {
+        epochs.sort_by_key(|e| std::cmp::Reverse(e.1));
+        let moves: u64 = epochs.iter().map(|e| e.1).sum();
+        let by: Vec<String> = epochs.iter().map(|(line, n)| format!("host.rs:{line} {:.0}", *n as f64 / frames)).collect();
+        tracing::info!(
+            "fresh tables walked again per frame (VICTORY_CALL_KINDS, all threads), why (walks, of them the epoch moved during the walk): not a ready-once table {:.0} ({:.0}), never made ready {:.0} ({:.0}), the epoch moved since {:.0} ({:.0}), this reader not among its four {:.0} ({:.0}); host lists' epoch moves {:.0}: {}",
+            walks[0][0],
+            walks[0][1],
+            walks[1][0],
+            walks[1][1],
+            walks[2][0],
+            walks[2][1],
+            walks[3][0],
+            walks[3][1],
+            moves as f64 / frames,
+            by.join(", ")
         );
     }
     let named: Vec<[f64; 4]> = NAMED.iter().map(|n| [0, 1, 2, 3].map(|i| n[i].swap(0, Relaxed) as f64 / frames)).collect();

@@ -8744,7 +8744,10 @@ impl HostList {
     /// Something changed in this list that bringing a draw's textures and
     /// buffers up to date depends on: a texture's state, a twin, what was
     /// refreshed.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn changed_something(&self) {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::epoch_moved(std::panic::Location::caller().line());
         self.epoch.store(next_epoch(), Ordering::Relaxed);
     }
 
