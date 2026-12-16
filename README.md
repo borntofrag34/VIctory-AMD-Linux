@@ -258,7 +258,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   **[iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)**: the walk key, melee on
   the left button, the aiming sensitivity, the mouse on the map, the driving keys, the count
   on the picture while pipelines load, the audio mix's exit, the tint lookup, typed buffer views
-  reaching 4 KiB past their last element against squares in the sky (e9ff69c1, #5522, Ortomanic). Through
+  reaching 4 KiB past their last element against squares in the sky (e9ff69c1, #5522, Ortomanic), the
+  reading of the terrain tessellation's mesh records written `(x, 0, 0)` by `CalcChunkOffsets` that
+  told the black sand of beaches (#115, their initial import 85b5b41a9). Through
   **[oDEVU/larp-amd-linux](https://github.com/oDEVU/larp-amd-linux)** (Mert Bak, Antoan
   Peychev): task queue termination that waits for running callbacks, a call's result taken once.
   From larp's `crates/larp-gpu/src/regions.rs`: the title's reservations told apart by their

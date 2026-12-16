@@ -5842,3 +5842,50 @@ close with and without the flags (shore, sea from a boat); a town drive. The GPU
 this card: it shows the flags do no harm there, not that a fuse happens (the table above shows the fuses, on real
 programs). larp `236f4d10`'s stricter rule for the bare legacy product is not ported: there is no bare product here
 to apply it to.
+
+### Black sand on beaches and banks: the indirect records clamped again (`VICTORY_UNCLAMPED=0` in `scripts/play-1080p.sh`; issue #115, 2026-12-16)
+
+**What showed.** On beaches and banks in nature (never in town), large black patches on the wet
+sand between the plants and the sea, rising up the bank where there is no water. An old fault:
+it was there before the day's merges, with ray tracing off, at any detail setting.
+
+**What the frame held** (F9 of run 1502, `cap-run1502-i115-plage/frame-3135`, read without
+running the game). On the black, the depth target (`0x2ef0700`, 1129x635, reversed depth, the
+test GREATER_EQUAL) holds a smooth ground, and every G-buffer target is 0. The depth pre-pass
+(`MS_VS_Transform_PositionOnly_bda55aba`: `3ce73e45a9c34935`, `228150849658be29`,
+`5e0541f501b3a036`) draws the terrain in series of 22, 7, 3 and 2 draws, the very series of the
+tessellated terrain's colour draws (`MST_DS_TerrainTransform_81e6aabb`: `56a84ca73fca9a9c`,
+`795eb95b2e490311`, `b9ed861b05394e93`, `1fa95eef5c15717d`). The stencil left at the frame's end
+says which drew: 0 (the pre-pass's) on 169,826 texels, 4 (the tessellated terrain's) on 2,317,
+for about 220,000 black texels. The tessellated terrain drew almost nowhere. That is why
+skipping it (run 1487) or the other terrain (run 1488) changed nothing: it already failed.
+
+**Cause.** The terrain tessellation's compute pass (`CalcChunkOffsets`) writes its mesh dispatch
+records as `(x, 0, 0)`: a console mesh dispatch has one dimension. On the host the same 12
+bytes are the three counts of `DispatchMesh`, `x * 0 * 0` groups. `VICTORY_MESH_ONE_DIM` (issue
+#55, 2026-11-30, after ReTerryDavis/ReVIctory `f1654756`) runs such a record as `(x, 1, 1)`, but
+only in the argument clamp's shader. Since 2026-12-06 `scripts/play-1080p.sh` sets
+`VICTORY_UNCLAMPED=1` (issue #111): the executions read the title's own records, the clamp never
+runs, and the beaches' sand went black again.
+
+**Change.** `scripts/play-1080p.sh` sets `VICTORY_UNCLAMPED=0`. Nothing in the program changes,
+and `VICTORY_UNCLAMPED=1` still reads the title's own records.
+
+**Run.** Run 1506 (2026-12-16, the build of the v115u worktree at `44fc0add37` plus
+diagnostics; the road save of run 1487; Carlos walked to the bank by hand): the log has 250
+batched clamp passes a frame and no unclamped waits. Carlos: "c'est fixé, le sable n'est plus
+noir" (F9 `cap-run1506-i115-clamped/frame-2823`). No card fault.
+
+**Cost and what is not checked.** The clamp's passes cost what issue #111 measured for them:
+the car park 55.0 -> 53.3 fps by turns (run 944). Not measured again today. The other side of
+#111's trade comes back too: a record that asks for more than the card can run is bounded again.
+What the earlier "ruled out" runs said holds only for the runs that faced the bank: runs 1489 to
+1491 (the pre-pass skipped, the states) showed the road, not the beach, and prove nothing either
+way.
+
+**Next.** gamingwithhomie/larp fixes the record where it is written: in `CalcChunkOffsets`
+(program `792af18f4ca4c474`), the two moves of 0 into v5 and v6 at 0x1c4 and 0x1c8 become moves
+of 1, so the record is `(x, 1, 1)` with or without a clamp (`crates/larp-shader/src/emit/by_hash/code.rs`,
+in their initial import `85b5b41a9`). Our translator has no rewrite of a title program's
+instruction words by its hash yet. With such a rewrite, `VICTORY_UNCLAMPED=1` could come back
+with the sand drawn. It needs one more walk to the bank to check it.
