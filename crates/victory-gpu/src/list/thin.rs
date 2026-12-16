@@ -92,6 +92,11 @@ pub(super) struct Front {
     /// are being written ([`Front::close`]).
     count: u32,
     closing: bool,
+    /// Diagnostics (`VICTORY_CARD_MARKS=1`): the title's render phase the
+    /// words not handed over yet were written in (`None`: none written yet),
+    /// for [`Front::phase_word`].
+    #[cfg(feature = "diagnostics")]
+    phase: Option<u32>,
 }
 
 impl Drop for Front {
@@ -114,6 +119,36 @@ impl Front {
         }
         drop_untranslated_hwrt(&self.words);
         self.words.clear();
+        #[cfg(feature = "diagnostics")]
+        {
+            self.phase = None;
+        }
+    }
+
+    /// Diagnostics (`VICTORY_CARD_MARKS=1`, `crate::host::rtstamps`): the
+    /// title's render phase this thread records in now, written down ahead
+    /// of the call when it is another than the last one written, and at the
+    /// start of each stream handed over (its translating thread may be
+    /// another than the last one's). The thread that translates the stream
+    /// takes it ([`translate`]), so that its marks go to the phase the title
+    /// made the calls in. Calls translated at the call ([`Self::here`]) are
+    /// on the title's thread, in its phase.
+    #[cfg(feature = "diagnostics")]
+    #[inline]
+    fn phase_word(&mut self) {
+        if !self.here && crate::host::rtstamps::marks_on() {
+            self.note_phase(crate::host::rtstamps::phase());
+        }
+    }
+
+    /// [`Self::phase_word`] of `phase`.
+    #[cfg(feature = "diagnostics")]
+    fn note_phase(&mut self, phase: u32) {
+        if self.phase != Some(phase) {
+            self.phase = Some(phase);
+            self.words.push(PHASE | 1 << 16);
+            self.words.push(u64::from(phase));
+        }
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -202,6 +237,10 @@ impl Front {
     fn run_here(&mut self) {
         let Some(recording) = &self.recording else { return };
         let words = std::mem::take(&mut self.words);
+        #[cfg(feature = "diagnostics")]
+        {
+            self.phase = None;
+        }
         self.count += words.len() as u32;
         let draw = words.first().is_some_and(|&w| {
             let op = w & 0xffff;
@@ -216,6 +255,8 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        self.phase_word();
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.here {
@@ -230,6 +271,8 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        self.phase_word();
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -257,6 +300,10 @@ impl Front {
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
+        #[cfg(feature = "diagnostics")]
+        {
+            self.phase = None;
+        }
         self.count += words.len() as u32;
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
@@ -826,6 +873,11 @@ const COPY_TEXTURE: u64 = after(16);
 /// boxed [`crate::hwrt::HwRtOp`] (Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0,
 /// after dakisback2/VIctory-Nvidia-Linux ecc49d5b).
 const HWRT: u64 = after(17);
+/// Diagnostics (`VICTORY_CARD_MARKS=1`): one word, the title's render phase
+/// the calls after it were made in ([`Front::phase_word`]); it records
+/// nothing.
+#[cfg(feature = "diagnostics")]
+const PHASE: u64 = after(18);
 
 /// Appends a hardware ray-tracing structure operation to the stream.
 pub(super) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
@@ -1080,10 +1132,21 @@ extern "system" fn copy_texture_region_x(
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    // (The phase of this thread's own, put back at the end.)
+    #[cfg(feature = "diagnostics")]
+    let phase_before = crate::host::rtstamps::phase();
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
+        #[cfg(feature = "diagnostics")]
+        if op == PHASE {
+            // (Its words are in those handed over, as they are here.)
+            // SAFETY: a list of ours, which this thread alone translates into.
+            unsafe { (*list.cast_mut().cast::<List>()).recorded += 1 + len as u32 };
+            crate::host::rtstamps::title_phase(w[0] as u32);
+            continue;
+        }
         calls += 1;
         // SAFETY: a list of ours, which this thread alone translates into.
         unsafe { (*list.cast_mut().cast::<List>()).recorded += 1 + len as u32 };
@@ -1192,6 +1255,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             _ => {}
         }
     }
+    #[cfg(feature = "diagnostics")]
+    crate::host::rtstamps::title_phase(phase_before);
     (calls, closed)
 }
 
@@ -1307,6 +1372,40 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 3) }, [7, 8, 9]);
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
+    }
+
+    /// The title's render phase is written down ahead of the first call of a
+    /// stream and of each call made in another phase than the one before,
+    /// and comes out of the stream as it went in.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_phase_goes_into_the_stream_where_it_changes() {
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        f.note_phase(21);
+        f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        f.note_phase(21);
+        f.put(Plain::DRAW as u64, &[6, 1, 0, 0]);
+        f.note_phase(35);
+        f.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        let s = std::mem::take(&mut f.words);
+        let ops: Vec<(u64, Vec<u64>)> = {
+            let mut i = 0;
+            let mut ops = Vec::new();
+            while i < s.len() {
+                let (op, len) = (s[i] & 0xffff, (s[i] >> 16) as usize);
+                ops.push((op, s[i + 1..i + 1 + len].to_vec()));
+                i += 1 + len;
+            }
+            ops
+        };
+        let names: Vec<u64> = ops.iter().map(|o| o.0).collect();
+        assert_eq!(names, [PHASE, Plain::DRAW as u64, Plain::DRAW as u64, PHASE, Plain::DISPATCH as u64]);
+        assert_eq!((ops[0].1.as_slice(), ops[3].1.as_slice()), (&[21][..], &[35][..]));
+        // A new stream names its phase again, the same one too.
+        f.phase = None;
+        f.note_phase(35);
+        assert_eq!(f.words, [PHASE | 1 << 16, 35]);
     }
 
     /// A view's record is the one at the call, also if its slot is written

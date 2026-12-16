@@ -184,6 +184,7 @@ const NAMES: &[(u32, &str)] = &[
     (33, "terrain virtual texture"),
     (34, "height map"),
     (35, "g-buffer"),
+    (36, "sky and environment prepass"),
     (38, "ped damage"),
     (40, "rain update"),
     (41, "rain collision map"),
@@ -198,12 +199,14 @@ const NAMES: &[(u32, &str)] = &[
     (64, "end of the frame's draws"),
     (65, "g-buffer, depth prepass"),
     (66, "g-buffer, first"),
+    (67, "g-buffer, opaque"),
     (69, "g-buffer, batch lod"),
     (70, "g-buffer, lod"),
     (73, "g-buffer, cutout"),
     (74, "g-buffer, decals"),
     (76, "g-buffer, trees"),
     (77, "g-buffer, grass"),
+    (78, "g-buffer, ray-tracing structures"),
     (79, "g-buffer, hair"),
     (82, "g-buffer, last"),
 ];
@@ -219,6 +222,11 @@ static TAKE_AFTER: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// `VICTORY_PHASE_TIMES=1`: the table in each line.
 static TABLE: AtomicBool = AtomicBool::new(false);
+/// Diagnostics, `VICTORY_CARD_MARKS=1`: the card's marks are told the phase
+/// each thread records in for as long as it records it
+/// (`victory_gpu::card_marks_phase`), and summed by it, larp's way
+/// (`LARP_CARD_TIMES`, its hook `phase_invoke`).
+static MARKS: AtomicBool = AtomicBool::new(false);
 /// `VICTORY_PHASE_ORDER` not `0` (without `VICTORY_AB` naming it).
 static ORDER_ASKED: AtomicBool = AtomicBool::new(false);
 static HEAVY_US: AtomicU32 = AtomicU32::new(4000);
@@ -268,8 +276,9 @@ static MIP_TIMES: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// The calls under way on this thread: return address, phase number,
-    /// start (ns).
-    static CALLS: RefCell<Vec<(u64, u32, u64)>> = const { RefCell::new(Vec::new()) };
+    /// start (ns), and the card marks' phase before the call
+    /// (`VICTORY_CARD_MARKS=1`, [`MARKS`]).
+    static CALLS: RefCell<Vec<(u64, u32, u64, u32)>> = const { RefCell::new(Vec::new()) };
     /// The queue's lock calls under way on this thread: return address.
     static TAKES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     /// `cmd_chunk_new` calls under way on this thread: return address, start.
@@ -332,17 +341,27 @@ unsafe extern "C" fn phase_entered(regs: *mut Regs) {
         }
         FRAME[0].store(begun, Relaxed);
     }
-    CALLS.with(|c| c.borrow_mut().push((regs.ret, id, begun)));
+    #[cfg(feature = "diagnostics")]
+    let before = if MARKS.load(Relaxed) { victory_gpu::card_marks_phase(id) } else { u32::MAX };
+    #[cfg(not(feature = "diagnostics"))]
+    let before = u32::MAX;
+    CALLS.with(|c| c.borrow_mut().push((regs.ret, id, begun, before)));
     regs.ret = AFTER.load(Relaxed) as u64;
 }
 
 /// The phase has returned: its time counted.
 unsafe extern "C" fn phase_returned(_rax: u64, slot: *mut u64) {
-    let Some((ret, id, begun)) = CALLS.with(|c| c.borrow_mut().pop()) else {
+    let Some((ret, id, begun, before)) = CALLS.with(|c| c.borrow_mut().pop()) else {
         std::process::abort();
     };
     // SAFETY: the after stub's return-address slot.
     unsafe { *slot = ret };
+    #[cfg(feature = "diagnostics")]
+    if MARKS.load(Relaxed) {
+        victory_gpu::card_marks_phase(before);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = before;
     let ended = now_ns();
     let took = ended.saturating_sub(begun);
     if id == FRAME_ENDS && MIP_TIMES.load(Relaxed) && RENDER_THREAD.with(Cell::get) {
@@ -869,7 +888,12 @@ pub unsafe fn apply_asked(base: usize, size: usize, retail: bool) {
     let queue_wait = !set_off("VICTORY_PHASE_QUEUE_WAIT");
     let chunk_times = set_on("VICTORY_CHUNK_TIMES");
     let mip_times = set_on("VICTORY_MIP_TIMES");
-    let parts = Parts { phases: table || order || chunk_times || mip_times, order, queue_wait, chunk_times, mip_times };
+    #[cfg(feature = "diagnostics")]
+    let marks = victory_gpu::card_marks_on();
+    #[cfg(not(feature = "diagnostics"))]
+    let marks = false;
+    let parts =
+        Parts { phases: table || order || chunk_times || mip_times || marks, order, queue_wait, chunk_times, mip_times };
     if !parts.phases && !queue_wait {
         tracing::info!("render phases: the title's job ring drops a push when full, as it does (VICTORY_PHASE_QUEUE_WAIT=0)");
         return;
@@ -931,8 +955,14 @@ pub unsafe fn apply_asked(base: usize, size: usize, retail: bool) {
     ORDER_ASKED.store(!set_off("VICTORY_PHASE_ORDER"), Relaxed);
     HEAVY_US.store(number("VICTORY_PHASE_HEAVY_US", 4000), Relaxed);
     MOVES.store(number("VICTORY_PHASE_MOVES", 2), Relaxed);
+    #[cfg(feature = "diagnostics")]
+    if marks {
+        victory_gpu::card_marks_phase_names(NAMES);
+        MARKS.store(true, Relaxed);
+    }
     // SAFETY: the caller's promise; `hook_entry` compares the prologue.
     if let Err(e) = unsafe { callhook::hook_entry(base + INVOKE, &INVOKE_PROLOGUE, phase_entered) } {
+        MARKS.store(false, Relaxed);
         tracing::warn!(error = %e, "render phases: not placed (phase call); the render phases are neither timed nor reordered");
         return;
     }
@@ -964,6 +994,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, retail: bool) {
     tracing::info!(
         table,
         order,
+        card_marks = marks,
         heavy_us = heavy_us(),
         moves = moves(),
         chunk_times,

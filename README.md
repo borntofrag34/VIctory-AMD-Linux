@@ -319,7 +319,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   maxima (`VICTORY_MESH_EXACT`, on; `=0`: the maxima; issue #151).
   From larp 86f734ef4f's `crates/larp-gpu/src/cardzones.rs` (`LARP_CARD_TIMES`): the card's time
   marked with one timestamp wherever the kind of work changes, in diagnostics builds
-  (`VICTORY_CARD_MARKS=1`, off; issue #148). From iceboerg00/larp-amd PR #1364 (`keep_replaced`): a
+  (`VICTORY_CARD_MARKS=1`, off; issue #148), and summed again by the title's render phase the work was
+  recorded in (its `title_records` scope, `accumulate_phase_spans`), the phase carried through our
+  written-down lists. From iceboerg00/larp-amd PR #1364 (`keep_replaced`): a
   ray-tracing structure replaced at its title address held by the list that replaces it until its reset
   (`VICTORY_HWRT_KEEP_REPLACED`, issue #165).
   From larp's `crates/larp-shader/src/emit/rayquery.rs` (67f33f49d, #3586, ExzoTikStyle, and

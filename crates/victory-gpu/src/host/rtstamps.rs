@@ -262,6 +262,71 @@ pub(crate) const LIST_START: usize = 0;
 /// The key of a list's close (it begins no stretch).
 const CLOSE: usize = usize::MAX;
 
+/// The phase of work recorded outside the title's render phases
+/// ([`title_phase`]).
+pub(crate) const OUTSIDE: u32 = u32::MAX;
+/// The phase of our own lists ([`own_open`]): none of the title's, named
+/// apart from [`OUTSIDE`] (larp counts its own lists there).
+pub(crate) const OWN_LISTS: u32 = u32::MAX - 1;
+
+thread_local! {
+    /// The title's render phase this thread records ([`title_phase`]).
+    static PHASE: std::cell::Cell<u32> = const { std::cell::Cell::new(OUTSIDE) };
+}
+
+/// Which of the title's render phases the work recorded on this thread from
+/// here on is of ([`OUTSIDE`]: none), and the one said before. Set around the
+/// title's `frame_render_phase_invoke` (`victory_hle::phase_times`), as larp
+/// names its `SCOPE` (`cardzones::title_records`); a thread that translates
+/// written-down calls (`crate::list::thin`) takes the phase the title's
+/// thread was in at each call from the stream.
+pub(crate) fn title_phase(phase: u32) -> u32 {
+    PHASE.replace(phase)
+}
+
+/// The phase [`title_phase`] said last on this thread.
+#[inline]
+pub(crate) fn phase() -> u32 {
+    PHASE.get()
+}
+
+/// The names of the title's render phases (`victory_hle::phase_times`).
+static PHASE_NAMES: std::sync::OnceLock<&'static [(u32, &'static str)]> = std::sync::OnceLock::new();
+
+/// Names the title's render phases by number, for the line by phase.
+pub(crate) fn phase_names(names: &'static [(u32, &'static str)]) {
+    let _ = PHASE_NAMES.set(names);
+}
+
+/// A phase's name in the line by phase, as larp writes it.
+fn phase_name(phase: u32) -> String {
+    match phase {
+        OUTSIDE => "outside render phases".to_owned(),
+        OWN_LISTS => "our own lists (outside render phases)".to_owned(),
+        _ => match PHASE_NAMES.get().and_then(|n| n.iter().find(|(id, _)| *id == phase)) {
+            Some((_, name)) => format!("phase {phase}: {name}"),
+            None => format!("phase {phase}"),
+        },
+    }
+}
+
+/// Adds a list's stretches to `phases` by the phase of their marks
+/// (`marks[i]`: the key and phase of the stretch from `ticks[i]` to
+/// `ticks[i + 1]`): marks of one phase in a row are one stretch of it, as
+/// larp sums them (`accumulate_phase_spans`). Per phase: stretches, ticks,
+/// the longest stretch's ticks.
+fn add_phases(phases: &mut HashMap<u32, (u64, u64, u64)>, marks: &[(usize, u32)], ticks: &[u64]) {
+    let mut i = 0;
+    while i < marks.len() && i + 1 < ticks.len() {
+        let phase = marks[i].1;
+        let end = (i + 1..marks.len()).find(|&j| marks[j].1 != phase).unwrap_or(marks.len()).min(ticks.len() - 1);
+        let took = ticks[end].saturating_sub(ticks[i]);
+        let e = phases.entry(phase).or_default();
+        *e = (e.0 + 1, e.1 + took, e.2.max(took));
+        i = end;
+    }
+}
+
 static MARK_RING: std::sync::OnceLock<Option<Ring>> = std::sync::OnceLock::new();
 static MARK_NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -309,8 +374,9 @@ impl Host {
 pub(crate) struct Open {
     /// The blocks of the ring it took: first timestamp, how many used.
     blocks: Vec<(u32, u32)>,
-    /// The key of each mark, in order.
-    keys: Vec<usize>,
+    /// The key of each mark and the title's render phase it was made in
+    /// ([`phase`]), in order.
+    keys: Vec<(usize, u32)>,
     /// With `VICTORY_MESH_STATS`: the pipeline-statistics query of the
     /// stretch going on (its slot) and the stretch's key ([`stats_on`]).
     stats: Option<(u32, usize)>,
@@ -334,12 +400,15 @@ impl Open {
         Some(first)
     }
 
-    /// A mark of `key` here, unless the stretch going on is of that key.
-    fn mark(&mut self, list: &ID3D12GraphicsCommandList, key: usize, name: &str) {
-        if self.keys.last() == Some(&key) {
+    /// A mark of `key` in render phase `phase` here, unless the stretch going
+    /// on is of that key and phase (larp's key: what and scope).
+    fn mark(&mut self, list: &ID3D12GraphicsCommandList, key: usize, phase: u32, name: &str) {
+        let last = self.keys.last().copied();
+        if last == Some((key, phase)) {
             return;
         }
-        if stats_on() {
+        // (A phase changed under one kind: its statistics go on.)
+        if stats_on() && last.map(|k| k.0) != Some(key) {
             self.stats_end(list);
             if counted(key, name) {
                 self.stats = stats_begin(list, key);
@@ -353,7 +422,7 @@ impl Open {
         };
         // SAFETY: an open list; the timestamp is inside the heap.
         unsafe { list.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
-        self.keys.push(key);
+        self.keys.push((key, phase));
         named(key, name);
     }
 
@@ -378,7 +447,7 @@ impl Open {
                 list.ResolveQueryData(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, used, &ring.back, 8 * u64::from(first));
             }
         }
-        self.keys.push(CLOSE);
+        self.keys.push((CLOSE, OUTSIDE));
         let mut sums = MARK_SUMS.lock().unwrap_or_else(|e| e.into_inner());
         let sums = sums.get_or_insert_with(Default::default);
         sums.closed.push(Closed {
@@ -402,6 +471,8 @@ struct MarkSums {
     closed: Vec<Closed>,
     /// By key: stretches, ticks, the longest stretch's ticks.
     kinds: HashMap<usize, (u64, u64, u64)>,
+    /// The same by the title's render phase ([`add_phases`]).
+    phases: HashMap<u32, (u64, u64, u64)>,
     /// Lists read, and lists whose marks were never written.
     lists: u64,
     lost: u64,
@@ -436,7 +507,7 @@ pub(crate) fn mark(slot: &Mutex<Option<Open>>, list: &ID3D12GraphicsCommandList,
         *slot = None;
     }
     // (A list used before its first reset: its start is here.)
-    slot.get_or_insert_with(Open::default).mark(list, key, name);
+    slot.get_or_insert_with(Open::default).mark(list, key, phase(), name);
 }
 
 /// The close of the title's host list whose marks `slot` holds.
@@ -456,7 +527,7 @@ pub(crate) fn own_open(list: &ID3D12GraphicsCommandList, key: usize, name: &str)
         return None;
     }
     let mut open = Open::default();
-    open.mark(list, key, name);
+    open.mark(list, key, OWN_LISTS, name);
     Some(open)
 }
 
@@ -498,9 +569,11 @@ fn read_marks(ring: &Ring, sums: &mut MarkSums, now: u64) {
         sums.lists += 1;
         for (i, pair) in ticks.windows(2).enumerate() {
             let took = pair[1].saturating_sub(pair[0]);
-            let e = sums.kinds.entry(c.open.keys[i]).or_default();
+            let e = sums.kinds.entry(c.open.keys[i].0).or_default();
             *e = (e.0 + 1, e.1 + took, e.2.max(took));
         }
+        let marks = ticks.len().saturating_sub(1).min(c.open.keys.len());
+        add_phases(&mut sums.phases, &c.open.keys[..marks], &ticks);
     }
 }
 
@@ -540,6 +613,23 @@ pub(crate) fn marks_line(frames: f64) {
         sums.lost as f64 / frames,
         heaviest.join("; ")
     );
+    // All of the stretches again, by the title's render phase they were
+    // recorded in, in larp's words (`LARP_CARD_TIMES`).
+    let mut phases: Vec<(u32, (u64, u64, u64))> = sums.phases.drain().collect();
+    phases.sort_unstable_by_key(|(_, (_, t, _))| std::cmp::Reverse(*t));
+    if !phases.is_empty() {
+        let by_phase: Vec<String> = phases
+            .into_iter()
+            .map(|(phase, (n, t, longest))| {
+                format!("{} {:.3} ({:.1}, {:.3})", phase_name(phase), ms(t) / frames, n as f64 / frames, ms(longest))
+            })
+            .collect();
+        tracing::info!(
+            "the card's time by render phase (VICTORY_CARD_MARKS=1), per frame over {frames:.0} frames as ms a frame \
+             (stretches a frame, the longest stretch in ms): {}",
+            by_phase.join("; ")
+        );
+    }
     sums.lists = 0;
     sums.lost = 0;
 }
@@ -902,4 +992,57 @@ fn stats_line(frames: f64) {
         lines.join("; ")
     );
     sums.lost = 0;
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::{CLOSE, HashMap, OUTSIDE, OWN_LISTS, add_phases, phase, phase_name, title_phase};
+
+    /// Marks of one phase in a row are one stretch of it, and a stretch runs
+    /// to the next mark of another phase (larp's
+    /// `phase_spans_coalesce_contiguous_marks_and_bucket_unscoped`).
+    #[test]
+    fn marks_of_one_phase_in_a_row_are_one_stretch_of_it() {
+        let marks = [(0x10, 21), (0x20, 21), (0x30, OUTSIDE), (0x40, 35), (0x10, 21)];
+        let ticks = [100u64, 140, 210, 230, 530, 590];
+        let mut phases = HashMap::new();
+        add_phases(&mut phases, &marks, &ticks);
+        assert_eq!(phases[&21], (2, (210 - 100) + (590 - 530), 110));
+        assert_eq!(phases[&35], (1, 300, 300));
+        assert_eq!(phases[&OUTSIDE], (1, 20, 20));
+        // Every tick of the list is in one phase or another.
+        assert_eq!(phases.values().map(|p| p.1).sum::<u64>(), 590 - 100);
+        // A second list adds to the same phases.
+        add_phases(&mut phases, &[(0x50, 21)], &[1000, 1040]);
+        assert_eq!(phases[&21], (3, 170 + 40, 110));
+    }
+
+    /// The close's own entry (behind the last timestamp) begins no stretch,
+    /// and fewer timestamps than marks (a list cut short) sum what there is.
+    #[test]
+    fn the_close_and_a_short_list_add_nothing_past_the_last_timestamp() {
+        let mut phases = HashMap::new();
+        let marks = [(0x10, 1), (0x20, 1), (CLOSE, OUTSIDE)];
+        add_phases(&mut phases, &marks[..2], &[0, 5, 9]);
+        assert_eq!(phases.len(), 1);
+        assert_eq!(phases[&1], (1, 9, 9));
+        let mut short = HashMap::new();
+        add_phases(&mut short, &[(0x10, 1), (0x20, 2), (0x30, 3)], &[0, 5]);
+        assert_eq!(short.len(), 1);
+        assert_eq!(short[&1], (1, 5, 5));
+    }
+
+    /// The phase is per thread, and what was said before comes back.
+    #[test]
+    fn the_phase_is_said_per_thread_and_put_back() {
+        assert_eq!(phase(), OUTSIDE);
+        let before = title_phase(11);
+        assert_eq!((before, phase()), (OUTSIDE, 11));
+        std::thread::spawn(|| assert_eq!(phase(), OUTSIDE)).join().unwrap();
+        title_phase(before);
+        assert_eq!(phase(), OUTSIDE);
+        assert_eq!(phase_name(OUTSIDE), "outside render phases");
+        assert_eq!(phase_name(OWN_LISTS), "our own lists (outside render phases)");
+        assert_eq!(phase_name(250), "phase 250");
+    }
 }
