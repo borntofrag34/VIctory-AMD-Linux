@@ -5442,3 +5442,82 @@ pair made and the copy's resource. An entry was served only when the making's ow
 
 The proof of a served view is most of a making's cost; the device's part of a making is about 160 ns of 390. The code
 is in the history of PR #169.
+
+### Ray-tracing robustness from the watch: instances out of bound or flat, replaced structures kept, TLAS views checked again (`VICTORY_HWRT_INSTANCE_GUARD`, `VICTORY_HWRT_KEEP_REPLACED`, `VICTORY_HWRT_TLAS_RECHECK`, on; issue #165, 2026-12-15)
+
+Three preventive fixes in our ray-tracing runtime (`hwrt.rs`, `descriptor/host.rs`), none in the translator. No fault
+of ours is tied to them; they remove ways for a trace to walk into values or memory that are not there.
+
+- `VICTORY_HWRT_INSTANCE_GUARD` (on; `0`: as before). In the instance pass before each TLAS build (`REMAP_HLSL`), an
+  instance whose 3x4 transform holds a value that is no number, infinite or past 1e10 (`(bits & 0x7FFFFFFF) >
+  0x501502F9`), or whose 3x3 part has no inverse (`|det| < 1e-20`: flattened along an axis or shrunk to a point), gets
+  the identity and mask 0. It keeps its place in the array, so instance indices do not move, and keeps its id,
+  contribution and structure; no ray meets it. The flags byte keeps its four D3D12 flags (the title can set 0xC0
+  there). A decoded quantised vertex position past the same bound becomes a quiet NaN, an inactive triangle. From
+  ka1qux/clancy-larp `fda86e86` and `520ef39`, and thehexieoss/soda `8288501d` (port of larp #2004). A Rust twin of
+  the rule is tested against the pass run on the card.
+- `VICTORY_HWRT_KEEP_REPLACED` (on; `0`: as before). A structure replaced at its title address (a BLAS built again
+  with another shape, a refit given a new destination, a TLAS outgrown, a copy over another) is held by the list that
+  builds or copies over it until that list is reset. Before, its buffer was retired after the submissions already sent
+  or queued only, so a list translated before the replacement but submitted after it, tracing a TLAS built over the
+  old BLAS, was not covered. A list dropped without a reset lets it go with the rest of what it kept. From
+  iceboerg00/larp-amd PR #1364.
+- `VICTORY_HWRT_TLAS_RECHECK` (on; `0`: as before). After a slot is noted as a TLAS view, the buffer it holds is
+  compared with the TLAS at its title address now, and the view is made again if the TLAS moved to a new buffer between
+  the reading of its address and the noting (a window `refresh_tlas_views` cannot see). From lobomfz/VIctory-xmem PR
+  #1239, part 1 only.
+
+Counters, in the TLAS log line (`hwrt: built native DXR TLAS`): `instances_out_of_bound`, `instances_flat`,
+`instance_flags_cut`, `vertices_nan`, `kept_replaced_blas`, `kept_replaced_tlas`, `tlas_views_remade`, and `frame`.
+Boat save, ray tracing on, 165 s (run rr0-count, about 10,200 frames): 0 out of bound, 226,876 flat instances masked
+(most at the pool, about 75 a frame there), 0 flag bytes cut, 0 vertices made NaN, 13,946 BLAS and 5 TLAS kept by the
+list that replaced them (about 1.4 a frame), 0 views made again. No card line.
+
+Series rr (3 rounds by turns, filmed, ray tracing on; off = the three switches at `0`):
+- pool 40.3 -> 41.7 fps, p90 low 28.8 -> 29.4 (pairs 42.9/43.3, 37.3/41.3, 40.6/40.5);
+- café 63.4 -> 63.2, p90 low 53.8 -> 53.7; interview 88.3 -> 88.3;
+- slowest 8 s 39.4 -> 40.1 fps, p90 low 28.8 -> 29.1;
+- counters on the "on" side alike in every round: 220,000 to 230,000 flat instances masked, 8,400 to 10,700 BLAS
+  and 5 TLAS kept, 0 out of bound, 0 flag bytes cut, 0 vertices made NaN, 0 views made again; host structures
+  alive at the end 2,247 MB (off) and 2,291 MB (on) on average, the process at most 22.1 to 22.2 GB either way;
+- no card line. Films compared side by side at the same moments, the pool (water, reflections, shadows) and the
+  shore: nothing missing on the "on" side. The flat instances masked are most likely objects the title hides by
+  scaling them to nothing.
+
+On by the rule for changes that act and cost nothing. Not measured: a drive in town, where many more BLAS are built
+again.
+
+### The queue of textures picked by index read from an index by due frame (`VICTORY_TEXQ_INDEX`, on; issue #148, 2026-12-15)
+
+At each texture pass, `HostHeap::texture_slots_due` walked every slot of the queue twice under the textures' lock:
+once for the slots due (`all_due`), once for the counts of the frame line (`census`). The queue holds 5,000 slots on
+average in the boat save and 14,000-23,000 at the pool and when the world loads (7,700 on average in town, 31,000 at
+most). With `VICTORY_TEXQ_INDEX` (on; `0`: the two walks, as before, and no index kept) the queue keeps every slot in
+an ordered set by its due frame, kept at each insert, take-out and change, with the census's classes counted as slots
+come and go (xmem `00e353f7`, TreXito). Each entry carries what the pass needs of its slot: its write's number, the
+frame it was written in and whether it was looked at before (the compact entry of xmem PR #1218, delacor and Tommie
+Hansen; a written frame past 31 bits is read from the slot). The pass reads the due front of the set only. The slots
+handed out and their order are the same: the order sorts by write number, which is each slot's own. A test compares
+the index with a walk of every slot over 4,000 frames of random writes, looks, holds and removals. The switch may be
+named in `VICTORY_AB` (then the index is always kept and read in its phases).
+
+`VICTORY_CALL_KINDS=1` (diagnostics build) adds a line every 5 s, "texture queue's due slots per frame": calls, the
+lock (with the inbox), the due slots, the census's walk and the order, slots queued and due, the longest call. Boat
+save, ray tracing on, per frame on all heaps (counting runs tq0-count with `=0`, tq0-idx on):
+- pool (14,000-17,000 slots queued, 370-500 due): 0.80-1.21 ms -> 0.046-0.069 ms;
+- the whole run from the world on: 0.325 -> 0.025 ms (lock 0.055 -> 0.006, due slots 0.152 -> 0.010, census
+  0.106 -> 0, order 0.012 -> 0.009).
+
+The index's upkeep at each slot write is not timed on its own.
+
+Two series by turns (boat save, filmed, ray tracing on, 3 rounds each, runs cut at 165 s). In `tq` the walk (`=0`)
+played first in each pair, and the first run of a pair often started on cold caches that evening (several trees
+sharing the card), so its pool fell to 37-40 fps; `tqb` played the index first:
+- `tq`: pool walk 37.4 / 38.0 / 43.5, index 43.2 / 43.6 / 42.1 fps; café 63.2 / 63.7 / 64.1 against 63.6 / 63.2 / 62.9;
+  interview 88.6 / 88.8 / 89.2 against 89.3 / 88.8 / 88.8;
+- `tqb`: pool 42.8 -> 42.8 fps (p90 low 32.0 -> 32.1), café 63.6 -> 63.6, interview 88.6 -> 88.5, slowest 8 s 41.9
+  -> 41.9 (walk -> index).
+
+No fps lost, no card line, the films alike at the same moments of the café, the interview and the pool. The pool is
+held by the card, so the thread time removed (about 1 ms a frame there) does not show as fps; on by the rule. In town
+the queue reaches 7,700 slots on average and 31,000 at most: not driven yet.
