@@ -351,7 +351,8 @@ pub fn lists_probe() -> bool {
 pub const LIST_CONSTS_REGISTER: u32 = 1;
 
 /// `VICTORY_LISTS_SIGNATURE=K` with K from 2 to 32 (diagnostics; off; issue #148): a compute
-/// program translated without lists that reads a table of views gets K root constants
+/// program (with [`lists_graphics`] any program) translated without lists that reads a table of
+/// views gets K root constants
 /// ([`LIST_CONSTS_REGISTER`], the host binds them at 0) and reads them: each table entry it
 /// reads adds to its heap index constant `entry % K` (0 for an entry it picks at run time),
 /// and the first one all K, so that the driver sees the K in use. What K list words passed as
@@ -369,18 +370,41 @@ pub fn lists_consts() -> u32 {
     })
 }
 
-thread_local! {
-    /// The reads of tables of views a compute program translated on this thread makes
-    /// ([`with_list_reads`]): (root parameter, byte offset from the table's dword when fixed).
-    static LIST_READS: std::cell::RefCell<Option<Vec<(u8, Option<u32>)>>> = const { std::cell::RefCell::new(None) };
+/// `VICTORY_LISTS_GRAPHICS=1` (diagnostics; off; issue #148): the graphics stages too (vertex,
+/// mesh, pixel) for [`with_list_reads`] and [`lists_consts`], whose K root constants they then
+/// read as compute programs do (never [`index_tables`]' lists). Part of the translation with
+/// [`lists_consts`]: the shader cache keys on both then.
+pub fn lists_graphics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LISTS_GRAPHICS").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// Runs `f` (a translation) and gives the reads of tables of views a compute program made
-/// in it (`VICTORY_LISTS_SIZES`, diagnostics; issue #148): its root parameter, and the byte
-/// offset from the table's dword for an entry fixed in the code (None: one it picks at run
-/// time, by lane or by a value it loads). A program translated more than once (retries) gives
-/// the reads of every try.
-pub fn with_list_reads<T>(f: impl FnOnce() -> T) -> (T, Vec<(u8, Option<u32>)>) {
+/// A read of a table of views ([`with_list_reads`]): its root parameter, the byte offset from the
+/// table's dword when the code fixes it, and the DXIL resource kind of the handle made from it
+/// with the UAV bit (`0x1000`; 0: not a handle, a view's address or stride).
+pub type ListRead = (u8, Option<u32>, u16);
+
+thread_local! {
+    /// The reads of tables of views a program translated on this thread makes
+    /// ([`with_list_reads`]).
+    static LIST_READS: std::cell::RefCell<Option<Vec<ListRead>>> = const { std::cell::RefCell::new(None) };
+    /// The resource kind of the handle being made ([`list_read_kind`]).
+    static LIST_KIND: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+/// The resource kind (and UAV bit) of the handle made from now on, for [`with_list_reads`]: the
+/// kind before, to give back.
+pub(crate) fn list_read_kind(kind: u16) -> u16 {
+    LIST_KIND.replace(kind)
+}
+
+/// Runs `f` (a translation) and gives the reads of tables of views a compute program (and with
+/// [`lists_graphics`] a graphics one) made in it (`VICTORY_LISTS_SIZES`, diagnostics; issue
+/// #148): its root parameter, the byte offset from the table's dword for an entry fixed in the
+/// code (None: one it picks at run time, by lane or by a value it loads), and what it reads
+/// there ([`ListRead`]). A program translated more than once (retries) gives the reads of
+/// every try.
+pub fn with_list_reads<T>(f: impl FnOnce() -> T) -> (T, Vec<ListRead>) {
     let before = LIST_READS.with(|r| r.replace(Some(Vec::new())));
     let out = f();
     let reads = LIST_READS.with(|r| r.replace(before)).unwrap_or_default();
@@ -391,7 +415,7 @@ pub fn with_list_reads<T>(f: impl FnOnce() -> T) -> (T, Vec<(u8, Option<u32>)>) 
 pub(crate) fn note_list_read(slot: u8, fixed: Option<u32>) {
     LIST_READS.with(|r| {
         if let Some(v) = r.borrow_mut().as_mut() {
-            v.push((slot, fixed));
+            v.push((slot, fixed, LIST_KIND.get()));
         }
     });
 }

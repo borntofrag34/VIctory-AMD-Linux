@@ -8629,6 +8629,21 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        // What its reads of tables read (`VICTORY_LISTS_SIZES`): the kind and the UAV bit.
+        let before = super::shader::list_read_kind((props.0 & 0x10FF) as u16);
+        let h = self.handle_made(site, src, sampler, props);
+        super::shader::list_read_kind(before);
+        h
+    }
+
+    /// See [`Self::handle`].
+    fn handle_made(
+        &mut self,
+        site: Site,
+        src: &Source,
+        sampler: bool,
+        props: (u32, u32),
+    ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
@@ -9177,7 +9192,10 @@ impl<'a> Lower<'a> {
     /// when the code fixes it, for `VICTORY_LISTS_SIZES` (`super::shader::with_list_reads`)
     /// and `VICTORY_LISTS_SIGNATURE=K` (`super::shader::lists_consts`).
     fn listed(&mut self, root: RootType, sampler: bool, index: V, slot: Option<u8>, fixed: Option<u32>) -> V {
-        if sampler || root != RootType::Table || self.x.native.stage != HwStage::Cs {
+        if sampler
+            || root != RootType::Table
+            || self.x.native.stage != HwStage::Cs && !super::shader::lists_graphics()
+        {
             return index;
         }
         if let Some(slot) = slot {

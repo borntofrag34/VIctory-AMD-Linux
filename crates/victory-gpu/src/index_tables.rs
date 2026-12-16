@@ -83,9 +83,21 @@ impl State {
         t: &Translated,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        #[cfg(feature = "diagnostics")]
+        let began = crate::shader_cache::lists_sizes().then(crate::clock::Instant::now);
         let made = self.tables(list, &t.tables, &t.host.half_views, compute);
         #[cfg(feature = "diagnostics")]
-        count::program(&stage.shader.hash, made.len());
+        if let Some(began) = began {
+            let ns = began.elapsed().as_nanos() as u64;
+            // The slots of each table made afresh, as `State::tables` counts them.
+            let entries: u64 = made
+                .iter()
+                .map(|&(slot, _)| {
+                    t.tables.groups.iter().find(|g| g.slot == slot).map_or(0, |g| u64::from(g.max_dword / 8 + 1))
+                })
+                .sum();
+            count::program(&stage.shader.hash, made.len() as u64, entries, ns);
+        }
         if let Some(p) = stage.list_consts {
             // `VICTORY_LISTS_SIGNATURE=K`: the K root constants the shader adds, at 0.
             const ZEROS: [u32; 32] = [0; 32];
@@ -353,39 +365,51 @@ mod count {
         *ON.get_or_init(|| std::env::var("VICTORY_CALL_KINDS").is_ok_and(|v| v.trim() == "1"))
     }
 
-    /// Binds of each program by hash, and the tables made afresh for them
-    /// (`VICTORY_LISTS_SIZES=1`, `crate::shader_cache::lists_sizes`): a line every
-    /// [`PROGRAM_FRAMES`] frames with the counts since the first.
-    static PROGRAMS: std::sync::Mutex<Option<(u64, u64, std::collections::HashMap<String, (u64, u64)>)>> =
-        std::sync::Mutex::new(None);
-    const PROGRAM_FRAMES: u64 = 1200;
+    /// Binds of each program by hash and by the kind of the title's call they are in
+    /// (`crate::copystat::outer_kind`, with `VICTORY_CALL_KINDS=1`: `d` draws, `c` dispatches,
+    /// `i` indirect executions, `x` unknown), with the tables made afresh for them, those
+    /// tables' slots and the nanoseconds `State::tables` took (`VICTORY_LISTS_SIZES=1`,
+    /// `crate::shader_cache::lists_sizes`): a line every [`PROGRAM_FRAMES`] frames with the
+    /// counts of those frames.
+    type Programs = std::collections::HashMap<(String, u8), [u64; 4]>;
+    static PROGRAMS: std::sync::Mutex<Option<(u64, Programs)>> = std::sync::Mutex::new(None);
+    const PROGRAM_FRAMES: u64 = 60;
 
-    pub(super) fn program(hash: &str, made: usize) {
-        if !crate::shader_cache::lists_sizes() {
-            return;
-        }
+    pub(super) fn program(hash: &str, made: u64, entries: u64, ns: u64) {
+        let kind = match crate::copystat::outer_kind() {
+            crate::copystat::kind::DRAW => b'd',
+            crate::copystat::kind::DISPATCH => b'c',
+            crate::copystat::kind::INDIRECT => b'i',
+            _ => b'x',
+        };
         let now = crate::frame::current();
         let mut g = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
-        let (first, last, map) = g.get_or_insert_with(|| (now, now, std::collections::HashMap::new()));
-        match map.get_mut(hash) {
+        let (from, map) = g.get_or_insert_with(|| (now, Programs::new()));
+        let add = [1, made, entries, ns];
+        match map.get_mut(&(hash.to_owned(), kind)) {
             Some(e) => {
-                e.0 += 1;
-                e.1 += made as u64;
+                for (e, a) in e.iter_mut().zip(add) {
+                    *e += a;
+                }
             }
             None => {
-                map.insert(hash.to_owned(), (1, made as u64));
+                map.insert((hash.to_owned(), kind), add);
             }
         }
-        if now < *last + PROGRAM_FRAMES {
+        if now < *from + PROGRAM_FRAMES {
             return;
         }
-        *last = now;
-        let mut all: Vec<_> = map.iter().collect();
-        all.sort_unstable_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
-        let list: Vec<String> = all.iter().map(|(h, (n, m))| format!("{h}:{n}:{m}")).collect();
+        let frames = now - *from;
+        *from = now;
+        let mut all: Vec<_> = map.drain().collect();
+        drop(g);
+        all.sort_unstable_by(|a, b| b.1[0].cmp(&a.1[0]).then(a.0.cmp(&b.0)));
+        let list: Vec<String> = all
+            .iter()
+            .map(|((h, k), [n, m, e, ns])| format!("{h}{}:{n}:{m}:{e}:{ns}", char::from(*k)))
+            .collect();
         tracing::info!(
-            "binds of programs through the lists' path since the start (VICTORY_LISTS_SIZES; hash:binds:tables made), {} frames, {} programs: {}",
-            now - *first,
+            "binds of programs through the lists' path (VICTORY_LISTS_SIZES; hash and call kind:binds:tables made afresh:their slots:ns in State::tables), {frames} frames, {} programs: {}",
             all.len(),
             list.join(" ")
         );

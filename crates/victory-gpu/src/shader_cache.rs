@@ -206,6 +206,10 @@ fn build() -> [u8; 32] {
         let k = victory_shader::emit::lists_consts();
         if k > 0 {
             bytes.extend_from_slice(format!("VICTORY_LISTS_SIGNATURE={k}\0").as_bytes());
+            // The graphics stages read them too (`VICTORY_LISTS_GRAPHICS=1`).
+            if victory_shader::emit::lists_graphics() {
+                bytes.extend_from_slice(b"VICTORY_LISTS_GRAPHICS=1\0");
+            }
         }
         // One latch a loop where lanes are read (`VICTORY_SINGLE_LATCH`, on
         // under Wine). Only when on, likewise: Windows keeps its key.
@@ -254,24 +258,43 @@ fn translate_one(container: &[u8]) -> Result<HostShader, victory_shader::ShaderE
     }
     let (out, reads) = victory_shader::emit::with_list_reads(translate);
     if !reads.is_empty() {
-        log_list_reads(container, lists, &reads);
+        let stage = out.as_ref().map_or_else(|_| "refused".to_owned(), |s| format!("{:?}", s.stage));
+        log_list_reads(container, lists, &stage, &reads);
     }
     out
 }
 
 /// `VICTORY_LISTS_SIZES=1` (diagnostics; off; issue #148): a line for each compute program
-/// translated that reads tables of views, with what it reads of each ([`log_list_reads`]);
-/// in a run, the binds of each program whose tables go through `draw::index_tables`.
+/// (with `VICTORY_LISTS_GRAPHICS=1` each program) translated that reads tables of views, with
+/// what it reads of each ([`log_list_reads`]); in a run, every bind's tables go through
+/// `draw::index_tables` (made as without it), which counts each program's binds, tables made
+/// afresh and the time they took.
 pub(crate) fn lists_sizes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_LISTS_SIZES").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// See [`lists_sizes`]: the program's hash (as runs name it), whether it reads its tables as
-/// lists, then for each table of views (its root parameter) the entries the code fixes,
-/// counted once, and the reads of entries picked at run time.
-fn log_list_reads(container: &[u8], lists: bool, reads: &[(u8, Option<u32>)]) {
+/// lists, its stage, then for each table of views (its root parameter) the entries the code
+/// fixes, counted once, each with what it is read as (`r` raw buffer, `s` structured buffer,
+/// `b` typed buffer, `c` constant buffer, `t` texture, `u` the same as UAVs, `o` another
+/// kind, `a` a view's address or stride; several letters: read so in several places), and the
+/// reads of entries picked at run time.
+fn log_list_reads(container: &[u8], lists: bool, stage: &str, reads: &[victory_shader::emit::ListRead]) {
     let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    let letter = |kind: u16| -> char {
+        let uav = kind & 0x1000 != 0;
+        let c = match kind & 0xFF {
+            0 => 'a',
+            11 => 'r',
+            12 => 's',
+            10 => 'b',
+            13 => 'c',
+            1..=9 => 't',
+            _ => 'o',
+        };
+        if uav && c != 'a' && c != 'c' { c.to_ascii_uppercase() } else { c }
+    };
     let mut slots: Vec<u8> = reads.iter().map(|r| r.0).collect();
     slots.sort_unstable();
     slots.dedup();
@@ -284,11 +307,31 @@ fn log_list_reads(container: &[u8], lists: bool, reads: &[(u8, Option<u32>)]) {
         let picked = reads.iter().filter(|r| r.0 == slot && r.1.is_none()).count();
         fixed_total += fixed.len();
         picked_tables += usize::from(picked > 0);
-        let list: Vec<String> = fixed.iter().map(u32::to_string).collect();
-        tables.push_str(&format!(" s{slot}:[{}]p{picked}", list.join(",")));
+        let list: Vec<String> = fixed
+            .iter()
+            .map(|&e| {
+                let mut kinds: Vec<char> = reads
+                    .iter()
+                    .filter(|r| r.0 == slot && r.1.map(|b| b / 32) == Some(e))
+                    .map(|r| letter(r.2))
+                    .collect();
+                kinds.sort_unstable();
+                kinds.dedup();
+                format!("{e}{}", kinds.into_iter().collect::<String>())
+            })
+            .collect();
+        let mut picked_kinds: Vec<char> =
+            reads.iter().filter(|r| r.0 == slot && r.1.is_none()).map(|r| letter(r.2)).collect();
+        picked_kinds.sort_unstable();
+        picked_kinds.dedup();
+        tables.push_str(&format!(
+            " s{slot}:[{}]p{picked}{}",
+            list.join(","),
+            picked_kinds.into_iter().collect::<String>()
+        ));
     }
     tracing::info!(
-        "list reads (VICTORY_LISTS_SIZES): {hash} lists={lists} fixed={fixed_total} picked_tables={picked_tables}{tables}"
+        "list reads (VICTORY_LISTS_SIZES): {hash} lists={lists} stage={stage} fixed={fixed_total} picked_tables={picked_tables}{tables}"
     );
 }
 

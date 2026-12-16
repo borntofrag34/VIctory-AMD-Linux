@@ -406,7 +406,12 @@ pub(crate) fn lists_signature() -> bool {
         }
         let k = victory_shader::emit::lists_consts();
         if k > 0 {
-            tracing::info!(k, "list words as K root constants at 0, read by compute programs (VICTORY_LISTS_SIGNATURE)");
+            let graphics = victory_shader::emit::lists_graphics();
+            tracing::info!(
+                k,
+                graphics,
+                "list words as K root constants at 0, read by compute programs, and with graphics by every stage (VICTORY_LISTS_SIGNATURE, VICTORY_LISTS_GRAPHICS)"
+            );
         }
         on
     })
@@ -590,10 +595,11 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
-            // `VICTORY_LISTS_SIGNATURE=K`: the K root constants a compute program that reads a
-            // table of views reads (the translation adds them to its heap indices).
+            // `VICTORY_LISTS_SIGNATURE=K`: the K root constants a compute program (with
+            // `VICTORY_LISTS_GRAPHICS=1` any stage) that reads a table of views reads (the
+            // translation adds them to its heap indices).
             let k = victory_shader::emit::lists_consts();
-            if compute.is_some()
+            if (compute.is_some() || victory_shader::emit::lists_graphics())
                 && k > 0
                 && t.user_data.iter().any(|u| u.root == victory_shader::RootType::Table)
             {

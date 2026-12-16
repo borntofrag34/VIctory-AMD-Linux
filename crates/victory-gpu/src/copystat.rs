@@ -1250,6 +1250,12 @@ pub(crate) fn call_kind(kind: usize) -> Option<CallKind> {
     Some(CallKind { kind: if depth == 0 { kind } else { usize::MAX }, started: crate::clock::Instant::now() })
 }
 
+/// The [`kind`] of the title's list call under way on this thread (`usize::MAX`: none, or
+/// `VICTORY_CALL_KINDS` off).
+pub(crate) fn outer_kind() -> usize {
+    if kinds_on() { OUTER.get() } else { usize::MAX }
+}
+
 /// `VICTORY_CALL_KINDS=1`.
 fn kinds_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

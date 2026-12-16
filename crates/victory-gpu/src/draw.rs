@@ -2382,7 +2382,10 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = if stage.lists.is_some() || stage.list_consts.is_some() {
+            let made = if stage.lists.is_some()
+                || stage.list_consts.is_some()
+                || crate::shader_cache::lists_sizes()
+            {
                 self.index_tables(list, stage, t, compute)
             } else {
                 self.tables(list, &t.tables, &t.host.half_views, compute)
