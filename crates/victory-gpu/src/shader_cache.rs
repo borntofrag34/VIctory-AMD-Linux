@@ -194,6 +194,18 @@ fn build() -> [u8; 32] {
             if !victory_shader::emit::lists_fixed() {
                 bytes.extend_from_slice(b"VICTORY_LISTS_FIXED=0\0");
             }
+            // The probe of the lists' read (diagnostics; off): only when on.
+            match victory_shader::emit::lists_probe_mode() {
+                0 => {}
+                1 => bytes.extend_from_slice(b"VICTORY_LISTS_PROBE=1\0"),
+                _ => bytes.extend_from_slice(b"VICTORY_LISTS_PROBE=2\0"),
+            }
+        }
+        // List words as K root constants (`VICTORY_LISTS_SIGNATURE=K`, diagnostics; off):
+        // only when on.
+        let k = victory_shader::emit::lists_consts();
+        if k > 0 {
+            bytes.extend_from_slice(format!("VICTORY_LISTS_SIGNATURE={k}\0").as_bytes());
         }
         // One latch a loop where lanes are read (`VICTORY_SINGLE_LATCH`, on
         // under Wine). Only when on, likewise: Windows keeps its key.
@@ -236,7 +248,48 @@ fn index_tables_unkeyed() -> bool {
 /// it is not one of [`kept_from_lists`].
 fn translate_one(container: &[u8]) -> Result<HostShader, victory_shader::ShaderError> {
     let lists = victory_shader::emit::index_tables() && !kept_from_lists(container);
-    victory_shader::emit::with_index_lists(lists, || victory_shader::emit::translate(container))
+    let translate = || victory_shader::emit::with_index_lists(lists, || victory_shader::emit::translate(container));
+    if !lists_sizes() {
+        return translate();
+    }
+    let (out, reads) = victory_shader::emit::with_list_reads(translate);
+    if !reads.is_empty() {
+        log_list_reads(container, lists, &reads);
+    }
+    out
+}
+
+/// `VICTORY_LISTS_SIZES=1` (diagnostics; off; issue #148): a line for each compute program
+/// translated that reads tables of views, with what it reads of each ([`log_list_reads`]);
+/// in a run, the binds of each program whose tables go through `draw::index_tables`.
+pub(crate) fn lists_sizes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LISTS_SIZES").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// See [`lists_sizes`]: the program's hash (as runs name it), whether it reads its tables as
+/// lists, then for each table of views (its root parameter) the entries the code fixes,
+/// counted once, and the reads of entries picked at run time.
+fn log_list_reads(container: &[u8], lists: bool, reads: &[(u8, Option<u32>)]) {
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    let mut slots: Vec<u8> = reads.iter().map(|r| r.0).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    let mut tables = String::new();
+    let (mut fixed_total, mut picked_tables) = (0usize, 0usize);
+    for slot in slots {
+        let mut fixed: Vec<u32> = reads.iter().filter(|r| r.0 == slot).filter_map(|r| r.1.map(|b| b / 32)).collect();
+        fixed.sort_unstable();
+        fixed.dedup();
+        let picked = reads.iter().filter(|r| r.0 == slot && r.1.is_none()).count();
+        fixed_total += fixed.len();
+        picked_tables += usize::from(picked > 0);
+        let list: Vec<String> = fixed.iter().map(u32::to_string).collect();
+        tables.push_str(&format!(" s{slot}:[{}]p{picked}", list.join(",")));
+    }
+    tracing::info!(
+        "list reads (VICTORY_LISTS_SIZES): {hash} lists={lists} fixed={fixed_total} picked_tables={picked_tables}{tables}"
+    );
 }
 
 /// The programs whose tables the host reads by heap slot itself (the ambient

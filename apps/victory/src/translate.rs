@@ -650,7 +650,10 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit_with_retries(container, &p, &program, &s, &i, &r) {
+                    // Compute programs' tables read as lists with `VICTORY_INDEX_TABLES` on, as a
+                    // run translates them (`shader_cache::translate_one`; issue #148).
+                    let lists = compute && emit::index_tables();
+                    match emit::with_index_lists(lists, || emit::emit_with_retries(container, &p, &program, &s, &i, &r)) {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;

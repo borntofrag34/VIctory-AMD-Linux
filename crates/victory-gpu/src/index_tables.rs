@@ -84,26 +84,56 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         let made = self.tables(list, &t.tables, &t.host.half_views, compute);
+        #[cfg(feature = "diagnostics")]
+        count::program(&stage.shader.hash, made.len());
+        if let Some(p) = stage.list_consts {
+            // `VICTORY_LISTS_SIGNATURE=K`: the K root constants the shader adds, at 0.
+            const ZEROS: [u32; 32] = [0; 32];
+            let k = (victory_shader::emit::lists_consts() as usize).min(ZEROS.len());
+            self.set_root_constants(list, compute, p, &ZEROS[..k]);
+        }
         let Some(param) = stage.lists else {
             return made;
         };
         if made.iter().any(|m| m.1 == u32::MAX) {
             return made;
         }
+        if victory_shader::emit::lists_probe() {
+            // `VICTORY_LISTS_PROBE`: the view of words that stay 0, the dwords the heap's.
+            return match self.probe_view(list) {
+                Some(Bound::Table(handle)) => {
+                    self.set_root_table(list, compute, param, handle);
+                    made
+                }
+                Some(Bound::Root(gpu)) => {
+                    self.set_root_srv(list, compute, param, gpu);
+                    made
+                }
+                None => {
+                    let mut dropped = made;
+                    dropped.push((0, u32::MAX));
+                    dropped
+                }
+            };
+        }
         #[cfg(feature = "diagnostics")]
         let began = crate::clock::Instant::now();
         let words = self.list_words(list, t, &made, compute);
         #[cfg(feature = "diagnostics")]
         count::bound(began, words.as_ref().map(|w| w.1.len()));
+        // `VICTORY_LISTS_SIGNATURE`: the words written and their view bound as for a stage
+        // that reads them, the dwords left the heap's (the shader reads its tables there).
+        let unread = stage.lists_unread;
         match words {
             Some((Bound::Table(handle), listed)) => {
                 self.set_root_table(list, compute, param, handle);
-                listed
+                if unread { made } else { listed }
             }
             Some((Bound::Root(gpu), listed)) => {
                 self.set_root_srv(list, compute, param, gpu);
-                listed
+                if unread { made } else { listed }
             }
+            None if unread => made,
             None => {
                 let mut dropped = made;
                 dropped.push((0, u32::MAX));
@@ -233,6 +263,48 @@ impl State {
         Some((Bound::Table(host.gpu_handle(index)), listed))
     }
 
+    /// `VICTORY_LISTS_PROBE` (`victory_shader::emit::lists_probe`): what to bind for the
+    /// shader's read of word 0, a buffer of zeros made once and never written again (so the
+    /// card's caches keep its words), its view one a list and heap as the list views.
+    fn probe_view(&mut self, list: &HostList) -> Option<Bound> {
+        const BYTES: u64 = 256;
+        static ZEROS: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+        let buffer = ZEROS
+            .get_or_init(|| {
+                let (buffer, data) = crate::host::host()?.upload_buffer(BYTES)?;
+                // SAFETY: `BYTES` bytes of mapped upload memory.
+                unsafe { std::ptr::write_bytes(data, 0, BYTES as usize) };
+                Some(buffer)
+            })
+            .clone()?;
+        if crate::pipeline::host::lists_root() {
+            // SAFETY: a live buffer.
+            return Some(Bound::Root(unsafe { buffer.GetGPUVirtualAddress() }));
+        }
+        if self.tables_gone {
+            self.lists.views.clear();
+        }
+        let heap = match self.heaps[0] {
+            0 => return None,
+            h => crate::descriptor::heap(h as This),
+        };
+        let host = heap.host()?;
+        let key = buffer.as_raw() as usize;
+        let index = match self.lists.views.iter().find(|v| v.0 == key) {
+            Some(&(_, index)) => index,
+            None => {
+                let index = host.dynamic(1)?;
+                self.dynamic.push((std::ptr::from_ref(heap) as usize, index, 1));
+                host.raw_at_unkept(index, &buffer, 0, BYTES);
+                self.kept_dynamic.push(buffer.clone());
+                self.lists.views.push((key, index));
+                index
+            }
+        };
+        let _ = list;
+        Some(Bound::Table(host.gpu_handle(index)))
+    }
+
     /// Entries of the table in root parameter `slot` that the shader reads, as
     /// [`State::tables`] counts them for a table it makes: the last one its used-resource
     /// list names, picks by root constants, or moves halves through, plus one. 1 for a table
@@ -279,6 +351,44 @@ mod count {
     fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("VICTORY_CALL_KINDS").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    /// Binds of each program by hash, and the tables made afresh for them
+    /// (`VICTORY_LISTS_SIZES=1`, `crate::shader_cache::lists_sizes`): a line every
+    /// [`PROGRAM_FRAMES`] frames with the counts since the first.
+    static PROGRAMS: std::sync::Mutex<Option<(u64, u64, std::collections::HashMap<String, (u64, u64)>)>> =
+        std::sync::Mutex::new(None);
+    const PROGRAM_FRAMES: u64 = 1200;
+
+    pub(super) fn program(hash: &str, made: usize) {
+        if !crate::shader_cache::lists_sizes() {
+            return;
+        }
+        let now = crate::frame::current();
+        let mut g = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+        let (first, last, map) = g.get_or_insert_with(|| (now, now, std::collections::HashMap::new()));
+        match map.get_mut(hash) {
+            Some(e) => {
+                e.0 += 1;
+                e.1 += made as u64;
+            }
+            None => {
+                map.insert(hash.to_owned(), (1, made as u64));
+            }
+        }
+        if now < *last + PROGRAM_FRAMES {
+            return;
+        }
+        *last = now;
+        let mut all: Vec<_> = map.iter().collect();
+        all.sort_unstable_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+        let list: Vec<String> = all.iter().map(|(h, (n, m))| format!("{h}:{n}:{m}")).collect();
+        tracing::info!(
+            "binds of programs through the lists' path since the start (VICTORY_LISTS_SIZES; hash:binds:tables made), {} frames, {} programs: {}",
+            now - *first,
+            all.len(),
+            list.join(" ")
+        );
     }
 
     pub(super) fn add(what: usize, n: u64) {

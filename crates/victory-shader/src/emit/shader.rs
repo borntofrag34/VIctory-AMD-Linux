@@ -333,6 +333,79 @@ pub fn lists_fixed() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LISTS_FIXED").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_LISTS_PROBE=1` (diagnostics, with [`index_tables`]; off; issue #148): a program
+/// that would read its tables as lists reads instead word 0 of its list view
+/// ([`SLOT_TABLES`]) and adds it to the heap index it computes as without lists. The host
+/// binds there a view whose words stay 0 (written once, so the card's caches keep them) and
+/// leaves the tables' dwords the heap's: the same chain of dependent reads before each table's
+/// descriptors as the list form, without its words written anew at each bind. Part of the
+/// translation: the shader cache keys on it when on. `VICTORY_LISTS_PROBE=2`: word
+/// `index & 63` instead of word 0, so that each table entry reads a word of its own (as many
+/// reads as the list form, which the clean-up does not join), all of them 0.
+pub fn lists_probe() -> bool {
+    lists_probe_mode() != 0
+}
+
+/// The shader register of [`lists_consts`]' root constants, in [`USER_DATA_SPACE`] (the user
+/// data are register 0).
+pub const LIST_CONSTS_REGISTER: u32 = 1;
+
+/// `VICTORY_LISTS_SIGNATURE=K` with K from 2 to 32 (diagnostics; off; issue #148): a compute
+/// program translated without lists that reads a table of views gets K root constants
+/// ([`LIST_CONSTS_REGISTER`], the host binds them at 0) and reads them: each table entry it
+/// reads adds to its heap index constant `entry % K` (0 for an entry it picks at run time),
+/// and the first one all K, so that the driver sees the K in use. What K list words passed as
+/// root constants would cost, and whether the driver keeps them in user SGPRs. 0 when off or
+/// `=1` (the signature alone, which the host reads). Part of the translation: the shader
+/// cache keys on it when on.
+pub fn lists_consts() -> u32 {
+    static K: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("VICTORY_LISTS_SIGNATURE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|k| (2..=32).contains(k))
+            .unwrap_or(0)
+    })
+}
+
+thread_local! {
+    /// The reads of tables of views a compute program translated on this thread makes
+    /// ([`with_list_reads`]): (root parameter, byte offset from the table's dword when fixed).
+    static LIST_READS: std::cell::RefCell<Option<Vec<(u8, Option<u32>)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` (a translation) and gives the reads of tables of views a compute program made
+/// in it (`VICTORY_LISTS_SIZES`, diagnostics; issue #148): its root parameter, and the byte
+/// offset from the table's dword for an entry fixed in the code (None: one it picks at run
+/// time, by lane or by a value it loads). A program translated more than once (retries) gives
+/// the reads of every try.
+pub fn with_list_reads<T>(f: impl FnOnce() -> T) -> (T, Vec<(u8, Option<u32>)>) {
+    let before = LIST_READS.with(|r| r.replace(Some(Vec::new())));
+    let out = f();
+    let reads = LIST_READS.with(|r| r.replace(before)).unwrap_or_default();
+    (out, reads)
+}
+
+/// See [`with_list_reads`].
+pub(crate) fn note_list_read(slot: u8, fixed: Option<u32>) {
+    LIST_READS.with(|r| {
+        if let Some(v) = r.borrow_mut().as_mut() {
+            v.push((slot, fixed));
+        }
+    });
+}
+
+/// See [`lists_probe`]: 0 off, 1 word 0, 2 word `index & 63`.
+pub fn lists_probe_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_LISTS_PROBE").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {
     #[cfg(test)]
@@ -356,6 +429,11 @@ pub(crate) struct Shader {
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
+    /// [`lists_consts`]' root constants the shader reads (0: none), their handle, and
+    /// whether all of them were read once.
+    pub list_consts: u32,
+    list_consts_handle: Option<V>,
+    pub list_consts_all: bool,
     /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
@@ -425,6 +503,9 @@ impl Shader {
             mesh: None,
             geometry: None,
             user_data: 0,
+            list_consts: 0,
+            list_consts_handle: None,
+            list_consts_all: false,
             samplers: 0,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
@@ -498,6 +579,35 @@ impl Shader {
         );
         // The size is known in `finish`, which fixes this placeholder.
         self.annotate(block, h, 13, u32::MAX)
+    }
+
+    /// The handle of [`lists_consts`]' `k` root constants (register
+    /// [`LIST_CONSTS_REGISTER`] of [`USER_DATA_SPACE`]), made in the entry block.
+    pub fn list_consts_handle(&mut self, k: u32) -> V {
+        if let Some(h) = self.list_consts_handle {
+            return h;
+        }
+        self.list_consts = k;
+        let bind = [
+            self.m.i32(LIST_CONSTS_REGISTER),
+            self.m.i32(LIST_CONSTS_REGISTER),
+            self.m.i32(USER_DATA_SPACE),
+            self.m.i8(2), // CBV
+        ];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let block = self.entry;
+        let (i, f) = (self.m.i32(LIST_CONSTS_REGISTER), self.m.bool(false));
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, i, f],
+        );
+        let h = self.annotate(block, h, 13, (k * 4).next_multiple_of(16));
+        self.list_consts_handle = Some(h);
+        h
     }
 
     /// The handle of the root CBV of root parameter `slot`, made in the
@@ -898,6 +1008,7 @@ impl Shader {
             s.m.md_value(c)
         };
         if self.user_data > 0
+            || self.list_consts > 0
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
@@ -927,6 +1038,30 @@ impl Shader {
                     kind: 2,
                     space: USER_DATA_SPACE,
                     register: 0,
+                    dxil_kind: 13,
+                });
+            }
+            if self.list_consts > 0 {
+                let arr = self.m.array(self.list_consts.next_multiple_of(4), self.t.i32);
+                let ty = self.m.named_struct("ListConsts", vec![arr]);
+                let p = self.m.ptr(ty);
+                let u = self.m.undef(p);
+                let size = (self.list_consts * 4).next_multiple_of(16);
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, USER_DATA_SPACE)),
+                    Some(i32c(&mut self, LIST_CONSTS_REGISTER)),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, size)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: USER_DATA_SPACE,
+                    register: LIST_CONSTS_REGISTER,
                     dxil_kind: 13,
                 });
             }

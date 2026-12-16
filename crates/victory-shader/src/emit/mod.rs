@@ -126,7 +126,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     LIST_WORDS, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, index_tables, lists_fixed, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit, with_index_lists,
+    LIST_CONSTS_REGISTER, constants_raw, index_tables, lists_consts, lists_fixed, lists_probe, lists_probe_mode, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit, with_index_lists, with_list_reads,
 };
 
 /// The loop limit without an override: 2^20.

@@ -5443,3 +5443,57 @@ view still costs +0.98 ms a frame of card time at the café and +0.98 at the int
 +0.85 in `pid1`). The view's read was not where the loss lies, and neither were the words' memory nor how often they
 are read: the form stops here for this tree (issue #148). Every switch of it stays off: `VICTORY_INDEX_TABLES`,
 `VICTORY_SCRATCH_IN_CARD`, `VICTORY_LISTS_ROOT` (`VICTORY_LISTS_FIXED` acts only under the first).
+
+### Where the list form's card time goes (VICTORY_LISTS_SIGNATURE, VICTORY_LISTS_PROBE; off; issue #148, 2026-12-15)
+
+Two diagnostics that split the list form's loss. Both are off and change nothing when off.
+
+- `VICTORY_LISTS_SIGNATURE=1` gives every compute root signature that has a table the list words' root parameter
+  (`t252`, a one-view table) and binds a view there at each dispatch, as the list form does, while the shaders stay the
+  default translations. RADV inlines only the push constants a shader reads, so the code that runs is the same as off,
+  instruction for instruction (checked on four programs' ISA). It measures the signature and its bind alone.
+- `VICTORY_LISTS_PROBE=1`, with `VICTORY_INDEX_TABLES=compute`: a program that would read its tables as lists reads
+  word 0 of its list view instead and adds it to the heap index it computes as off. The host binds there a view of 256
+  bytes of zeros written once, and leaves the tables' dwords as the heap's slots. That is the list form's chain of
+  dependent scalar loads (`t252`'s descriptor, the word, then the descriptor the word names) on a word that stays in the
+  card's caches; the clean-up joins the reads of word 0, so a program pays the chain once. `VICTORY_LISTS_PROBE=2`
+  reads word `index & 63` instead, a word of each entry's own, as many reads as the list form. Both are in the shader
+  cache's key.
+
+Measured (2026-12-15, card marks, boat save, ray tracing on, one run a side; two off runs of the same tree differed by
+0.00 and 0.02 ms), marked card time a frame against off at the café and the interview: the signature alone +0.04 and
++0.05 ms (`pba1-sig`), probe 1 +0.24 and +0.24 (`pba1-probe`), probe 2 +0.34 and +0.41 (`pbb1-probe2`), the list form
++1.04 and +0.95 (`pbb1-on`). The signature and its bind cost nothing. The dependent reads themselves, as many as the
+list form makes but on words that stay put, cost a third to two fifths of the loss. The rest, about 0.55 to 0.7 ms, comes
+with the words being written anew at every bind: the same reads cost that much more when each dispatch reads words no
+earlier dispatch read. The 26.3.1 RADV invalidates the card's L2 at every barrier after shader writes to a buffer
+(`radv_src_access_flush`: no image, so never coherent), so a fresh word likely comes from memory each time. That is a
+likely reason, not checked.
+
+### List words as root constants: what fits (VICTORY_LISTS_SIGNATURE=K, VICTORY_LISTS_SIZES; off; issue #148, 2026-12-16)
+
+Two more diagnostics, both off, that ask whether a table's words could reach a compute program as root constants,
+which the driver keeps in the wave's user SGPRs, so the program reads no memory for them.
+
+- `VICTORY_LISTS_SIGNATURE=K`, with K from 2 to 32 (`=1` is still the signature alone): a compute program translated
+  without lists that reads a table of views gets K root constants (register 1 of the user data's space), which the host
+  binds at 0 at each bind. It reads them: each table entry adds constant `entry % K` to its heap index, and the first
+  one all K, so that the driver counts all K as used. Off translations are unchanged (counted: 0 of 25,694 differ). It
+  is in the shader cache's key.
+- `VICTORY_LISTS_SIZES=1`: while it translates, a line for each compute program that reads tables of views, with
+  each table's entries fixed in the code (counted once) and its reads of entries picked at run time. In a run whose
+  tables go through the lists' path, a line every 1,200 frames with the binds of each program and the tables made
+  afresh for it.
+
+RADV (26.3.1) gives a compute program 16 user SGPRs. The two heap pointers take 2. If every push constant the program
+reads fits in what is left, plus the one the pointer would take, all of them are inlined. Otherwise it passes a
+pointer, inlines 8 and loads the rest from memory. Of the four programs looked at (`9146291b`, `9938c251`, `17af15c4`,
+`764ca63d`, which read 3 to 6 push constants without lists), K = 4 and 8 stay in SGPRs in all four, with no load of a
+push constant. With K = 12 all four take the pointer and load 2 or 3 of them from memory.
+
+Measured (2026-12-16, card marks, boat save, ray tracing on): with `VICTORY_LISTS_SIGNATURE=8` the marked card time a
+frame was within the noise of two off runs at the café (14.41 against 14.41 and 14.33 ms) and the interview (10.46
+against 10.40 and 10.42 ms): eight root constants read from SGPRs cost the card nothing to see. Weighted by a run's
+binds (`pbc1-cnt`, lists on, 1,839 compute binds a frame), the programs whose tables need 8 fixed entries at most take
+55 % of the binds, 51 % of the table reads and 30 % of the tables made afresh (4: 37, 36 and 18 %; 12: 60, 57 and
+34 %). None of the 2,675 programs picks an entry at run time.
