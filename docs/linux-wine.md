@@ -6006,3 +6006,25 @@ position and discards (dxil.dll validates it); on the card, through vkd3d-proton
 16 x 16 target with ten bit sets writes exactly the pixels of the set bits, on the hardware adapter and WARP; the made
 pixel stage makes a mesh pipeline; the state holds the mask until a pipeline set and classes anew after a second
 mask. With the kill taken out the card test fails (192 texels too many for bit 0x1).
+
+In the game (MEASURED, worktree diag 37fa2acd07, boat save, ray tracing on, no card fault and no amdgpu line in any of
+the 9 runs below): run qa1-cnt (system RADV, `VICTORY_QUAD_MASK_COUNT=1`, unfilmed): 87 pixel programs' variants
+translated, 126 variant pipelines made (2 given a pixel stage), 0 refused; of the masked draws, summed by frame over the
+run, 99.3 % drawn with the variant and 0.7 % whole while variants were being made, none partial or skipped; 167 masked
+draws a frame at the pool. Eye films `film-qe1-off.mkv` (`=0`) and `film-qe1-on.mkv` (default), patched RADV, for the
+maintainer's eye; each log says `honoured false` or `honoured true`.
+
+Series qb by turns (patched RADV, 165 s, filmed for the scene cuts, orders balanced: on/off, off/on, on/off; the
+"off" arms made no variant, the "on" arms 82 to 85: MEASURED, `agents/qm/run-series.out`):
+
+| scene | `VICTORY_QUAD_MASK=0` | default | pairs (on - off) |
+| --- | --- | --- | --- |
+| cafe | 64.1 fps (p90 low 55.7) | 64.7 (56.0) | +1.7, +0.2, -0.3 |
+| interview | 88.7 (72.4) | 88.7 (73.0) | +0.5, -0.5, 0.0 |
+| pool | 42.6 (31.2) | 43.2 (32.8) | +0.4, -0.7, +2.0 |
+
+No fps lost; the differences are within the runs' spread.
+
+Not checked: the picture by an eye other than the films' (the maintainer's to judge); a scene in town; the variants on
+the system RADV over more than one run; the pipeline count on the picture while variants are made at a first launch
+on the new version.
