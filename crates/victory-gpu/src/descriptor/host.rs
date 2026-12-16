@@ -3986,6 +3986,11 @@ impl HostHeap {
                     crate::copystat::listed_switch(why, views.entries.len());
                 }
                 if !keep {
+                    #[cfg(feature = "diagnostics")]
+                    views_diag::cleared(
+                        &views.entries,
+                        list_views_keep() && frame.saturating_sub(views.cleared_frame) < 40 && views.buf_gen != buf_gen,
+                    );
                     views.index.clear();
                     views.entries.clear();
                     views.fast.fill((0, u32::MAX));
@@ -4026,11 +4031,15 @@ impl HostHeap {
                 }
                 entry_idx as usize
             } else {
+                #[cfg(feature = "diagnostics")]
+                let view_clock = crate::copystat::lap_clock();
                 let Some(view) = super::view_at(words[1], words[2]) else {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::listed_way(crate::copystat::listed::NO_VIEW);
                     return MakeListed::Empty;
                 };
+                #[cfg(feature = "diagnostics")]
+                let view_ns = view_clock.map_or(0, |at| at.elapsed().as_nanos() as u64);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::listed_way(crate::copystat::listed::NOT_KEPT);
                 let at = 2 * views.entries.len() as u32;
@@ -4054,11 +4063,24 @@ impl HostHeap {
                     || waiting_tex
                     || (crate::hwrt::requested() && tlas_view_va(&view).is_some())
                 {
+                    #[cfg(feature = "diagnostics")]
+                    views_diag::not_kept(&view);
                     return MakeListed::NotCached(view);
                 }
                 let twin = twinned(&view);
+                #[cfg(feature = "diagnostics")]
+                let (make_clock, device_before) = (crate::copystat::lap_clock(), views_diag::device_ns());
                 let Some(kept) = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)), false) else {
                     return MakeListed::NotCached(view);
+                };
+                #[cfg(feature = "diagnostics")]
+                let homes = match make_clock {
+                    Some(at) => {
+                        let ns = at.elapsed().as_nanos() as u64;
+                        let device = views_diag::device_ns().saturating_sub(device_before);
+                        views_diag::made(&view, key, [ns, view_ns, device])
+                    }
+                    None => (0, 0),
                 };
                 let word = view_stride(&view).unwrap_or(0) | view_kind(&view);
                 let listed = Listed {
@@ -4069,7 +4091,16 @@ impl HostHeap {
                     tabled: None,
                 };
                 let entry_idx = views.entries.len() as u32;
-                views.entries.push(ListView { recording, view, at, twin, kept, listed });
+                views.entries.push(ListView {
+                    recording,
+                    view,
+                    at,
+                    twin,
+                    kept,
+                    listed,
+                    #[cfg(feature = "diagnostics")]
+                    homes,
+                });
                 views.index.insert(key, entry_idx);
                 views.fast[fslot] = (key, entry_idx);
                 #[cfg(feature = "diagnostics")]
@@ -4996,15 +5027,21 @@ impl HostHeap {
 
     /// Notes or forgets slot `index` as one that holds a view of the ray-tracing
     /// structure at title address `console_va` (hardware ray tracing only).
+    /// Called with the slot's `made` lock held, just after its view was made.
     fn note_tlas_slot(&self, index: u32, console_va: Option<u64>) {
-        use std::sync::atomic::Ordering::{Acquire, Release};
+        use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
         if let Some(va) = console_va {
             if !crate::hwrt::requested() {
                 return;
             }
-            let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
-            slots.insert(index, va);
-            self.has_tlas_slots.store(true, Release);
+            {
+                let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+                slots.insert(index, va);
+                self.has_tlas_slots.store(true, SeqCst);
+            }
+            if crate::hwrt::tlas_recheck() {
+                self.recheck_tlas_slot(index, va);
+            }
         } else if self.has_tlas_slots.load(Acquire) {
             let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
             slots.remove(&index);
@@ -5014,10 +5051,48 @@ impl HostHeap {
         }
     }
 
+    /// [`crate::hwrt::tlas_recheck`] (xmem PR #1239, part 1): slot `index`'s
+    /// view of the structure at `console_va` was made from the host TLAS found
+    /// before the slot was noted. If the TLAS was made again in another buffer
+    /// in between, [`HostHeap::refresh_tlas`] did not see the slot and the view
+    /// would name the old buffer until the title writes the descriptor again:
+    /// the view is made again from the TLAS there now. The slot holds what it
+    /// views ([`HostHeap::keep`]), so the buffer it holds tells which TLAS it
+    /// was made from. (The `SeqCst` fence pairs with the one before
+    /// `refresh_tlas_views` in `hwrt.rs`.)
+    fn recheck_tlas_slot(&self, index: u32, console_va: u64) {
+        use windows::core::Interface;
+        if self.sampler || index >= self.count || !crate::hwrt::active() {
+            return;
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let Some((host_va, kept)) = crate::hwrt::tlas_for_descriptor(console_va) else {
+            return;
+        };
+        let shown = self.kept_raw[index as usize].load(std::sync::atomic::Ordering::Acquire);
+        if shown == Interface::as_raw(&kept) as usize {
+            return;
+        }
+        let Some(host) = host() else { return };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: host_va },
+            },
+        };
+        // SAFETY: a slot of our heap (its `made` lock held by the caller) and a live host structure.
+        unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
+        self.put(index);
+        self.keep(index, Some(kept));
+        crate::hwrt::note_tlas_view_remade();
+    }
+
     /// Makes again every slot that shows the structure at title address
     /// `console_va`: the host top level built there is now at `host_va`.
     pub(crate) fn refresh_tlas(&self, console_va: u64, host_va: u64, kept: &ID3D12Resource) {
-        if self.sampler || !self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) {
+        if self.sampler || !self.has_tlas_slots.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         let matching: Vec<u32> = {
@@ -5576,6 +5651,58 @@ fn twin_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TWIN_EXACT").is_none_or(|v| v != "0"))
 }
 
+/// Whether the raw twin of a buffer view whose description is the view's own
+/// (a raw view, or a structured one made a raw window, that begins on 16
+/// bytes and is not cut by its copy's end) is copied from the view just made
+/// rather than made a second time (on by default; `VICTORY_TWIN_COPY=0`:
+/// made, as before). Same description, same descriptor
+/// (`tests::twins_of_raw_views_are_copied_from_the_view`); a copy costs the
+/// device less than a making. Issue #148: ~15,400 raw and structured buffer
+/// views made anew a frame at the pool, each made twice.
+fn twin_copy() -> bool {
+    #[cfg(test)]
+    if TWIN_COPY_TEST.get().0 {
+        return false;
+    }
+    crate::toggled!("VICTORY_TWIN_COPY")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`twin_copy`] off on this thread, and the twins it copied.
+    static TWIN_COPY_TEST: std::cell::Cell<(bool, u32)> = const { std::cell::Cell::new((false, 0)) };
+}
+
+thread_local! {
+    /// This thread's [`ListViews`] slots (start and end, CPU addresses).
+    static LIST_VIEWS_SLOTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Copies the view just made at `at` to `twin` when `same` (the twin's
+/// description is the view's) and [`twin_copy`], if `at` is a slot D3D12
+/// copies from: one of a heap the card does not see, this thread's own
+/// ([`staged`], [`ListViews`]). False: the caller makes the twin.
+fn twin_copied(same: bool, at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    let copy = same
+        && twin_copy()
+        && (staged(false, 0).is_some_and(|s| s.ptr == at.ptr)
+            || LIST_VIEWS_SLOTS.with(|s| (s.get().0..s.get().1).contains(&at.ptr)));
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::view_twin(match (copy, same) {
+        (true, _) => crate::copystat::views::TWIN_COPIED,
+        (false, true) => crate::copystat::views::TWIN_SAME_MADE,
+        (false, false) => crate::copystat::views::TWIN_OTHER,
+    });
+    let Some(host) = host().filter(|_| copy) else {
+        return false;
+    };
+    // SAFETY: two slots of this thread's in heaps the card does not see.
+    unsafe { host.device.CopyDescriptorsSimple(1, twin, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    #[cfg(test)]
+    TWIN_COPY_TEST.with(|t| t.set((t.get().0, t.get().1 + 1)));
+    true
+}
+
 /// Bytes a buffer view that is not a raw window of a structured one reaches
 /// past the last element the title gave it, within its host copy
 /// ([`with_margin`]; on by default, `VICTORY_TYPED_VIEW_MARGIN=0`: the
@@ -5754,6 +5881,8 @@ fn buffer_srv(
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
     let host = host()?;
+    #[cfg(feature = "diagnostics")]
+    let device_clock = crate::copystat::lap_clock();
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
@@ -5762,6 +5891,8 @@ fn buffer_srv(
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
+            // SAFETY: a buffer view's union member.
+            let main = (desc.Format, unsafe { desc.Anonymous.Buffer });
             desc.Format = DXGI_FORMAT_R32_TYPELESS;
             desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
                 FirstElement: first,
@@ -5769,10 +5900,14 @@ fn buffer_srv(
                 StructureByteStride: 0,
                 Flags: D3D12_BUFFER_SRV_FLAG_RAW,
             };
+            // SAFETY: as above.
+            let same = by == 0 && main == (desc.Format, unsafe { desc.Anonymous.Buffer });
             // SAFETY: a live buffer and a slot of our heap.
             let start = unsafe {
-                host.device
-                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
+                if !twin_copied(same, at, twin) {
+                    host.device
+                        .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
+                }
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
             if by > 0 && twin_exact() {
@@ -5791,6 +5926,8 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
+    #[cfg(feature = "diagnostics")]
+    views_diag::device_time(device_clock);
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -5888,6 +6025,8 @@ fn buffer_uav(
         return None;
     }
     let host = host()?;
+    #[cfg(feature = "diagnostics")]
+    let device_clock = crate::copystat::lap_clock();
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
@@ -5896,6 +6035,8 @@ fn buffer_uav(
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
+            // SAFETY: a buffer view's union member.
+            let main = (desc.Format, unsafe { desc.Anonymous.Buffer });
             desc.Format = DXGI_FORMAT_R32_TYPELESS;
             desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
                 FirstElement: first,
@@ -5904,10 +6045,14 @@ fn buffer_uav(
                 CounterOffsetInBytes: 0,
                 Flags: D3D12_BUFFER_UAV_FLAG_RAW,
             };
+            // SAFETY: as above.
+            let same = by == 0 && main == (desc.Format, unsafe { desc.Anonymous.Buffer });
             // SAFETY: a live buffer and a slot of our heap.
             let start = unsafe {
-                host.device
-                    .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
+                if !twin_copied(same, at, twin) {
+                    host.device
+                        .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
+                }
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
             if by > 0 && twin_exact() {
@@ -5926,6 +6071,8 @@ fn buffer_uav(
             null_buffer_view(twin);
         }
     }
+    #[cfg(feature = "diagnostics")]
+    views_diag::device_time(device_clock);
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -7186,6 +7333,53 @@ mod tests {
         assert_eq!(with_margin(10, 7200, 4, 7200 * 4), 7200);
     }
 
+    /// A TLAS made again in a new buffer between the reading of its address for
+    /// a slot's view and the slot's noting (the window `refresh_tlas` cannot
+    /// see): the check after the noting makes the view again from the new one,
+    /// once; a slot that shows the TLAS there now is left alone.
+    #[test]
+    #[ignore = "needs a card with DXR 1.1 (the CI's runner has none): --ignored"]
+    fn a_tlas_view_made_before_its_tlas_moved_is_made_again_at_its_noting() {
+        use windows::core::Interface;
+        // SAFETY: the tests run on one thread; read once by `hwrt::requested`.
+        unsafe { std::env::set_var("VICTORY_HWRT", "1") };
+        let Some(host) = host() else { return };
+        if !crate::hwrt::active() || !crate::hwrt::tlas_recheck() {
+            return;
+        }
+        let Some(heap) = HostHeap::new(false, 8).map(Box::new) else { return };
+        const VA: u64 = 0x5500_0000;
+        let srv = |host_va: u64| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: host_va },
+            },
+        };
+        let held = heap.made.lock(1);
+        // The view made from what is there first (our empty TLAS), as `make_twinned` makes it.
+        let (first_va, first) = crate::hwrt::tlas_for_descriptor(VA).expect("a TLAS");
+        // SAFETY: a slot of the heap and a live structure.
+        unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv(first_va)), heap.at(1)) };
+        heap.put(1);
+        heap.keep(1, Some(first.clone()));
+        // Meanwhile the TLAS is made at VA (this heap's slots not noted yet).
+        let list = host.new_list().expect("new_list");
+        let made = crate::hwrt::new_test_tlas(&list, VA);
+        assert_ne!(made.as_raw(), first.as_raw());
+        let remade = crate::hwrt::tlas_views_remade();
+        heap.note_tlas_slot(1, Some(VA));
+        assert_eq!(heap.kept_in(1).map(|r| r.as_raw()), Some(made.as_raw()), "the view made again from the new TLAS");
+        assert_eq!(crate::hwrt::tlas_views_remade(), remade + 1);
+        // Noted again while it shows the TLAS there: nothing made.
+        heap.note_tlas_slot(1, Some(VA));
+        assert_eq!(crate::hwrt::tlas_views_remade(), remade + 1);
+        drop(held);
+        heap.note_tlas_slot(1, None);
+        heap.keep(1, None);
+    }
+
     /// A heap that goes takes its queued flips and held-back slots with it, and no other
     /// heap's: a heap made again at its address does not inherit them.
     #[test]
@@ -7953,6 +8147,86 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(twin_window(u32s, 1, 10, 0, false, 4), None);
     }
 
+    /// The raw twin of a buffer view whose description is its own (a raw view,
+    /// a structured one made a raw window) is copied from the view, and has
+    /// the bytes of a twin made; a structured view off 16 bytes or a typed
+    /// one, whose twin is described otherwise, keeps its twin made. Fails
+    /// with `VICTORY_TWIN_COPY=0`.
+    #[test]
+    fn twins_of_raw_views_are_copied_from_the_view() {
+        let (Some(host), Some(at), Some(twin)) = (host(), staged(false, 0), staged(false, 1)) else {
+            return; // no host GPU here
+        };
+        let memory = vec![0u64; 1 << 13];
+        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let bytes = slot_bytes;
+        let view = |words: [u32; 10]| {
+            let resource: [u32; 14] = [1, 0, 0, 0, 4 * 456, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+            let mut desc = [0u32; 16];
+            desc[..10].copy_from_slice(&words);
+            (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+            View::Placed(false, resource, desc)
+        };
+        // As `make_twinned` makes a slot's pair, copying or not, over null
+        // views.
+        let pair = |v: &View, off: bool| {
+            TWIN_COPY_TEST.set((off, 0));
+            null_buffer_view(at);
+            null_buffer_view(twin);
+            let made = make_twinned(v, at, Some(twin), false).flatten().is_some();
+            let copied = TWIN_COPY_TEST.get().1;
+            TWIN_COPY_TEST.set((false, 0));
+            (made, bytes(at), bytes(twin), copied)
+        };
+        // raw, 32 dwords; structured from its first element (a raw window);
+        // structured from its second (byte 456: off 16); typed R32_UINT.
+        let cases = [
+            ("raw", [39, 1, 5768, 0, 0, 0, 32, 0, 1, 0], 1),
+            ("structured window", [0, 1, 5768, 0, 0, 0, 4, 456, 0, 0], 1),
+            ("structured off 16", [0, 1, 5768, 0, 1, 0, 3, 456, 0, 0], 0),
+            ("typed", [42, 1, 5768, 0, 0, 0, 32, 0, 0, 0], 0),
+        ];
+        let key = start as usize;
+        crate::shadow::register(key, start, 4 * 456);
+        let seen: Vec<_> = cases.iter().map(|(_, words, _)| (pair(&view(*words), false), pair(&view(*words), true))).collect();
+        crate::shadow::unregister(key, start);
+        drop(memory);
+        for ((name, _, copies), (on, off)) in cases.iter().zip(seen) {
+            assert!(on.0 && off.0, "{name}: a view");
+            assert_eq!(on.1, off.1, "{name}: the same view");
+            assert_eq!(on.2, off.2, "{name}: the twin copied is the twin made");
+            assert_eq!((on.3, off.3), (*copies, 0), "{name}: copied (VICTORY_TWIN_COPY=0?)");
+            if *copies == 1 {
+                assert_eq!(on.2, on.1, "{name}: the twin is the view");
+            }
+        }
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// The bytes of the view descriptor at `at`, a slot of a heap the card
+    /// does not see, and of what vkd3d-proton keeps beside it. Its handles
+    /// of such heaps say in their 5 low bits the log2 of the offset of that
+    /// (its "planar metadata", 16 bytes a slot) from the descriptor, which
+    /// begins below them (`d3d12_desc_decode_embedded_resource_va`): read at
+    /// the handle itself, the bytes are those of this slot and the next,
+    /// moved.
+    fn slot_bytes(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Vec<u8> {
+        let host = host().expect("a host");
+        // SAFETY: a plain query.
+        let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        let tag = at.ptr & 31;
+        let payload = at.ptr - tag;
+        let mut bytes = vec![0u8; step as usize];
+        assert!(crate::host::read_into(payload as *const u8, &mut bytes));
+        if tag > 1 {
+            let mut beside = [0u8; 16];
+            assert!(crate::host::read_into((payload + (1 << tag)) as *const u8, &mut beside));
+            bytes.extend_from_slice(&beside);
+        }
+        bytes
+    }
+
     /// What a slot is made as is made beside the heap and copied in whole: the
     /// slot's descriptor is the one the view has, and each thread makes its
     /// own.
@@ -8712,6 +8986,10 @@ struct ListView {
     twin: bool,
     kept: Kept,
     listed: Listed,
+    /// Diagnostics: the numbers of the copies a buffer view was made on (its
+    /// buffer's, and its own bytes' or the same), 0 for other views.
+    #[cfg(feature = "diagnostics")]
+    homes: (u64, u64),
 }
 
 const NULL_RUN: u32 = 4096;
@@ -9201,6 +9479,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            LIST_VIEWS_SLOTS.set((start, start + Self::SLOTS as usize * step));
             Some(ListViews {
                 recording: 0,
                 cleared_frame: 0,
@@ -9306,6 +9585,272 @@ pub(crate) fn list_views() -> bool {
 /// (`VICTORY_LIST_VIEWS_KEEP=0`: clear on every recording).
 fn list_views_keep() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS_KEEP")
+}
+
+/// Diagnostics of the views a thread's cache of views makes anew (issue
+/// #148, views kept; counted with `VICTORY_CALL_KINDS=1`,
+/// `crate::copystat::views`): their class, the copy a buffer view is made
+/// on, the device's part of the making, what a clear for buffers drops,
+/// and which thread made the same record before.
+#[cfg(feature = "diagnostics")]
+mod views_diag {
+    use super::{ListView, View, view_elements};
+    use crate::copystat::views as v;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    thread_local! {
+        /// ns of the device's view makings of buffer views on this thread.
+        static DEVICE_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// This thread's number among those that made views.
+        static ME: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    }
+
+    const THREADS: usize = 256;
+    static NEXT_THREAD: AtomicU32 = AtomicU32::new(0);
+    /// Each thread's clears of its cache of views so far.
+    static EPOCHS: [AtomicU32; THREADS] = [const { AtomicU32::new(0) }; THREADS];
+
+    fn me() -> usize {
+        ME.with(|m| {
+            if m.get() == u32::MAX {
+                m.set(NEXT_THREAD.fetch_add(1, Relaxed) % THREADS as u32);
+            }
+            m.get() as usize
+        })
+    }
+
+    pub(super) fn device_ns() -> u64 {
+        DEVICE_NS.with(std::cell::Cell::get)
+    }
+
+    /// The device's makings of a buffer view began at `at` (timed) and end now.
+    pub(super) fn device_time(at: Option<crate::clock::Instant>) {
+        if let Some(at) = at {
+            let ns = at.elapsed().as_nanos() as u64;
+            DEVICE_NS.with(|d| d.set(d.get() + ns));
+        }
+    }
+
+    /// The class of `view` ([`crate::copystat::views`]).
+    fn class(view: &View) -> u8 {
+        let unordered = matches!(view, View::Unordered(..) | View::Placed(true, ..));
+        match view_elements(view) {
+            Some((_, true, _)) => {
+                if unordered {
+                    v::RAW_UAV
+                } else {
+                    v::RAW_SRV
+                }
+            }
+            Some((stride, false, _)) if stride > 0 => {
+                if unordered {
+                    v::STRUCT_UAV
+                } else {
+                    v::STRUCT_SRV
+                }
+            }
+            Some(_) => {
+                if unordered {
+                    v::TYPED_UAV
+                } else {
+                    v::TYPED_SRV
+                }
+            }
+            None => match view {
+                View::Shader(_, Some(d)) if d[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32 => v::OTHER,
+                View::Shader(..) | View::Unordered(..) | View::Placed(..) => v::TEXTURE,
+                _ => v::OTHER,
+            },
+        }
+    }
+
+    /// The ask of a buffer view's making, as [`super::buffer_srv`] and
+    /// [`super::buffer_uav`] make it: the title address and bytes of its
+    /// buffer, and the start, bytes and kind of its elements
+    /// ([`super::view_home`]).
+    fn ask(view: &View) -> Option<(u64, u64, u64, u64, (u32, bool, u32))> {
+        const BUFFER: u32 = 1;
+        let (address, len, words, unordered): (u64, u64, &[u32; 10], bool) = match view {
+            View::Placed(unordered, resource, desc) if resource[0] == BUFFER => (
+                u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                u64::from(resource[4]) | u64::from(resource[5]) << 32,
+                desc[..10].try_into().ok()?,
+                *unordered,
+            ),
+            View::Shader(r, Some(d)) if d[1] == BUFFER => {
+                let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+                (data as u64, len, d, false)
+            }
+            View::Unordered(r, _, Some(d)) if d[1] == BUFFER => {
+                let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+                (data as u64, len, d, true)
+            }
+            _ => return None,
+        };
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: buffer views' union members.
+        let (first, count, kind) = unsafe {
+            if unordered {
+                let d = super::uav_desc(words);
+                let b = d.Anonymous.Buffer;
+                (b.FirstElement, b.NumElements, (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format.0 as u32))
+            } else {
+                let d = super::srv_desc(words);
+                let b = d.Anonymous.Buffer;
+                (b.FirstElement, b.NumElements, (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format.0 as u32))
+            }
+        };
+        let unit = if kind.0 > 0 {
+            u64::from(kind.0)
+        } else if kind.1 {
+            4
+        } else {
+            crate::resource::element(kind.2).map_or(0, |(bytes, _)| bytes)
+        };
+        Some((address, len, address + first * unit, u64::from(count) * unit, kind))
+    }
+
+    /// The copies a making of buffer view `view` takes now: its buffer's,
+    /// and the one it is made on (its own bytes', or the same).
+    fn home_now(view: &View) -> Option<(Arc<crate::shadow::Shadow>, Arc<crate::shadow::Shadow>)> {
+        let (address, len, start, bytes, kind) = ask(view)?;
+        let shadow = crate::shadow::find(address, len)?;
+        let home = super::view_home(shadow.clone(), start, bytes, kind);
+        Some((shadow, home))
+    }
+
+    /// Whether a making of `view` now would take the copies numbered
+    /// `homes`, looked at without making or taking any.
+    fn same_now(view: &View, homes: (u64, u64)) -> bool {
+        let Some((address, len, start, bytes, _)) = ask(view) else {
+            return false;
+        };
+        if crate::shadow::answer(address, len).is_none_or(|s| s.id() != homes.0) {
+            return false;
+        }
+        homes.1 == homes.0 || crate::shadow::exact_there(start, bytes).is_some_and(|s| s.id() == homes.1)
+    }
+
+    #[derive(Clone, Copy)]
+    struct Seen {
+        homes: (u64, u64),
+        thread: u32,
+        epoch: u32,
+        frame: u64,
+    }
+
+    type SeenMap = std::collections::HashMap<u64, Seen, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+    const SHARDS: usize = 64;
+    /// The last making of each record, by its key, over the last frames; and
+    /// the frame each shard was last swept at.
+    static SEEN: [std::sync::Mutex<Option<(SeenMap, u64)>>; SHARDS] = [const { std::sync::Mutex::new(None) }; SHARDS];
+    /// Frames a making is remembered.
+    const FRAMES: u64 = 8;
+
+    /// How the record `key` was made before ([`crate::copystat::views`]),
+    /// and this making (on copies `homes`) noted.
+    fn again(key: u64, homes: (u64, u64)) -> u8 {
+        let me = me();
+        let epoch = EPOCHS[me].load(Relaxed);
+        let frame = crate::frame::current();
+        let shard = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize % SHARDS;
+        let mut guard = SEEN[shard].lock().unwrap_or_else(|e| e.into_inner());
+        let (map, swept) = guard.get_or_insert_with(|| (SeenMap::default(), 0));
+        let way = match map.get(&key) {
+            Some(s) if frame.saturating_sub(s.frame) <= FRAMES => {
+                let moved = u8::from(s.homes != homes);
+                let base = if s.thread as usize == me {
+                    v::SAME_THREAD
+                } else if EPOCHS[s.thread as usize].load(Relaxed) == s.epoch {
+                    v::ALIVE
+                } else {
+                    v::CLEARED
+                };
+                base + moved
+            }
+            _ => v::FIRST,
+        };
+        map.insert(key, Seen { homes, thread: me as u32, epoch, frame });
+        if map.len() > 4096 && *swept != frame {
+            *swept = frame;
+            map.retain(|_, s| frame.saturating_sub(s.frame) <= FRAMES);
+        }
+        way
+    }
+
+    /// A view was made anew for record `key` in `ns` (the making, `view_at`,
+    /// the device): counted; the numbers of the copies a buffer view was
+    /// made on.
+    pub(super) fn made(view: &View, key: u64, ns: [u64; 3]) -> (u64, u64) {
+        let buffer = view_elements(view).is_some();
+        let (homes, home, probe) = if buffer {
+            let at = crate::clock::Instant::now();
+            let got = home_now(view);
+            let probe = at.elapsed().as_nanos() as u64;
+            match got {
+                Some((main, home)) => {
+                    let kind = if !Arc::ptr_eq(&main, &home) {
+                        v::OWN
+                    } else {
+                        match (main.is_window(), main.in_place()) {
+                            (false, true) => v::IN_PLACE,
+                            (false, false) => v::COPY,
+                            (true, true) => v::WINDOW_IN_PLACE,
+                            (true, false) => v::WINDOW_COPY,
+                        }
+                    };
+                    ((main.id(), home.id()), Some(kind), probe)
+                }
+                None => ((0, 0), Some(v::NO_COPY), probe),
+            }
+        } else {
+            ((0, 0), None, 0)
+        };
+        crate::copystat::view_made(class(view), matches!(view, View::Placed(..)), home, [ns[0], ns[1], ns[2], probe]);
+        crate::copystat::view_again(buffer, again(key, homes));
+        homes
+    }
+
+    /// A view not kept in the cache: counted.
+    pub(super) fn not_kept(view: &View) {
+        let way = match *view {
+            View::Constant(address, size) if address != 0 && size != 0 => {
+                if crate::shadow::with_in_place(address, u64::from(size), |_, _, _, _, _| ()).is_some() {
+                    v::CB_IN_PLACE
+                } else {
+                    match crate::shadow::answer(address, u64::from(size)) {
+                        Some(s) if s.in_place() => v::CB_IN_PLACE,
+                        Some(_) => v::CB_COPY,
+                        None => v::CB_NONE,
+                    }
+                }
+            }
+            _ => v::NOT_KEPT_OTHER,
+        };
+        crate::copystat::view_not_kept(way);
+    }
+
+    /// The thread's cache of views drops `entries`; `for_buffers`: because
+    /// buffers changed.
+    pub(super) fn cleared(entries: &[ListView], for_buffers: bool) {
+        EPOCHS[me()].fetch_add(1, Relaxed);
+        if !for_buffers || crate::copystat::lap_clock().is_none() {
+            return;
+        }
+        let (mut same, mut moved) = (0, 0);
+        for e in entries.iter().filter(|e| e.homes != (0, 0)).take(4096) {
+            if same_now(&e.view, e.homes) {
+                same += 1;
+            } else {
+                moved += 1;
+            }
+        }
+        crate::copystat::views_cleared(entries.len() as u64, same, moved);
+    }
 }
 
 #[cfg(test)]
