@@ -323,7 +323,7 @@ unsafe extern "C" fn phase_entered(regs: *mut Regs) {
     let begun = now_ns();
     if id == FRAME_BEGINS {
         if let Some((from, span)) = BEFORE_62.with(|b| b.borrow_mut().take()) {
-            drop(span);
+            span.end();
             MIPS[3][0].fetch_add(1, Relaxed);
             MIPS[3][1].fetch_add(begun.saturating_sub(from), Relaxed);
         }
@@ -407,7 +407,7 @@ unsafe extern "C" fn mip_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the after stub's return-address slot.
     unsafe { *slot = ret };
-    drop(span);
+    span.end();
     let took = now_ns().saturating_sub(begun);
     let at = if !RENDER_THREAD.with(Cell::get) {
         2
