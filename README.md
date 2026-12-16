@@ -212,7 +212,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   the rain height map's range taken with its view (39f14dad, from CNF-Larp / larp), the title's
   record sets kept from passing their 16-bit capacity (e41113d2, Lucid, from Gimzzy-Larp), the
   title's limit on the camera's turn between frames taken out, for fast-turn motion vectors
-  (8d7b3f74, trustno1-coder; `VICTORY_TURN_LIMIT`, issue #121).
+  (8d7b3f74, trustno1-coder; `VICTORY_TURN_LIMIT`, issue #121), immediate sampler handles made once
+  in the entry block (d776246a, Jesper-Andersson, from Paliton's PR #438; `VICTORY_SAMPLER_ONCE`,
+  issue #68).
 - **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**: keyboard-and-mouse
   play (the mouse hook, key caps in the prompts, vehicle keys), the story-mode cheats and the
   free camera, the title's hidden settings tabs, the ray-tracing passes left out with ray

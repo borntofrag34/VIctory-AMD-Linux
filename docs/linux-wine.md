@@ -5521,3 +5521,27 @@ sharing the card), so its pool fell to 37-40 fps; `tqb` played the index first:
 No fps lost, no card line, the films alike at the same moments of the café, the interview and the pool. The pool is
 held by the card, so the thread time removed (about 1 ms a frame there) does not show as fps; on by the rule. In town
 the queue reaches 7,700 slots on average and 31,000 at most: not driven yet.
+
+### Immediate sampler handles made once in the entry block (`VICTORY_SAMPLER_ONCE`, on; issue #68, 2026-12-16)
+
+A sampler the console gives as an immediate constant (four words in the program, not a heap entry) is bound as
+`s<n>` in its own space. `Shader::sampler_handle` (`emit/shader.rs`) used to make its handle anew at every sample,
+in the sample's block: one `createHandleFromBinding` and one `annotateHandle` each time. With
+`VICTORY_SAMPLER_ONCE` (on; `0`: as before, and in the shader cache's key) the handle is made once in the entry
+block for each (slot, comparison) and reused by every sample of the program, as the root views' handles already
+are. Port of tyr0nsur/Darner d776246a (Jesper-Andersson), itself Paliton's PR #438 on the NVIDIA line, with its
+unit test (`sampler_tests`). `TRANSLATOR_VERSION` 0x4c00_0026.
+
+Whole archive (`VICTORY_HWRT=1`, counted on 0x4c00_0016 over the base's cache): 7,867 of 25,694 translations
+change, the 195 refusals stay the same, no new one.
+
+Series sa (3 rounds by turns at the boat save, filmed, ray tracing on, after a `--warm` of each side). **The
+labels are reversed**: `saN-off` is the switch on, played first in each pair (the first run of a pair started
+cold while other series shared the card), `saN-on` is `VICTORY_SAMPLER_ONCE=0`. From `=0` to on, means of the
+three rounds:
+- pool 43.2 -> 43.2 fps, p90 low 32.3 -> 32.7;
+- café 63.3 -> 63.6 fps, interview 88.8 -> 88.8;
+- slowest 8 s 41.9 -> 42.2 fps.
+
+Films alike at the same instants (café, interview, pool; sa3 pair frame for frame), no card line. RADV's compiler most likely merged the repeated handles already, so the card runs about the same
+code either way; on by the rule for a change that may help elsewhere and costs nothing here.
