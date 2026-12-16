@@ -8476,14 +8476,34 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
     /// the bytes of a twin made; a structured view off 16 bytes or a typed
     /// one, whose twin is described otherwise, keeps its twin made. Fails
     /// with `VICTORY_TWIN_COPY=0`.
+    ///
+    /// The bytes are compared under Wine only, where the host is vkd3d-proton,
+    /// whose descriptors are values and whose handles [`slot_bytes`] decodes.
+    /// D3D12 promises that a copied descriptor views what the original does,
+    /// not that two makings of one view have the same bytes: the software
+    /// adapter of a CI runner without a card keeps pointers to objects of each
+    /// making in its descriptors (two makings of the raw view there differed
+    /// in four 64-bit words, objects 0x60 and 0x400 apart). Elsewhere what is
+    /// made and what is copied are checked.
+    ///
+    /// On a host without raw twins (one that refuses heaps of 2^22 views, or
+    /// `VICTORY_RAW_VIEWS=0`), the structured view off 16 bytes gets a copy of
+    /// its own bytes ([`off_elements`]), where it begins on 16: a raw window,
+    /// whose twin is copied.
     #[test]
     fn twins_of_raw_views_are_copied_from_the_view() {
         let (Some(host), Some(at), Some(twin)) = (host(), staged(false, 0), staged(false, 1)) else {
             return; // no host GPU here
         };
+        let values = crate::pipeline::on_wine();
+        if !values {
+            eprintln!("not under Wine: descriptor bytes not compared, only what is made and copied");
+        }
+        probe_view_limit();
+        let twins = victory_shader::emit::raw_views() != 0;
         let memory = vec![0u64; 1 << 13];
         let start = (memory.as_ptr() as u64).next_multiple_of(4096);
-        let bytes = slot_bytes;
+        let bytes = |at| if values { slot_bytes(at) } else { Vec::new() };
         let view = |words: [u32; 10]| {
             let resource: [u32; 14] = [1, 0, 0, 0, 4 * 456, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
             let mut desc = [0u32; 16];
@@ -8503,11 +8523,12 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
             (made, bytes(at), bytes(twin), copied)
         };
         // raw, 32 dwords; structured from its first element (a raw window);
-        // structured from its second (byte 456: off 16); typed R32_UINT.
+        // structured from its second (byte 456: off 16, but on 16 in a copy of
+        // its own bytes without raw twins); typed R32_UINT.
         let cases = [
             ("raw", [39, 1, 5768, 0, 0, 0, 32, 0, 1, 0], 1),
             ("structured window", [0, 1, 5768, 0, 0, 0, 4, 456, 0, 0], 1),
-            ("structured off 16", [0, 1, 5768, 0, 1, 0, 3, 456, 0, 0], 0),
+            ("structured off 16", [0, 1, 5768, 0, 1, 0, 3, 456, 0, 0], u32::from(!twins)),
             ("typed", [42, 1, 5768, 0, 0, 0, 32, 0, 0, 0], 0),
         ];
         let key = start as usize;
@@ -8517,9 +8538,12 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         drop(memory);
         for ((name, _, copies), (on, off)) in cases.iter().zip(seen) {
             assert!(on.0 && off.0, "{name}: a view");
+            assert_eq!((on.3, off.3), (*copies, 0), "{name}: copied (VICTORY_TWIN_COPY=0?)");
+            if !values {
+                continue;
+            }
             assert_eq!(on.1, off.1, "{name}: the same view");
             assert_eq!(on.2, off.2, "{name}: the twin copied is the twin made");
-            assert_eq!((on.3, off.3), (*copies, 0), "{name}: copied (VICTORY_TWIN_COPY=0?)");
             if *copies == 1 {
                 assert_eq!(on.2, on.1, "{name}: the twin is the view");
             }
@@ -8909,8 +8933,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
     /// index (xmem #1218's test).
     #[test]
     fn the_due_index_keeps_wide_frames_and_changes_at_the_same_due() {
-        let mut q = TextureQueue::default();
-        q.writes = u64::from(u32::MAX);
+        let mut q = TextureQueue { writes: u64::from(u32::MAX), ..Default::default() };
         let frame = u64::from(DueEntry::WIDE) + 99;
         q.written(9, frame - 5, frame, false);
         let write = u64::from(u32::MAX) + 1;

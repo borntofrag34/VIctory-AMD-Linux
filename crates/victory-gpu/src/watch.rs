@@ -3131,8 +3131,8 @@ pub(crate) fn arena_page_asked_again(a: usize, b: usize) {
 /// (window B): `VICTORY_AB` turned `VICTORY_ARENA_GPU_ONLY` off, and the
 /// pages it left alone must not stay known by their bits
 /// ([`crate::arena::gpu_only`]). The clean ones are published again at
-/// their next asking.
-#[cfg(feature = "diagnostics")]
+/// their next asking. (Not in unit tests, which never read the switch.)
+#[cfg(all(feature = "diagnostics", not(test)))]
 pub(crate) fn arena_asked_again(a: usize, b: usize, len: usize) {
     PUBLISHED.clear_range(a / BLOCK, (a + len).div_ceil(BLOCK));
     PUBLISHED.clear_range(b / BLOCK, (b + len).div_ceil(BLOCK));

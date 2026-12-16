@@ -72,8 +72,9 @@ pub(crate) fn gpu_only() -> bool {
 
 /// While `VICTORY_AB` turns [`gpu_only`] (diagnostics builds): 1 when it was
 /// last seen on, 2 while a thread that saw it off clears what that left
-/// behind, 0 when nothing is.
-#[cfg(feature = "diagnostics")]
+/// behind, 0 when nothing is. (Unit tests never read the switch: see
+/// [`gpu_only`].)
+#[cfg(all(feature = "diagnostics", not(test)))]
 static SEEN: AtomicU8 = AtomicU8::new(0);
 
 /// [`gpu_only`] was seen `on`. The pages left alone while it was on were
@@ -83,7 +84,7 @@ static SEEN: AtomicU8 = AtomicU8::new(0);
 /// on, and the others wait for that. Every reader names its range before it
 /// asks, so no asking with the switch off finds a page still known by its
 /// bits (a publisher that saw it on looks again after setting a bit).
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "diagnostics", not(test)))]
 #[inline]
 fn seen(on: bool) {
     let was = SEEN.load(Relaxed);
@@ -96,7 +97,7 @@ fn seen(on: bool) {
     }
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "diagnostics", not(test)))]
 #[cold]
 fn turned_off() {
     if SEEN.compare_exchange(1, 2, SeqCst, Relaxed).is_ok() {
