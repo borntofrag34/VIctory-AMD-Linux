@@ -5486,3 +5486,38 @@ Series rr (3 rounds by turns, filmed, ray tracing on; off = the three switches a
 
 On by the rule for changes that act and cost nothing. Not measured: a drive in town, where many more BLAS are built
 again.
+
+### The queue of textures picked by index read from an index by due frame (`VICTORY_TEXQ_INDEX`, on; issue #148, 2026-12-15)
+
+At each texture pass, `HostHeap::texture_slots_due` walked every slot of the queue twice under the textures' lock:
+once for the slots due (`all_due`), once for the counts of the frame line (`census`). The queue holds 5,000 slots on
+average in the boat save and 14,000-23,000 at the pool and when the world loads (7,700 on average in town, 31,000 at
+most). With `VICTORY_TEXQ_INDEX` (on; `0`: the two walks, as before, and no index kept) the queue keeps every slot in
+an ordered set by its due frame, kept at each insert, take-out and change, with the census's classes counted as slots
+come and go (xmem `00e353f7`, TreXito). Each entry carries what the pass needs of its slot: its write's number, the
+frame it was written in and whether it was looked at before (the compact entry of xmem PR #1218, delacor and Tommie
+Hansen; a written frame past 31 bits is read from the slot). The pass reads the due front of the set only. The slots
+handed out and their order are the same: the order sorts by write number, which is each slot's own. A test compares
+the index with a walk of every slot over 4,000 frames of random writes, looks, holds and removals. The switch may be
+named in `VICTORY_AB` (then the index is always kept and read in its phases).
+
+`VICTORY_CALL_KINDS=1` (diagnostics build) adds a line every 5 s, "texture queue's due slots per frame": calls, the
+lock (with the inbox), the due slots, the census's walk and the order, slots queued and due, the longest call. Boat
+save, ray tracing on, per frame on all heaps (counting runs tq0-count with `=0`, tq0-idx on):
+- pool (14,000-17,000 slots queued, 370-500 due): 0.80-1.21 ms -> 0.046-0.069 ms;
+- the whole run from the world on: 0.325 -> 0.025 ms (lock 0.055 -> 0.006, due slots 0.152 -> 0.010, census
+  0.106 -> 0, order 0.012 -> 0.009).
+
+The index's upkeep at each slot write is not timed on its own.
+
+Two series by turns (boat save, filmed, ray tracing on, 3 rounds each, runs cut at 165 s). In `tq` the walk (`=0`)
+played first in each pair, and the first run of a pair often started on cold caches that evening (several trees
+sharing the card), so its pool fell to 37-40 fps; `tqb` played the index first:
+- `tq`: pool walk 37.4 / 38.0 / 43.5, index 43.2 / 43.6 / 42.1 fps; café 63.2 / 63.7 / 64.1 against 63.6 / 63.2 / 62.9;
+  interview 88.6 / 88.8 / 89.2 against 89.3 / 88.8 / 88.8;
+- `tqb`: pool 42.8 -> 42.8 fps (p90 low 32.0 -> 32.1), café 63.6 -> 63.6, interview 88.6 -> 88.5, slowest 8 s 41.9
+  -> 41.9 (walk -> index).
+
+No fps lost, no card line, the films alike at the same moments of the café, the interview and the pool. The pool is
+held by the card, so the thread time removed (about 1 ms a frame there) does not show as fps; on by the rule. In town
+the queue reaches 7,700 slots on average and 31,000 at most: not driven yet.

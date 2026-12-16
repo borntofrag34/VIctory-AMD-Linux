@@ -233,7 +233,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   ReTerryDavis/ReVIctory b1d65e8), the streaming thread's priority asked once and not at every
   mapping batch (86b74851, PR #1009, chefulano; `VICTORY_STREAM_PRIORITY_ONCE`), upload
   footprints aligned from the range's start and not from a rounded base (PR #1143, delacor;
-  `VICTORY_FOOTPRINT_RELATIVE`, issue #121). In the translator: a skip over a numeric scalar that is
+  `VICTORY_FOOTPRINT_RELATIVE`, issue #121), the queue of textures picked by index read from
+  an index by due frame and not by walking every queued slot (00e353f7, TreXito; its compact
+  entry from PR #1218, delacor and Tommie Hansen; `VICTORY_TEXQ_INDEX`, issue #148). In the translator: a skip over a numeric scalar that is
   read after its join taken wave-wide, as the console takes it, in programs without a group
   barrier (`scalar_execz_splits`, PR #1115, 6a629a7a, delacor, from larp #4114; issue #68). A slot's view of a ray-tracing
   top level made again when the structure moved between its reading and the slot's noting (PR #1239, part 1;
