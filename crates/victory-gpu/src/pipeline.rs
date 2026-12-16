@@ -77,6 +77,9 @@ pub(crate) struct Shader {
     pub(crate) skin: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// Its quad mask variant's translation ([`Shader::quad_translated`]).
+    #[cfg(windows)]
+    quad: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -144,6 +147,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 skin: stage != "compute" && crate::ambient::skin_named(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                quad: OnceLock::new(),
             })
         })
         .clone()
@@ -164,6 +169,10 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    /// Whether it can store to textures ([`stores_images`]); true when its
+    /// code is not known. (What a draw whose quad sample mask enables no
+    /// pixel is skipped for only when neither: `crate::draw::quad_mask`.)
+    pub(crate) stores_images: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
@@ -229,6 +238,56 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// A pixel program's quad mask variant, made on first use: its translation
+    /// that begins by killing the pixels the draw's quad sample mask leaves out
+    /// and is depth-tested after it runs
+    /// (`victory_shader::emit::translate_quad_masked`; issue #148, from
+    /// larp-gpu's `Shader::quad_translated`). None for other stages and for a
+    /// program whose variant does not translate: its draws under a mask are
+    /// drawn whole, as without the switch. Each is said once.
+    pub(crate) fn quad_translated(&self) -> Option<&Translated> {
+        if self.stage != "pixel" {
+            return None;
+        }
+        self.quad
+            .get_or_init(|| {
+                // (the plain translation first: what the variant's tables and
+                // stores are taken from, and a program that does not translate
+                // has no variant)
+                self.translated()?;
+                let done = {
+                    let _translation = crate::timeline::span("pipeline: translate a shader's quad mask variant");
+                    translate_with(&self.container, crate::shader_cache::host_shader_quad_masked)
+                };
+                if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE")
+                    && let Ok(t) = &done
+                {
+                    let _ = std::fs::write(
+                        std::path::PathBuf::from(dir).join(format!("{}.{}.quad-mask.dxil", self.hash, self.stage)),
+                        &t.host.dxil,
+                    );
+                }
+                match &done {
+                    Ok(t) => {
+                        KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        crate::draw::quad_mask::translated(true);
+                        tracing::info!(hash = %self.hash, "shader translated: quad mask variant (VICTORY_QUAD_MASK)");
+                    }
+                    Err(e) => {
+                        crate::draw::quad_mask::translated(false);
+                        tracing::warn!(
+                            hash = %self.hash,
+                            error = %e,
+                            "quad mask variant does not translate: draws of its pipelines under a quad sample mask are drawn whole"
+                        );
+                    }
+                }
+                done.ok()
+            })
+            .as_ref()
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
@@ -240,6 +299,16 @@ impl Shader {
 
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
+    translate_with(container, crate::shader_cache::host_shader)
+}
+
+/// [`translate`] with the host shader made by `host_shader` (the program's
+/// translation, or its quad mask variant's).
+#[cfg(windows)]
+fn translate_with(
+    container: &[u8],
+    host_shader: impl FnOnce(&[u8]) -> Result<victory_shader::emit::HostShader, String>,
+) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -248,7 +317,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = host_shader(container)?;
     let code_replaced = programs.iter().any(|p| victory_shader::emit::by_code::has_rule(&p.code));
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
@@ -256,6 +325,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -275,8 +345,51 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
+        stores_images,
         picks: Default::default(),
     })
+}
+
+/// The pixel stage of the quad mask variant of a pipeline that has none, for
+/// its first stage `first` (`victory_shader::emit::quad_mask_ps`): it reads
+/// the position `first` writes, kills by the mask, reads nothing of the
+/// title's and stores nothing. None when `first` does not translate or
+/// writes no position. (larp-gpu's `quad_mask_stage`.)
+#[cfg(windows)]
+pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
+    let source = first.translated()?;
+    let host = match victory_shader::emit::quad_mask_ps(&source.host.dxil) {
+        Ok(host) => host,
+        Err(e) => {
+            tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
+            return None;
+        }
+    };
+    let tables = crate::draw::TablePlan::new(&[], &host.root_indexed_views);
+    let translated = OnceLock::new();
+    let _ = translated.set(Some(Translated {
+        host,
+        code_replaced: false,
+        threads: None,
+        used: Vec::new(),
+        tables,
+        stores: false,
+        stores_by_address: false,
+        stores_images: false,
+        picks: Default::default(),
+    }));
+    Some(Arc::new(Shader {
+        stage: "pixel",
+        // (not a program's hash: nothing is found by it)
+        hash: format!("{}-quad-mask", first.hash),
+        container: Vec::new(),
+        ambient: None,
+        probe: None,
+        bakes: false,
+        skin: false,
+        translated,
+        quad: OnceLock::new(),
+    }))
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder
@@ -458,6 +571,19 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
     })
 }
 
+/// Whether a console program can store to textures: an image store or
+/// atomic, or code that does not decode (larp-gpu's `inspect_stores`).
+#[cfg(windows)]
+fn stores_images(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        i.encoding == Encoding::Mimg && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
+    })
+}
+
 #[repr(C)]
 struct Pipeline {
     object: Object,
@@ -470,6 +596,10 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// Its quad mask variant's ([`quad_pipeline`]), queued when a draw first
+    /// asks for it.
+    #[cfg(windows)]
+    quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -511,6 +641,22 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// The quad mask variant of a title pipeline's host pipeline (issue #148,
+/// from larp-gpu's `quad_pipeline`): its pixel program's variant in place of
+/// the program (`Shader::quad_translated`), or a pixel stage that kills by the
+/// mask where it has none ([`quad_mask_stage`]), and the sample mask all
+/// enabled (the quad mask takes the pipeline's place). Queued on first use
+/// and never waited for (`make::quick`): `None` while it is being made, or if
+/// it cannot be made, and the draw is drawn whole meanwhile.
+#[cfg(windows)]
+pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    make::quick(p.quad.get_or_init(|| Arc::new(make::Pending::quad_of(&p.host))))
 }
 
 /// Whether one of the containers of the title pipeline `this` is one `f`
@@ -655,6 +801,8 @@ fn hand_out(
         packet: [0; 8],
         #[cfg(windows)]
         host,
+        #[cfg(windows)]
+        quad: OnceLock::new(),
         #[cfg(windows)]
         builder,
         shaders,

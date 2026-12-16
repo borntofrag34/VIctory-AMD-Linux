@@ -183,6 +183,8 @@ pub(crate) fn line(frames: f64) {
     crate::host::rtstamps::marks_line(frames);
     #[cfg(feature = "diagnostics")]
     crate::host::rec::census::line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::draw::quad_mask::line(frames);
 }
 
 #[cfg(test)]

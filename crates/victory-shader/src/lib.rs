@@ -116,8 +116,14 @@ pub mod structure;
 /// branches): `VICTORY_MESH_RECORD_AT_SOURCE`, on, in the shader cache's key
 /// when set: the terrain tessellation's CalcChunkOffsets writes its mesh
 /// records (x, 1, 1) (`emit::by_code`, after gamingwithhomie/larp), that one
-/// program changed.)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_0028;
+/// program changed;
+/// 0x4c00_0029 (issue #148): a pixel program's quad mask variant
+/// (`emit::translate_quad_masked`, `emit::quad_mask_ps`, after
+/// iceboerg00/larp-amd), cached under a converter of its own: against
+/// 0x4c00_0028 the 25,694 plain translations come out the same, 195 refused as
+/// before, and the 12,056 pixel programs' variants all translate (counted on
+/// 0x4c00_0028, `VICTORY_QUAD_MASK_ALL=1`).)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_0029;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

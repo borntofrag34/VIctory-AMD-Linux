@@ -64,6 +64,9 @@ pub(crate) struct Pending {
     /// The worker that was making it ended in the middle ([`watch_ended`]): it
     /// will never be made, and nothing waits for it.
     lost: AtomicBool,
+    /// The quad mask variant of this pipeline's (`super::quad_pipeline`): made
+    /// from its shaders and graphics state.
+    base: Option<Arc<Pending>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -95,7 +98,37 @@ impl Pending {
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             lost: AtomicBool::new(false),
+            base: None,
         }
+    }
+
+    /// What the quad mask variant of `base`'s host pipeline is made from
+    /// (`super::quad_pipeline`): the same shaders and graphics state, and a key
+    /// of its own. Never a pass over the screen nor a compute pass: it waits
+    /// for nothing of the frame's ([`quick`]). (larp-gpu's `Pending::quad_of`.)
+    pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
+        Pending {
+            shaders: base.shaders.clone(),
+            graphics: None,
+            queue_state: AtomicU8::new(NOT_QUEUED),
+            waiter_hint: AtomicBool::new(false),
+            requested_at: OnceLock::new(),
+            was_slow: AtomicBool::new(false),
+            made: OnceLock::new(),
+            key: quad_key(&base.key),
+            used: AtomicBool::new(false),
+            screen: false,
+            compute: false,
+            #[cfg(feature = "diagnostics")]
+            noted: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+            base: Some(base.clone()),
+        }
+    }
+
+    /// Its graphics state: its own, or its base pipeline's.
+    fn graphics(&self) -> Option<&GraphicsState> {
+        self.base.as_deref().map_or(self.graphics.as_deref(), |b| b.graphics.as_deref())
     }
 
     pub(super) fn key(&self) -> &str {
@@ -126,7 +159,7 @@ impl Pending {
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
-                let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+                let made = HostPipeline::new(&self.shaders, self.graphics(), self.base.is_some());
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
             };
@@ -510,6 +543,28 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// The host pipeline if it is made; queued (as a draw's request) on first
+/// use, and never waited for: for a pipeline whose draws have one to fall
+/// back on (the quad mask variant, `super::quad_pipeline`). larp waits for
+/// none of those by default (its `quad_variant_waits`): a variant made on the
+/// title's thread held a frame 2.7 s in one of its runs.
+/// shortcut: not noted for the next launch's early list, which starts only
+/// the title's own pipelines (larp's `created::note_quad` does).
+pub(crate) fn quick(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.made.get().is_none() {
+        if p.lost.load(Ordering::Relaxed) {
+            return None;
+        }
+        start(p, REQUESTED);
+    }
+    p.made.get()?.as_ref()
+}
+
+/// The key of the quad mask variant of the pipeline with `key`.
+fn quad_key(key: &str) -> String {
+    blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker

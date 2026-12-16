@@ -230,6 +230,11 @@ pub(crate) fn translation() -> [u8; 32] {
 /// for it (`victory shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
 /// can do decides the form of some programs.
+///
+/// `VICTORY_QUAD_MASK_ALL=1`: a pixel program's quad mask variant too
+/// ([`host_shader_quad_masked`]; a run makes it only for a draw under a quad
+/// sample mask), whose failure is said as this one's: how many of the
+/// archive's pixel programs have a variant (issue #148).
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
@@ -238,8 +243,34 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
         Some(cache) => cached_by(cache, &build(), SOURCE, container, translate, CacheUse::Precompile)?,
         None => translate(container)?,
     };
+    if quad_mask_all() && is_pixel(container) {
+        let translate = |c: &[u8]| victory_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+        match CACHE.get() {
+            Some(cache) => cached_by_id(cache, QUAD_MASKED, &build(), SOURCE, container, translate, CacheUse::Precompile),
+            None => translate(container),
+        }
+        .map_err(|e| format!("quad mask variant: {e}"))?;
+    }
     // (Counts other threads' misses too: the caller only adds them up.)
     Ok(MISSES.load(Ordering::Relaxed) == misses)
+}
+
+/// `VICTORY_QUAD_MASK_ALL=1` ([`precompile`]): on only at `1`, read once.
+fn quad_mask_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_MASK_ALL").is_some_and(|v| v == "1"))
+}
+
+/// Whether `container` holds a console pixel program.
+fn is_pixel(container: &[u8]) -> bool {
+    use victory_shader::{Container, FourCC};
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    c.part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .and_then(|part| victory_shader::native_programs(part.data).ok())
+        .is_some_and(|programs| programs.iter().any(|p| p.stage == HwStage::Ps))
 }
 
 /// The translation of a console shader container, from the cache when
@@ -252,9 +283,36 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     }
 }
 
+/// The quad mask variant of a pixel program's translation
+/// (`victory_shader::emit::translate_quad_masked`), from the cache when there
+/// is one: an entry of its own (converter `shader-quad-mask.dxil`), beside the
+/// program's translation, whose key it leaves as it was.
+pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| victory_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    match CACHE.get() {
+        Some(cache) => cached_by_id(
+            cache,
+            QUAD_MASKED,
+            &build(),
+            SOURCE,
+            container,
+            translate,
+            CacheUse::Run { refresh: refresh_in_runs() },
+        ),
+        None => translate(container),
+    }
+}
+
+/// The converter ids of the cache's entries: a program's translation, and its
+/// quad mask variant's ([`host_shader_quad_masked`]).
+const PLAIN: &str = "shader.dxil";
+const QUAD_MASKED: &str = "shader-quad-mask.dxil";
+
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out. Keep the translated shader until the cache publishes the entry.
 struct Translate<'a, F> {
+    /// Its id ([`PLAIN`], [`QUAD_MASKED`]): part of the entry's key.
+    id: &'static str,
     translate: F,
     /// The build of the translator, written into the entry.
     source: &'a str,
@@ -263,7 +321,7 @@ struct Translate<'a, F> {
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
     fn id(&self) -> &'static str {
-        "shader.dxil"
+        self.id
     }
     fn version(&self) -> u32 {
         // The build fingerprint in the input does the versioning.
@@ -304,8 +362,22 @@ fn cached_by(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
     usage: CacheUse,
 ) -> Result<HostShader, String> {
+    cached_by_id(cache, PLAIN, build, source, container, translate, usage)
+}
+
+/// [`cached_by`] for the entries of converter `id`.
+fn cached_by_id(
+    cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    source: &str,
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    usage: CacheUse,
+) -> Result<HostShader, String> {
     let input = [&build[..], container].concat();
     let mut converter = Translate {
+        id,
         translate,
         source,
         translated: OnceLock::new(),
@@ -673,7 +745,7 @@ mod tests {
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(shader())
         };
-        let converter = Translate { translate, source: SOURCE, translated: OnceLock::new() };
+        let converter = Translate { id: PLAIN, translate, source: SOURCE, translated: OnceLock::new() };
         let input = [&build[..], container].concat();
         let key = victory_pipeline::CacheKey::new(&converter, &input);
         let blocked = cache.path_for(&key);
@@ -692,6 +764,29 @@ mod tests {
         assert_eq!(cached(&cache, &build, container, translate, false), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
         assert!(blocked.is_file());
+    }
+
+    /// A program's quad mask variant has an entry of its own: the plain
+    /// translation is not served for it, nor it for the plain one, and both
+    /// stay (issue #148).
+    #[test]
+    fn the_quad_mask_variant_has_an_entry_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [12u8; 32];
+        let container = b"a pixel program".as_slice();
+        let mut variant = shader();
+        variant.dxil = b"DXBC of the variant".to_vec();
+        let usage = CacheUse::Run { refresh: false };
+        let plain = |_: &[u8]| Ok(shader());
+        let masked = |_: &[u8]| Ok(variant.clone());
+        assert_eq!(cached_by_id(&cache, PLAIN, &build, SOURCE, container, plain, usage), Ok(shader()));
+        assert_eq!(cached_by_id(&cache, QUAD_MASKED, &build, SOURCE, container, masked, usage), Ok(variant.clone()));
+        assert_eq!(walk(dir.path()).len(), 2);
+        // From disk now: a translation that fails proves no translation ran.
+        let none = |_: &[u8]| Err::<HostShader, _>("not translated again".to_owned());
+        assert_eq!(cached_by_id(&cache, PLAIN, &build, SOURCE, container, none, usage), Ok(shader()));
+        assert_eq!(cached_by_id(&cache, QUAD_MASKED, &build, SOURCE, container, none, usage), Ok(variant));
     }
 
     #[test]

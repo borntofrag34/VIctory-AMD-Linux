@@ -667,6 +667,16 @@ impl Default for HostConstants {
     }
 }
 
+/// How [`State::prepare`] ended: ready to record; not recorded, the draw's
+/// quad sample mask enabling no pixel and nothing stored ([`quad_mask`]:
+/// neither drawn nor dropped); or dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Prepare {
+    Ready,
+    MaskedOut,
+    Dropped,
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -720,6 +730,18 @@ pub(crate) struct State {
     /// waits, [`UNCLAMPED_AFTER`]).
     #[cfg(feature = "diagnostics")]
     since_wait: [bool; 2],
+    /// The quad sample mask the title set since it last set a pipeline
+    /// ([`State::set_quad_mask`], [`quad_mask`]); none: the pipeline's own
+    /// sample mask on all four pixels of the quad. A host list that continues
+    /// this one after a cut needs nothing of it: every draw picks its
+    /// pipeline and sets the mask's dword ([`State::quad_pipeline`]).
+    quad_mask: Option<u64>,
+    /// What the mask does to a draw with the host pipeline at this address
+    /// ([`State::quad_class`]), until the title sets a mask or a pipeline.
+    quad_classed: Option<(usize, quad_mask::Quad)>,
+    /// The pixels of the quad the draw being bound enables, for its pixel
+    /// stage's dword (`victory_shader::emit::USER_QUAD_MASK`).
+    quad_bits: u32,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -1561,6 +1583,111 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        // A pipeline set puts its own sample mask back on the four pixels of
+        // the quad (larp-gpu's `State::set_pipeline`).
+        self.quad_mask = None;
+        self.quad_classed = None;
+    }
+
+    /// The title's quad sample mask ([`quad_mask`]): in place of the
+    /// pipeline's sample mask until the next pipeline set. Kept only when it
+    /// is honoured (`VICTORY_QUAD_MASK`); counted when asked.
+    pub(crate) fn set_quad_mask(&mut self, mask: u64) {
+        if quad_mask::on() {
+            quad_mask::count(quad_mask::N::Set);
+            if mask != u64::MAX {
+                quad_mask::count(quad_mask::N::SetOther);
+            }
+        }
+        if quad_mask::honoured() || quad_mask::on() {
+            self.quad_mask = Some(mask);
+            self.quad_classed = None;
+        }
+    }
+
+    /// What the quad sample mask does to a draw with `p` ([`quad_mask::class`]).
+    fn quad_class(&mut self, p: &HostPipeline) -> quad_mask::Quad {
+        self.quad_class_by(std::ptr::from_ref(p) as usize, p.samples, p.sample_mask)
+    }
+
+    /// [`State::quad_class`] for the host pipeline at `key`, of `samples`
+    /// samples and sample mask `sample_mask`.
+    fn quad_class_by(&mut self, key: usize, samples: u32, sample_mask: u32) -> quad_mask::Quad {
+        let Some(mask) = self.quad_mask else {
+            return quad_mask::Quad::Whole;
+        };
+        // The mask and the pipeline's samples and sample mask say it all:
+        // kept until the title sets either.
+        if let Some((k, class)) = self.quad_classed
+            && k == key
+        {
+            return class;
+        }
+        let class = quad_mask::class(mask, samples, sample_mask);
+        self.quad_classed = Some((key, class));
+        class
+    }
+
+    /// Whether a draw with the host pipeline `p` is not recorded: its quad
+    /// sample mask enables no pixel and its first stage stores nothing
+    /// (larp-gpu's `is_masked_out`). Neither a drop nor a draw.
+    fn masked_out(&mut self, p: &HostPipeline) -> bool {
+        if self.quad_mask.is_none() || !quad_mask::honoured() {
+            return false;
+        }
+        let class = self.quad_class(p);
+        let out = quad_mask::skipped(
+            class,
+            p.stages.first().is_some_and(|s| {
+                let t = s.translated();
+                t.stores || t.stores_images
+            }),
+        );
+        if out && quad_mask::on() {
+            quad_mask::count_pixels(0);
+            quad_mask::count(quad_mask::N::Skipped);
+        }
+        out
+    }
+
+    /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
+    /// its quad mask variant (`crate::pipeline::quad_pipeline`) when the quad
+    /// sample mask leaves out pixels of the quad, with their bits for its
+    /// pixel stage ([`State::quad_bits`]); `p` itself otherwise, and while
+    /// the variant is being made or when it cannot be (drawn whole, as
+    /// without the mask). (larp-gpu's `State::quad_pipeline`.)
+    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+        if self.quad_mask.is_none() {
+            return p;
+        }
+        let quad_mask::Quad::Pixels(pixels, partial) = self.quad_class(p) else {
+            return p;
+        };
+        let counted = quad_mask::on();
+        if counted {
+            quad_mask::count_pixels(pixels);
+            if partial {
+                quad_mask::count(quad_mask::N::Partial);
+            }
+        }
+        let variant = if quad_mask::honoured() { crate::pipeline::quad_pipeline(self.pipeline as This) } else { None };
+        match variant {
+            // (the same geometry stage, or none, and kind as the draw was
+            // checked for)
+            Some(v) if v.rects == p.rects && v.mesh == p.mesh => {
+                if counted {
+                    quad_mask::count(quad_mask::N::Variant);
+                }
+                self.quad_bits = pixels;
+                v
+            }
+            _ => {
+                if counted {
+                    quad_mask::count(quad_mask::N::Whole);
+                }
+                p
+            }
+        }
     }
 
     /// A host compute library bound its own pipeline, root signature and heaps.
@@ -2006,6 +2133,11 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        // The pixels of the quad the draw's quad sample mask enables, for a
+        // quad mask variant's pixel stage ([`State::quad_pipeline`]).
+        if kind == victory_shader::emit::USER_QUAD_MASK {
+            return self.quad_bits;
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -2130,24 +2262,36 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
-    /// Brings the host list up to date for a draw; false if the draw cannot
-    /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
+    /// Brings the host list up to date for a draw ([`Prepare`]).
+    fn prepare(&mut self, list: &HostList, indexed: bool) -> Prepare {
         self.prepare_for(list, indexed, false)
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Prepare {
+        match self.prepare_with(list, indexed, mesh) {
+            Some(true) => Prepare::Ready,
+            Some(false) => Prepare::Dropped,
+            None => Prepare::MaskedOut,
+        }
+    }
+
+    /// [`State::prepare_for`]: whether ready, or `None` if not recorded
+    /// ([`Prepare::MaskedOut`]).
+    fn prepare_with(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<bool> {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return Some(false);
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
+            return Some(false);
         };
+        if self.masked_out(p) {
+            return None;
+        }
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
-            return false;
+            return Some(false);
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -2163,8 +2307,11 @@ impl State {
         {
             self.external_compute();
         }
+        // Its quad mask variant where the title's quad sample mask leaves out
+        // pixels ([`quad_mask`]).
+        let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
-            return false;
+            return Some(false);
         }
         // A draw that writes no depth and reads the texture it tests: the
         // title's depth view made read-only, kept so until a draw writes.
@@ -2229,7 +2376,7 @@ impl State {
                 hit
             } else {
                 let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                    return false;
+                    return Some(false);
                 };
                 shadow.refresh(list, v.address, u64::from(v.size));
                 (shadow.gpu(v.address), shadow.left(v.address))
@@ -2271,7 +2418,7 @@ impl State {
             };
             crate::list::ensure_state(list, self.depth as This, state);
         }
-        true
+        Some(true)
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
@@ -4522,9 +4669,15 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = mesh_test() != 1
-            && mesh_kept(self.pipeline)
-            && self.prepare_for(list, false, true)
+        let prepared = if mesh_test() != 1 && mesh_kept(self.pipeline) {
+            self.prepare_for(list, false, true)
+        } else {
+            Prepare::Dropped
+        };
+        if prepared == Prepare::MaskedOut {
+            return;
+        }
+        let ran = prepared == Prepare::Ready
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
@@ -5319,7 +5472,10 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        let ready = self.prepare(list, false);
+        let ready = match self.prepare(list, false) {
+            Prepare::MaskedOut => return,
+            prepared => prepared == Prepare::Ready,
+        };
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
@@ -5439,7 +5595,11 @@ impl State {
         if lost {
             once!("indexed rectangles not drawn");
         }
-        let ran = !lost && self.prepare(list, true);
+        let ran = !lost
+            && match self.prepare(list, true) {
+                Prepare::MaskedOut => return,
+                prepared => prepared == Prepare::Ready,
+            };
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -5477,6 +5637,299 @@ thread_local! {
 fn state_call(bit: u8) {
     if crate::host::rec::census::on() {
         STATE_CALLS.with(|c| c.set(c.get() | (1 << bit)));
+    }
+}
+
+/// The title's quad sample mask (issue #148; newer lists' slot 142,
+/// vt+0x470, `crate::list`'s `quad_mask`), honoured as larp-gpu does
+/// (`draw.rs`: `State::set_quad_mask`, `quad_class_of`, `is_masked_out`,
+/// `quad_pipeline`). Sixteen bits of sample enables for each pixel of a 2 x 2
+/// quad, from the low bits up the pixels at (x even, y even), (x odd, y
+/// even), (x even, y odd), (x odd, y odd) of the window (larp's inference
+/// from the hardware's layout, not read in code), in place of the pipeline's
+/// sample mask until the next pipeline set. The title's cross-fade between
+/// levels of detail draws both levels under complementary masks (0x6 and
+/// 0x9, 0x2 and 0xd, ...: qm1 to qm3 runs, ~130 such draws a frame at the
+/// pool): drawn whole, both cover every pixel, the checkerboard.
+///
+/// A draw whose mask leaves out pixels is drawn with its pipeline's quad mask
+/// variant (`crate::pipeline::quad_pipeline`), whose pixel stage kills the
+/// pixels whose bit of the dword `victory_shader::emit::USER_QUAD_MASK` is
+/// clear; whole while the variant is being made (it is never waited for) or
+/// if it cannot be made, as without the switch. One whose mask enables no
+/// pixel and whose first stage stores nothing is not recorded. A pixel with
+/// some of its samples but not all is drawn as if all were.
+/// `VICTORY_QUAD_MASK=0`: every draw drawn whole, as before.
+/// `VICTORY_QUAD_MASK_COUNT=1` (diagnostics builds): the line of what the
+/// title does with it and what was drawn how, per frame.
+pub(crate) mod quad_mask {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Whether the title's quad sample mask is honoured
+    /// (`VICTORY_QUAD_MASK`, on unless `0`).
+    pub(crate) fn honoured() -> bool {
+        crate::toggled!("VICTORY_QUAD_MASK")
+    }
+
+    /// Says once, in every build, whether the mask is honoured (at the host's
+    /// start): what tells an arm of a measurement of `VICTORY_QUAD_MASK` in
+    /// its log. (Under `VICTORY_AB` the value said is the one at the start.)
+    pub(crate) fn say_once() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            if honoured() {
+                tracing::info!("quad sample mask: honoured (VICTORY_QUAD_MASK on; =0 draws every draw whole)");
+            } else {
+                tracing::info!("quad sample mask: not honoured (VICTORY_QUAD_MASK=0): every draw drawn whole");
+            }
+        });
+    }
+
+    /// Whether the line is asked for (`VICTORY_QUAD_MASK_COUNT=1`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_MASK_COUNT").is_some_and(|v| v == "1"))
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn on() -> bool {
+        false
+    }
+
+    /// What the mask does to a draw ([`class`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Quad {
+        /// Every pixel of the quad as the pipeline's own sample mask has it:
+        /// drawn with the pipeline.
+        Whole,
+        /// Bit `(x & 1) | (y & 1) << 1` set: the pixel at window position
+        /// (x, y) has a sample enabled; and whether a pixel has some of its
+        /// samples but not all (drawn as if all were: the variant kills whole
+        /// pixels).
+        Pixels(u32, bool),
+    }
+
+    /// Whether a draw the mask does `class` to is not recorded: it enables
+    /// no pixel, and its first stage (`first_stores`) stores nothing.
+    pub(crate) fn skipped(class: Quad, first_stores: bool) -> bool {
+        matches!(class, Quad::Pixels(0, _)) && !first_stores
+    }
+
+    /// What `mask` does to a draw with a pipeline of `samples` samples and
+    /// sample mask `sample_mask`. Only the target's samples count: bit 0 of
+    /// each field alone for one sample.
+    pub(crate) fn class(mask: u64, samples: u32, sample_mask: u32) -> Quad {
+        let all = if samples >= 16 { 0xffff } else { (1u32 << samples.max(1)) - 1 };
+        let fields = [0, 1, 2, 3].map(|i| (mask >> (16 * i)) as u32 & all);
+        if fields.iter().all(|&f| f == sample_mask & all) {
+            return Quad::Whole;
+        }
+        let pixels = fields.iter().enumerate().fold(0, |b, (i, &f)| b | u32::from(f != 0) << i);
+        Quad::Pixels(pixels, fields.iter().any(|&f| f != 0 && f != all))
+    }
+
+    /// Counts, per frame: masks set, of them not all enabled; draws under a
+    /// mask other than their pipeline's by the pixels it enables (none, 1 to
+    /// 4); of those drawn with the variant, drawn whole (its variant not made
+    /// yet, or none), with a pixel of only some of its samples, not recorded
+    /// (no pixel, nothing stored). Since the start: pixel programs' variants
+    /// translated, not translated; variant pipelines made (of them given a
+    /// pixel stage), refused.
+    #[derive(Clone, Copy)]
+    // (the pixel counts are named only by the line, of diagnostics builds)
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) enum N {
+        Set,
+        SetOther,
+        Pixels0,
+        Pixels1,
+        Pixels2,
+        Pixels3,
+        Pixels4,
+        Variant,
+        Whole,
+        Partial,
+        Skipped,
+        Translated,
+        NotTranslated,
+        Made,
+        MadeStage,
+        Refused,
+    }
+
+    static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+    pub(crate) fn count(n: N) {
+        COUNTS[n as usize].fetch_add(1, Relaxed);
+    }
+
+    /// A draw under a mask other than its pipeline's that enables `pixels`.
+    pub(crate) fn count_pixels(pixels: u32) {
+        COUNTS[N::Pixels0 as usize + pixels.count_ones().min(4) as usize].fetch_add(1, Relaxed);
+    }
+
+    /// A pixel program's variant was translated, or did not translate.
+    pub(crate) fn translated(ok: bool) {
+        count(if ok { N::Translated } else { N::NotTranslated });
+    }
+
+    /// A variant pipeline was made (`stage`: given a pixel stage), or refused.
+    pub(crate) fn made(ok: bool, stage: bool) {
+        match (ok, stage) {
+            (true, true) => {
+                count(N::Made);
+                count(N::MadeStage);
+            }
+            (true, false) => count(N::Made),
+            (false, _) => count(N::Refused),
+        }
+    }
+
+    /// The counts now ([`COUNTS`]; tests).
+    #[cfg(test)]
+    pub(crate) fn counts() -> [u64; 16] {
+        COUNTS.each_ref().map(|a| a.load(Relaxed))
+    }
+
+    /// The line over `frames` frames (`VICTORY_QUAD_MASK_COUNT=1`), then the
+    /// per-frame counts from zero again.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn line(frames: f64) {
+        use N::*;
+        if !on() || frames <= 0.0 {
+            return;
+        }
+        let take = |n: N| COUNTS[n as usize].swap(0, Relaxed) as f64 / frames;
+        let total = |n: N| COUNTS[n as usize].load(Relaxed);
+        let [set, other] = [Set, SetOther].map(take);
+        let [p0, p1, p2, p3, p4] = [Pixels0, Pixels1, Pixels2, Pixels3, Pixels4].map(take);
+        let [variant, whole, partial, skipped] = [Variant, Whole, Partial, Skipped].map(take);
+        tracing::info!(
+            "quad sample mask (VICTORY_QUAD_MASK_COUNT=1, honoured {}), per frame: {set:.1} set ({other:.1} not all \
+             enabled); draws under a mask other than their pipeline's: {:.1}, by the pixels of the quad enabled: \
+             none {p0:.1}, 1 {p1:.1}, 2 {p2:.1}, 3 {p3:.1}, 4 (fewer samples) {p4:.1}; {variant:.1} drawn with the \
+             variant, {whole:.1} drawn whole (variant not made yet, or none), {partial:.1} with a pixel of only some \
+             of its samples (drawn as all), {skipped:.1} not recorded (no pixel, nothing stored); since the start: \
+             {} pixel programs' variants translated ({} did not), {} variant pipelines made ({} given a pixel stage), \
+             {} refused",
+            honoured(),
+            p0 + p1 + p2 + p3 + p4,
+            total(Translated),
+            total(NotTranslated),
+            total(Made),
+            total(MadeStage),
+            total(Refused),
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{N, Quad, class, counts, made, skipped, translated};
+        use crate::draw::State;
+
+        /// The draw state keeps the title's mask until a pipeline set, and a
+        /// second mask or another pipeline is classed anew, not from what the
+        /// first was classed as.
+        #[test]
+        fn the_mask_holds_until_a_pipeline_is_set() {
+            let mut s = State::default();
+            assert_eq!(s.quad_class_by(1, 1, u32::MAX), Quad::Whole, "none set");
+            s.set_quad_mask(0x0000_ffff_ffff_0000);
+            assert_eq!(s.quad_class_by(1, 1, u32::MAX), Quad::Pixels(0x6, false));
+            // The same pipeline again: from the cache, the same.
+            assert_eq!(s.quad_class_by(1, 1, u32::MAX), Quad::Pixels(0x6, false));
+            // Another host pipeline (here of four samples, sample mask 0x3):
+            // pixels 1 and 2 with all four samples, not its two.
+            assert_eq!(s.quad_class_by(2, 4, 0x3), Quad::Pixels(0x6, false));
+            // A second mask, then the first pipeline: classed anew.
+            s.set_quad_mask(0xffff_0000_0000_ffff);
+            assert_eq!(s.quad_class_by(1, 1, u32::MAX), Quad::Pixels(0x9, false));
+            // A pipeline set puts the pipeline's own sample mask back.
+            s.set_pipeline(std::ptr::null_mut());
+            assert_eq!(s.quad_mask, None);
+            assert_eq!(s.quad_class_by(1, 1, u32::MAX), Quad::Whole);
+            // And a mask after it holds again.
+            s.set_quad_mask(0);
+            assert_eq!(s.quad_class_by(1, 1, u32::MAX), Quad::Pixels(0, false));
+        }
+
+        /// Only a draw that enables no pixel and stores nothing is skipped;
+        /// one that stores is drawn with the variant (its pixels all killed),
+        /// so that its first stage's stores happen.
+        #[test]
+        fn a_draw_is_skipped_only_when_it_stores_nothing() {
+            assert!(skipped(Quad::Pixels(0, false), false));
+            assert!(!skipped(Quad::Pixels(0, false), true));
+            assert!(!skipped(Quad::Pixels(0x6, false), false));
+            assert!(!skipped(Quad::Whole, false));
+        }
+
+        /// The variant's pixel stage reads the pixels the mask enables.
+        #[test]
+        fn the_pixel_stage_is_given_the_quads_bits() {
+            let mut s = State::default();
+            s.quad_bits = 0x9;
+            assert_eq!(s.host_word(false, victory_shader::emit::USER_QUAD_MASK, 0, 0, None), 0x9);
+        }
+
+        /// What is counted since the start (the line's last part).
+        #[test]
+        fn variants_are_counted() {
+            let before = counts();
+            translated(true);
+            translated(false);
+            made(true, true);
+            made(true, false);
+            made(false, true);
+            let after = counts();
+            let delta = |n: N| after[n as usize] - before[n as usize];
+            assert_eq!(delta(N::Translated), 1);
+            assert_eq!(delta(N::NotTranslated), 1);
+            assert_eq!(delta(N::Made), 2);
+            assert_eq!(delta(N::MadeStage), 1);
+            assert_eq!(delta(N::Refused), 1);
+        }
+
+        /// One sample: bit 0 of each field of sixteen bits, from the low bits
+        /// up the pixels (x even, y even), (x odd, y even), (x even, y odd),
+        /// (x odd, y odd).
+        #[test]
+        fn one_sample_takes_bit_0_of_each_field() {
+            assert_eq!(class(u64::MAX, 1, u32::MAX), Quad::Whole);
+            assert_eq!(class(0, 1, u32::MAX), Quad::Pixels(0, false));
+            assert_eq!(class(0x0000_0000_0000_ffff, 1, u32::MAX), Quad::Pixels(0x1, false));
+            assert_eq!(class(0x0000_0000_ffff_0000, 1, u32::MAX), Quad::Pixels(0x2, false));
+            assert_eq!(class(0x0000_ffff_0000_0000, 1, u32::MAX), Quad::Pixels(0x4, false));
+            assert_eq!(class(0xffff_0000_0000_0000, 1, u32::MAX), Quad::Pixels(0x8, false));
+            // The cross-fade's pairs (qm runs): 0x6 and 0x9 together cover the quad.
+            assert_eq!(class(0x0000_ffff_ffff_0000, 1, u32::MAX), Quad::Pixels(0x6, false));
+            assert_eq!(class(0xffff_0000_0000_ffff, 1, u32::MAX), Quad::Pixels(0x9, false));
+            // Bits past the target's samples do not count.
+            assert_eq!(class(0xfffe_fffe_fffe_fffe, 1, u32::MAX), Quad::Pixels(0, false));
+            assert_eq!(class(0x0001_0001_0001_0001, 1, u32::MAX), Quad::Whole);
+        }
+
+        /// The pipeline's own sample mask is what "whole" means.
+        #[test]
+        fn whole_is_the_pipelines_own_sample_mask() {
+            assert_eq!(class(0x0003_0003_0003_0003, 4, 0x3), Quad::Whole);
+            // All four samples of every pixel where the pipeline has two:
+            // not whole, and no pixel partial (all its samples).
+            assert_eq!(class(u64::MAX, 4, 0x3), Quad::Pixels(0xf, false));
+            // With one sample, a pipeline mask that leaves out sample 0 draws
+            // nothing: so does a quad mask of none, "whole" for it.
+            assert_eq!(class(0, 1, 0xfffe), Quad::Whole);
+        }
+
+        /// Several samples: a pixel with some but not all is partial.
+        #[test]
+        fn some_samples_of_a_pixel_are_partial() {
+            assert_eq!(class(0x000f_000f_000f_000f, 4, u32::MAX), Quad::Whole);
+            assert_eq!(class(0x0000_000f_0000_000f, 4, u32::MAX), Quad::Pixels(0x5, false));
+            assert_eq!(class(0x0000_000f_0000_0003, 4, u32::MAX), Quad::Pixels(0x5, true));
+            assert_eq!(class(0xffff_ffff_ffff_ffff, 16, u32::MAX), Quad::Whole);
+            assert_eq!(class(0x7fff_ffff_ffff_ffff, 16, u32::MAX), Quad::Pixels(0xf, true));
+        }
     }
 }
 
@@ -5645,6 +6098,12 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        // A draw whose quad sample mask enables no pixel and that stores
+        // nothing: not recorded, before its arguments are clamped (not a
+        // drop either).
+        if kind != DISPATCH && self.masked_out(p) {
+            return true;
+        }
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             if !crate::ambient::miss_clear_on() {
                 return false;
@@ -5849,9 +6308,10 @@ impl State {
                 (bounded, 0)
             }
         };
+        // (Not masked out here: that was asked above with the same state.)
         let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            DRAW | INDEXED => self.prepare(list, kind == INDEXED) == Prepare::Ready,
+            MESH => self.prepare_for(list, false, true) == Prepare::Ready,
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };

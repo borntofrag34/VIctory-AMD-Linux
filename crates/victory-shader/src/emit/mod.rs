@@ -126,7 +126,7 @@ pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_e
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TLAS_BASE, SLOT_TLAS_MAX, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TLAS_BASE, SLOT_TLAS_MAX, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -599,6 +599,57 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
         other => other,
     }
+}
+
+/// [`translate`] of a pixel program's container, as the variant that honours
+/// the title's quad sample mask: the program begins by killing every pixel
+/// whose bit of the [`USER_QUAD_MASK`] dword is clear, and is depth-tested
+/// after it runs (`lower::with_quad_mask`). Programs of other stages
+/// translate as by [`translate`]. (larp-shader's `translate_quad_masked`.)
+pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_quad_mask(|| translate(container))
+}
+
+/// The pixel stage of the quad mask variant of a pipeline that has none
+/// (depth or stencil only): it reads the position the first stage writes
+/// (`first`, that stage's translation, at the same row of its output
+/// signature), kills the pixels whose bit of the [`USER_QUAD_MASK`] dword is
+/// clear and writes no target. (larp-shader's `quad_mask_ps`.)
+pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(first)?;
+    let outputs = match c.part(FourCC::OSG1) {
+        Some(part) => signature(part.data)?,
+        None => Vec::new(),
+    };
+    let mut position = outputs
+        .into_iter()
+        .find(|e| e.kind == 3)
+        .ok_or(ShaderError::Malformed("a first stage that writes no position"))?;
+    position.interp = 4;
+    position.usage = 0;
+    let mut s = shader::Shader::new(true);
+    s.inputs = vec![position];
+    let b = s.entry;
+    let h = s.user_data_handle();
+    s.user_data = 1;
+    let row = s.m.i32(0);
+    let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    let mask = s.m.extract(b, r, 0);
+    s.kill_by_quad_mask(b, 0, mask);
+    s.m.terminate(b, bitcode::Term::Ret);
+    Ok(HostShader {
+        stage: HwStage::Ps,
+        dxil: s.finish(),
+        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        tlas_srvs: Vec::new(),
+    })
 }
 
 /// `VICTORY_HWRT_LEAVE=<name>,<name>...` (a diagnostic, issue #145): with `VICTORY_HWRT=1`,
@@ -2569,7 +2620,7 @@ mod tests {
     }
 
     /// Triangle (0, 1, 2), each corner's 9-bit index in its 10-bit field.
-    const TRIANGLE: u32 = 1 << 10 | 2 << 20;
+    pub(super) const TRIANGLE: u32 = 1 << 10 | 2 << 20;
     /// The edge flags of the three corners (bits 9, 19 and 29).
     const EDGE_FLAGS: u32 = 1 << 9 | 1 << 19 | 1 << 29;
     /// The culling bit.
@@ -2579,7 +2630,7 @@ mod tests {
     /// primitive `prim` and, as vertex `lane`, the position
     /// (lane & 1 ? 3 : -1, lane & 2 ? 3 : -1, 0.5, 1): triangle (0, 1, 2)
     /// covers the whole target.
-    fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
+    pub(super) fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
         triangle_mesh_to(prim, 4.0)
     }
 
@@ -4242,5 +4293,291 @@ mod scalar_skip_tests {
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         assert!(scalar_execz_arms(&p, &st).is_empty());
+    }
+}
+
+/// The quad mask variant of a pixel program (`translate_quad_masked`) and
+/// the pixel stage made for a pipeline without one (`quad_mask_ps`).
+#[cfg(test)]
+mod quad_mask_tests {
+    use super::container::SigElement;
+    use super::*;
+    use crate::native::StageIo;
+
+    /// `SPI_PS_INPUT_ADDR` bits: PERSP_CENTER, then POS_X_FLOAT and POS_Y_FLOAT.
+    const PERSP_CENTER: u32 = 1 << 1;
+    const POS_XY: u32 = 1 << 8 | 1 << 9;
+
+    fn element(name: &str, kind: u8, row: u32, interp: u8, usage: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage,
+            half: false,
+        }
+    }
+
+    /// A pixel program that exports a constant colour (1, 0.5, -0.5, 1), its
+    /// input signature `inputs`, translated plain or (`quad`) as the variant.
+    fn colour(inputs: &[SigElement], input_addr: u32, db_shader_control: u32, quad: bool) -> HostShader {
+        let words = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0x7E02_02F0,    // v_mov_b32 v1, 0.5
+            0x7E04_02F1,    // v_mov_b32 v2, -0.5
+            0xF800_180F,
+            0x0002_0100, // exp mrt0 v0, v1, v2, v0 done vm
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps { inputs: vec![], input_addr, db_shader_control, patches: vec![] },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let target = element("SV_Target", 16, 0, 0, 15);
+        let isg1 = container::signature(inputs, true);
+        let osg1 = container::signature(&[target], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let run = || emit(&c, &native, &p, &st, &io, &res).unwrap();
+        if quad { lower::with_quad_mask(run) } else { run() }
+    }
+
+    /// The input signature's elements of a translation (`signature` gives every
+    /// element's usage as 0: [`read_mask`] reads it).
+    fn inputs_of(shader: &HostShader) -> Vec<SigElement> {
+        let c = Container::parse(&shader.dxil).unwrap();
+        signature(c.part(FourCC::ISG1).unwrap().data).unwrap()
+    }
+
+    /// The read mask the input signature declares for its `SV_Position` row (byte 25 of
+    /// its 32-byte record, after the 8-byte head).
+    fn position_read_mask(shader: &HostShader) -> u8 {
+        let c = Container::parse(&shader.dxil).unwrap();
+        let part = c.part(FourCC::ISG1).unwrap().data;
+        let count = u32::from_le_bytes(part[0..4].try_into().unwrap()) as usize;
+        let rows: Vec<&[u8]> = (0..count).map(|i| &part[8 + 32 * i..8 + 32 * (i + 1)]).collect();
+        // (system value 1: the position)
+        let row = rows.iter().find(|r| u32::from_le_bytes(r[12..16].try_into().unwrap()) == 1).expect("a position row");
+        row[25]
+    }
+
+    /// `VICTORY_QM_DUMP=<dir>`: the translation written there as `<name>.dxil`, for
+    /// `dxc -dumpbin` by hand (no dxc is run by the tests).
+    fn dump(name: &str, shader: &HostShader) {
+        if let Some(dir) = std::env::var_os("VICTORY_QM_DUMP") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join(format!("{name}.dxil")), &shader.dxil);
+        }
+    }
+
+    /// The variant asks the host for one more dword, [`USER_QUAD_MASK`], reads
+    /// the pixel's position (declared after the program's inputs when it has
+    /// none) and is otherwise the same program: the plain translation has
+    /// neither. A second translation after it is plain again (the flag is the
+    /// variant's alone).
+    #[test]
+    fn the_variant_reads_the_mask_dword_and_the_position() {
+        let tex = [element("TEXCOORD", 0, 0, 2, 0)];
+        let plain = colour(&tex, PERSP_CENTER, 0, false);
+        let quad = colour(&tex, PERSP_CENTER, 0, true);
+        let again = colour(&tex, PERSP_CENTER, 0, false);
+        dump("plain", &plain);
+        dump("quad", &quad);
+        assert_eq!(plain.dxil, again.dxil, "the variant's flag stayed set after it");
+        assert_ne!(plain.dxil, quad.dxil);
+        let mask = |s: &HostShader| s.user_data.iter().filter(|u| u.root == RootType::Other(USER_QUAD_MASK)).count();
+        assert_eq!((mask(&plain), mask(&quad)), (0, 1));
+        assert!(plain.user_data.is_empty(), "{:?}", plain.user_data);
+        assert!(quad.user_data_dwords() >= 4);
+        // SV_Position: none in the program's signature, one after its row in the variant's,
+        // its x and y read.
+        assert!(!inputs_of(&plain).iter().any(|e| e.kind == 3));
+        let pos: Vec<SigElement> = inputs_of(&quad).into_iter().filter(|e| e.kind == 3).collect();
+        assert_eq!(pos.len(), 1, "{pos:?}");
+        assert_eq!(pos[0].row, Some(1), "{pos:?}");
+        assert_eq!(position_read_mask(&quad) & 3, 3);
+    }
+
+    /// A program that reads its position already keeps its one `SV_Position`.
+    #[test]
+    fn a_program_with_a_position_keeps_one() {
+        let pos = [element("SV_Position", 3, 0, 4, 0)];
+        let quad = colour(&pos, POS_XY, 0, true);
+        dump("quad-pos", &quad);
+        let found: Vec<SigElement> = inputs_of(&quad).into_iter().filter(|e| e.kind == 3).collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].row, Some(0));
+    }
+
+    /// A program the console depth-tests before it runs (the cell-window prepass is
+    /// the one such program kept early here, by its hash: none of these) keeps the
+    /// test after it in the variant: the variant kills, and a killed pixel must not
+    /// write depth. Read through the `SFI0` flags (the plain one without the early
+    /// flag too, as that one program alone gets it).
+    #[test]
+    fn the_variant_is_never_depth_tested_early() {
+        const EARLY: u64 = 1 << 3;
+        let tex = [element("TEXCOORD", 0, 0, 2, 0)];
+        let quad = colour(&tex, PERSP_CENTER, 1 << 12, true);
+        let c = Container::parse(&quad.dxil).unwrap();
+        let sfi0 = u64::from_le_bytes(c.part(FourCC::SFI0).unwrap().data.try_into().unwrap());
+        assert_eq!(sfi0 & EARLY, 0);
+    }
+
+    /// The stage made for a pipeline without a pixel program reads the first stage's
+    /// position at the row that stage writes it, asks for the mask dword alone and
+    /// writes nothing.
+    #[test]
+    fn the_made_stage_reads_the_first_stages_position() {
+        let first = super::tests::triangle_mesh(super::tests::TRIANGLE).unwrap();
+        let row = {
+            let c = Container::parse(&first.dxil).unwrap();
+            signature(c.part(FourCC::OSG1).unwrap().data).unwrap().iter().find(|e| e.kind == 3).unwrap().row
+        };
+        let ps = quad_mask_ps(&first.dxil).unwrap();
+        dump("made", &ps);
+        assert_eq!(ps.stage, HwStage::Ps);
+        assert_eq!(ps.user_data, [UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }]);
+        let inputs = inputs_of(&ps);
+        assert_eq!(inputs.len(), 1);
+        assert_eq!((inputs[0].kind, inputs[0].row), (3, row));
+        assert_eq!(position_read_mask(&ps) & 3, 3);
+        let c = Container::parse(&ps.dxil).unwrap();
+        assert!(signature(c.part(FourCC::OSG1).unwrap().data).unwrap().is_empty());
+        // A first stage with no position gives none (a pixel program's container: its
+        // outputs are its targets).
+        let target_only = colour(&[element("TEXCOORD", 0, 0, 2, 0)], PERSP_CENTER, 0, false);
+        assert!(quad_mask_ps(&target_only.dxil).is_err());
+    }
+
+    /// On the card: the full-target mesh triangle of `tests` drawn over a 16 x 16 target
+    /// with the pixel stages `stages` (label, shader, whether it honours the mask),
+    /// once for each mask of the four pixels of a quad. A pixel is written exactly when
+    /// its bit `(x & 1) | (y & 1) << 1` is set: bit 0 the pixel at (x even, y even), bit 1
+    /// (x odd, y even), bit 2 (x even, y odd), bit 3 (x odd, y odd), the order larp infers
+    /// from the hardware's layout of these masks. A stage that does not honour it writes
+    /// every pixel whatever the dword says. `written`: a texel the stage writes.
+    #[cfg(windows)]
+    fn draw_by_mask(stages: &[(&str, &HostShader, bool)], written: impl Fn([f32; 4]) -> bool) -> usize {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL};
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let ms = super::tests::triangle_mesh(super::tests::TRIANGLE).unwrap();
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            for (name, ps, _) in stages {
+                v.validate(&mut ps.dxil.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            }
+        }
+        let quad_index = |n: usize| ((n % 16) & 1) | (((n / 16) & 1) << 1);
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else { continue };
+            for &(name, ps, masked) in stages {
+                let Ok(root) =
+                    host.root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH), (ps, D3D12_SHADER_VISIBILITY_PIXEL)])
+                else {
+                    continue;
+                };
+                let Ok(pso) = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) else {
+                    eprintln!("{label}: no mesh pipeline; skipped");
+                    continue;
+                };
+                for bits in [0x1u32, 0x2, 0x4, 0x8, 0x6, 0x9, 0xb, 0xe, 0xf, 0x0] {
+                    let mut user = vec![0u32; ps.user_data_dwords().max(1) as usize];
+                    for u in &ps.user_data {
+                        if u.root == RootType::Other(USER_QUAD_MASK) {
+                            user[u.index as usize] = bits;
+                        }
+                    }
+                    let texels = host
+                        .draw(
+                            &root,
+                            &pso,
+                            &Draw {
+                                roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(user))],
+                                textures: &[],
+                                samplers: &[],
+                                vertices: &[],
+                                stride: 0,
+                                size: (16, 16),
+                                mesh_groups: 1,
+                            },
+                        )
+                        .unwrap_or_else(|e| panic!("{label}, {name}: draw: {e}"));
+                    let wrong: Vec<usize> = (0..256)
+                        .filter(|&n| written(texels[n]) != (!masked || bits >> quad_index(n) & 1 != 0))
+                        .collect();
+                    assert!(
+                        wrong.is_empty(),
+                        "{label}, {name}, bits {bits:#x}: {} texels, first {} = {:?}",
+                        wrong.len(),
+                        wrong[0],
+                        texels[wrong[0]]
+                    );
+                    ran += 1;
+                }
+            }
+        }
+        ran
+    }
+
+    /// The variant on the card writes the pixels of its bits; the plain program all.
+    /// Programs that read no input (the variant declares the position) and that read
+    /// the position (the variant reads it where it is): the mesh program here writes
+    /// the position alone, which is all a pixel stage drawn with it may read.
+    #[cfg(windows)]
+    #[test]
+    fn the_variant_writes_the_pixels_of_its_bits_on_the_card() {
+        let pos = [element("SV_Position", 3, 0, 4, 0)];
+        let quad = colour(&[], 0, 0, true);
+        let quad_pos = colour(&pos, POS_XY, 0, true);
+        let plain = colour(&[], 0, 0, false);
+        let ran = draw_by_mask(
+            &[("variant", &quad, true), ("variant reading the position", &quad_pos, true), ("plain", &plain, false)],
+            |t| t == [1.0, 0.5, -0.5, 1.0],
+        );
+        eprintln!("{ran} draws checked");
+        assert!(ran > 0 || super::host::Host::new(true).is_err(), "no draw ran");
+    }
+
+    /// The made stage on the card: it validates and makes a mesh pipeline with the mesh
+    /// program it reads the position of. (It writes no target, so the target read back
+    /// shows nothing of it; its kill is the variant's, `Shader::kill_by_quad_mask`, whose
+    /// bit order the test above draws.)
+    #[cfg(windows)]
+    #[test]
+    fn the_made_stage_makes_a_pipeline_on_the_card() {
+        use super::host::Host;
+        use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL};
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let ms = super::tests::triangle_mesh(super::tests::TRIANGLE).unwrap();
+        let ps = quad_mask_ps(&ms.dxil).unwrap();
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut ps.dxil.clone()).unwrap();
+        }
+        for warp in [false, true] {
+            let Ok(host) = Host::new(warp) else { continue };
+            let root = host
+                .root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH), (&ps, D3D12_SHADER_VISIBILITY_PIXEL)])
+                .unwrap();
+            host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil).unwrap_or_else(|e| panic!("warp {warp}: {e}"));
+        }
     }
 }

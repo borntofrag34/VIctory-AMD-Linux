@@ -2075,6 +2075,18 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 /// nothing returned.
 extern "system" fn ignored_state(_: This) {}
 
+/// The title's quad sample mask (newer lists' slot 142, vt+0x470), kept in
+/// the draw state for the draws after it (`crate::draw::quad_mask`;
+/// `VICTORY_QUAD_MASK=0`: not kept, every draw drawn whole).
+#[cfg(windows)]
+pub(crate) extern "system" fn quad_mask(this: This, mask: u64) {
+    if crate::draw::quad_mask::honoured() || crate::draw::quad_mask::on() {
+        with_state(this, |_, s| s.set_quad_mask(mask));
+    }
+}
+#[cfg(not(windows))]
+pub(crate) extern "system" fn quad_mask(_: This, _: u64) {}
+
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
@@ -3142,11 +3154,11 @@ const fn newer_slot(slot: usize) -> usize {
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// called from the title's state flush with its result unused: the quad
+/// sample mask (read from larp-gpu: `crate::draw::quad_mask`), honoured
+/// unless `VICTORY_QUAD_MASK=0`.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, quad_mask as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

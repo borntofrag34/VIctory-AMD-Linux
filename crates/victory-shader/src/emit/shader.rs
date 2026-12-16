@@ -108,6 +108,14 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host sets at a draw: the
+/// pixels of a 2 x 2 quad the title's quad sample mask enables, bit
+/// `(x & 1) | (y & 1) << 1` for the pixel at window position (x, y). Asked
+/// for by the quad mask variant of a pixel program
+/// ([`super::translate_quad_masked`]) and by the pixel stage made for a
+/// pipeline without one ([`super::quad_mask_ps`]). (larp-shader's
+/// `USER_QUAD_MASK`, 0x109 there.)
+pub const USER_QUAD_MASK: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -783,6 +791,34 @@ impl Shader {
     }
 
     /// The finished container.
+    /// Kills the pixel in `block` when its bit of `mask` (a [`USER_QUAD_MASK`]
+    /// dword) is clear: bit `(x & 1) | (y & 1) << 1` of its window position,
+    /// read from input element `position` (`SV_Position`, the pixel's
+    /// centre, so its whole part is the pixel's). A killed pixel goes on as
+    /// a helper of its quad (dxil-spirv's demote): it writes no target, no
+    /// depth or stencil and stores nothing. (larp-shader's
+    /// `kill_by_quad_mask`.)
+    pub fn kill_by_quad_mask(&mut self, block: usize, position: usize, mask: V) {
+        use super::bitcode::{Bin, Cast, pred};
+        self.inputs[position].usage |= 0b11;
+        let one = self.m.i32(1);
+        let parity = |s: &mut Self, col: u8| {
+            let args = [s.m.i32(position as u32), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+            let f = s.op(block, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+            let i = s.m.cast(block, Cast::FpToUi, f, s.t.i32);
+            s.m.bin(block, Bin::And, i, one)
+        };
+        let x = parity(self, 0);
+        let y = parity(self, 1);
+        let y = self.m.bin(block, Bin::Shl, y, one);
+        let bit = self.m.bin(block, Bin::Or, x, y);
+        let shifted = self.m.bin(block, Bin::LShr, mask, bit);
+        let keep = self.m.bin(block, Bin::And, shifted, one);
+        let zero = self.m.i32(0);
+        let kill = self.m.cmp(block, pred::EQ, keep, zero);
+        self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
+    }
+
     pub fn finish(mut self) -> Vec<u8> {
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a

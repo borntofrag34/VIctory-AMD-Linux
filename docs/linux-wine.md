@@ -5959,3 +5959,74 @@ not found). larp makes these copies committed with no residency call and no wait
 `shared_buffer`; `made.rs`: under vkd3d-proton they are pieces of larger Vulkan allocations).
 
 Not checked: the town, films of the picture with the wait off, more pairs on the patched driver.
+
+### The title's quad sample mask honoured: the levels-of-detail cross-fade's checkerboard (`VICTORY_QUAD_MASK`, on; issue #148, 2026-12-16)
+
+The title fades from one level of detail to the next by drawing both levels, each under a quad sample mask (newer
+lists' slot 142, vt+0x470, a `u64`): sixteen bits of sample enables for each pixel of a 2 x 2 quad, from the low bits
+up the pixels at (x even, y even), (x odd, y even), (x even, y odd) and (x odd, y odd) of the window (larp's
+inference from the hardware's layout, not read in code), in place of the pipeline's sample mask until the next
+pipeline set. The two levels' masks are complementary (counted with `VICTORY_QUAD_MASK_COUNT=1`, runs qm1-qm3: about
+130 such draws a frame at the pool, 18 at the cafe, in pairs 0x6/0x9, 0x2/0xd, 0x7/0x8, 0x4/0xb by pixel). This
+layer drew every one of them whole: both levels on every pixel, a checkerboard where they disagree.
+
+Ported from larp (iceboerg00/larp-amd's `larp-gpu` `draw.rs`, `pipeline.rs`, `pipeline/make.rs` and `larp-shader`
+`emit`; README Credits), by hand:
+
+- The draw state keeps the mask until the next pipeline set (`draw::quad_mask`, `State::set_quad_mask`) and classes
+  it against the host pipeline's sample count and sample mask: whole (every pixel as the pipeline has it), or the
+  pixels it enables and whether one has some of its samples but not all (drawn as all of them).
+- A draw that leaves out pixels is drawn with its pipeline's **quad mask variant**
+  (`pipeline::quad_pipeline`): the pixel program translated again with a kill at its entry of the pixels whose bit
+  of a user dword of ours (`victory_shader::emit::USER_QUAD_MASK`, 0x107) is clear, the position declared if the
+  program reads none, early depth off (a killed pixel must not write depth); the sample mask all enabled. A pipeline
+  with no pixel stage (the mesh-only `4c8d9b5bcc24f746`) is given one that reads the first stage's position, kills,
+  and writes no colour (its targets' write masks 0). The variant's translation has its own cache entry
+  (`shader-quad-mask.dxil`); the plain translation is unchanged. Variants are queued on first use and **never
+  waited for**: until made, the draw is drawn whole, as before (counted).
+- A draw whose mask enables no pixel and whose first stage stores nothing (buffers or textures) is not recorded:
+  neither drawn nor dropped.
+- The mask's method is written down by the thin lists and honoured in every build.
+
+`VICTORY_QUAD_MASK=0`: the mask is not kept, every draw drawn whole, as before. `VICTORY_QUAD_MASK_COUNT=1`
+(diagnostics builds): one line per log period with the masks set, the draws by the pixels they enable, how many were
+drawn with the variant, drawn whole, partial or not recorded, and since the start the variants translated and the
+variant pipelines made (with a pixel stage made) or refused. `VICTORY_QUAD_MASK_ALL=1` (`victory shaders`): every
+pixel program's variant translated into the cache too, its failures listed with the others.
+
+Archive count (MEASURED, `agents/qm/count.out` and `count-variants.out`, `agent-count.sh`, ray tracing on, counted on
+0x4c00_0028 before the bump to 0x4c00_0029): the branch translates the 25,694 shaders of `shaders.rpf` again over
+linux-wine's cache with 0 different, 195 refused as before (containers without a program), 0 emit errors; with
+`VICTORY_QUAD_MASK_ALL=1` the 12,056 pixel programs' variants all translate (0 refused); 40 of them, drawn at random,
+validate with `dxv` and kill by the dword.
+
+Tests (`victory-shader` `emit::quad_mask_tests`, `victory-gpu` `draw::quad_mask::tests` and
+`shader_cache::tests::the_quad_mask_variant_has_an_entry_of_its_own`): the variant's DXIL reads the dword and the
+position and discards (dxil.dll validates it); on the card, through vkd3d-proton under Wine, a mesh triangle over a
+16 x 16 target with ten bit sets writes exactly the pixels of the set bits, on the hardware adapter and WARP; the made
+pixel stage makes a mesh pipeline; the state holds the mask until a pipeline set and classes anew after a second
+mask. With the kill taken out the card test fails (192 texels too many for bit 0x1).
+
+In the game (MEASURED, worktree diag 37fa2acd07, boat save, ray tracing on, no card fault and no amdgpu line in any of
+the 9 runs below): run qa1-cnt (system RADV, `VICTORY_QUAD_MASK_COUNT=1`, unfilmed): 87 pixel programs' variants
+translated, 126 variant pipelines made (2 given a pixel stage), 0 refused; of the masked draws, summed by frame over the
+run, 99.3 % drawn with the variant and 0.7 % whole while variants were being made, none partial or skipped; 167 masked
+draws a frame at the pool. Eye films `film-qe1-off.mkv` (`=0`) and `film-qe1-on.mkv` (default), patched RADV, for the
+maintainer's eye; each log says `honoured false` or `honoured true`. The maintainer's eye accepted the default's picture
+on `film-qe1-on.mkv` against `film-qe1-off.mkv` (2026-12-16). Every build says once at the host's start whether the
+mask is honoured (`quad sample mask: honoured` or `not honoured`), the line that tells an arm of this switch.
+
+Series qb by turns (patched RADV, 165 s, filmed for the scene cuts, orders balanced: on/off, off/on, on/off; the
+"off" arms made no variant, the "on" arms 82 to 85: MEASURED, `agents/qm/run-series.out`):
+
+| scene | `VICTORY_QUAD_MASK=0` | default | pairs (on - off) |
+| --- | --- | --- | --- |
+| cafe | 64.1 fps (p90 low 55.7) | 64.7 (56.0) | +1.7, +0.2, -0.3 |
+| interview | 88.7 (72.4) | 88.7 (73.0) | +0.5, -0.5, 0.0 |
+| pool | 42.6 (31.2) | 43.2 (32.8) | +0.4, -0.7, +2.0 |
+
+No fps lost; the differences are within the runs' spread.
+
+Not checked: a scene in town; the variants on
+the system RADV over more than one run; the pipeline count on the picture while variants are made at a first launch
+on the new version.

@@ -117,6 +117,8 @@ pub fn record<R>(list: This, f: impl FnOnce(&Recording<'_>) -> R) -> Option<R> {
         // before the title's next command (the wait for its last writes).
         #[cfg(feature = "diagnostics")]
         host.note_op(|| String::from("upscaling by a host library (external)"));
+        #[cfg(feature = "diagnostics")]
+        host.mark_work(crate::host::rtstamps::EXTERNAL, "ours: a host library's passes (FidelityFX upscaling)");
         out = Some(f(&Recording(host)));
         #[cfg(feature = "diagnostics")]
         host.note_op(|| String::from("upscaled by a host library, up to the title's next command"));
