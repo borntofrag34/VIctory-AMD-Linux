@@ -5745,3 +5745,28 @@ Nine pairs, filmed, ray tracing on: series pvu (3 rounds by turns, on first), pv
 - On by the rule set before pvp: the pool not 0.5 fps or more lower in the median of the nine pairs, and pvp not
   lower in its three pairs. The two runs that lost 4 to 5 fps both had the switch on and both came after a long gap.
 - No card line.
+
+### How many ranges a thread's shadow lookup keeps (`VICTORY_FOUND_RANGES`, 32 for now; issue #148, 2026-12-16)
+
+`shadow::find` first looks in the thread's own list of the ranges it found last (`FOUND_RANGES`, newest first, 32
+kept), then in the 1,024 shared answer slots, then in the map of buffers. `VICTORY_FOUND_RANGES=<n>` (1 to 1,024)
+keeps `n` ranges; 32 when unset, as before. Wine test `ranges_kept_as_many_as_asked`.
+
+Counting runs pvf32 and pvf128 (ray tracing on, `VICTORY_CALL_KINDS=1`, each step timed by TSC, timer included),
+a frame at the pool, all recording threads:
+
+| | 32 | 128 |
+|---|---|---|
+| finds through the map | 3,885 | 3,135 |
+| of them, loose windows | 2,531 | 1,945 |
+| scan of the thread's list, found | 23.7 ns | 29.8 ns |
+| scan of the thread's list, not found (all keys) | 79.5 ns | 145.9 ns |
+| range kept after the map (insert at the head) | 114 ns | 234 ns |
+| time in finds, all | 13.6 ms | 11.7 ms |
+| time in finds, without the loose windows | 9.2 ms | 9.0 ms |
+
+- 128 catches a fifth of the map finds. The longer scan and the insert at the head of 128 cost back most of what
+  the map would have taken, apart from the loose windows.
+- A loose window took 0.5 to 1.7 µs from one count run to the next, so their part of the saving is the least sure.
+- At the café, the time in finds is the same both ways (4.4 ms).
+- Counting runs only: no fps compared.
