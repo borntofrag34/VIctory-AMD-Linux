@@ -5490,3 +5490,10 @@ reads fits in what is left, plus the one the pointer would take, all of them are
 pointer, inlines 8 and loads the rest from memory. Of the four programs looked at (`9146291b`, `9938c251`, `17af15c4`,
 `764ca63d`, which read 3 to 6 push constants without lists), K = 4 and 8 stay in SGPRs in all four, with no load of a
 push constant. With K = 12 all four take the pointer and load 2 or 3 of them from memory.
+
+Measured (2026-12-16, card marks, boat save, ray tracing on): with `VICTORY_LISTS_SIGNATURE=8` the marked card time a
+frame was within the noise of two off runs at the café (14.41 against 14.41 and 14.33 ms) and the interview (10.46
+against 10.40 and 10.42 ms): eight root constants read from SGPRs cost the card nothing to see. Weighted by a run's
+binds (`pbc1-cnt`, lists on, 1,839 compute binds a frame), the programs whose tables need 8 fixed entries at most take
+55 % of the binds, 51 % of the table reads and 30 % of the tables made afresh (4: 37, 36 and 18 %; 12: 60, 57 and
+34 %). None of the 2,675 programs picks an entry at run time.
