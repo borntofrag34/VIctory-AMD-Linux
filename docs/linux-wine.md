@@ -5386,6 +5386,107 @@ Series ptd (3 rounds by turns, filmed): pool 42.3 -> 42.1 fps, p90 low 31.8 -> 3
 87.5 -> 87.7. Films alike, no card line. The walks run on the recording threads, which the chain does not always wait
 for at the pool, so the time saved there did not show as fps in this series.
 
+#### A table's descriptor copies handed over as they came (`VICTORY_FLAT_COPIES`, on)
+
+A table made anew batches its descriptor copies (views from the list's cache, null descriptors) and hands them to one
+`CopyDescriptors` call when its entries are done. The copies used to be joined into ranges first, on both sides. The
+sources are scattered, so the driver copied them one at a time anyway, and finding the ranges cost more than the copy.
+With `VICTORY_FLAT_COPIES` (on; `0`: as before) the batch keeps its copies as two lists of handles and passes them with
+no range sizes, which D3D12 reads as one descriptor a range: the same pairs in the same order.
+
+Finer parts of a table's making under `VICTORY_CALL_KINDS=1` (line "tables made anew by finer part"). Pool of the boat
+save, ray tracing on, per frame on all threads (runs ptg1 with `=0`, ptg2 on):
+- the end of a table's batch 397 -> 335 ns a table (5.24 -> 4.64 ms a frame);
+- `CopyDescriptors` itself 7 ns a descriptor either way (about 10.5 descriptors a table).
+
+Series pth and pti (6 rounds by turns, filmed): pool 42.6 -> 42.8 fps, p90 low 31.9 -> 31.9. Café 63.8 -> 63.6 (lower
+in the three pairs of pth, higher in the three of pti), interview 89.3 -> 89.2. Films alike, no card line. The time
+saved is about 0.6 ms a frame on all recording threads, too little to show as fps.
+
+### Raw twins copied from their view (`VICTORY_TWIN_COPY`, on; issue #148, 2026-12-15)
+
+A buffer view that a shader may read raw gets a twin: a raw view of the same bytes, made in the slot beside it. The twin
+was made with a second `CreateShaderResourceView` (or unordered view). When the twin's description is exactly the
+view's own (a raw view, or a structured one made a raw window, that begins on 16 bytes and is not cut by its copy's
+end), the twin is now copied from the view just made (`CopyDescriptorsSimple`). The copy is only made where D3D12 allows
+it: from a slot of a heap the card does not see, here the thread's staged slots or its list cache (`ListViews`).
+`VICTORY_TWIN_COPY=0` makes the twin as before. Typed views, and structured views off 16 bytes, keep a twin of another
+description and are still made.
+
+Counting runs at the pool of the boat save, ray tracing on, all threads, per frame (pvc0 before; pvc3 with the copy):
+12,300 twins copied, 2,300 made. A raw or structured buffer view's making went from 439 to 388 ns, and its device
+part from 214 to 157 ns: about 0.7 ms a frame on all recording threads.
+
+Series pvs and pvt (6 rounds by turns, filmed, `VICTORY_TWIN_COPY=0` against on):
+- Pool: 40.2 -> 42.3 fps, higher in all six pairs; p90 low 27.9 -> 31.1.
+- Café: 62.8 -> 62.9 fps; 0.5 fps or more lower in 2 pairs of 6.
+- Interview: 88.8 -> 88.2 fps; 0.5 fps or more lower in 4 pairs of 6.
+- Films alike at the café, the interview, the pool and the boat; no card line.
+
+Wine test `twins_of_raw_views_are_copied_from_the_view`: the copied twin has the bytes of a twin made, and a typed or
+off-16 structured view keeps its creation. It fails with `VICTORY_TWIN_COPY=0`.
+
+vkd3d-proton's handles of heaps the card does not see carry, in their 5 low bits, the log2 of the offset of the
+slot's metadata (`d3d12_desc_decode_embedded_resource_va`). The descriptor begins that many bytes below the handle:
+18 for the staged heap, 19 for a list cache. Bytes read at the handle itself are partly the next slot's. Tests read
+the descriptor below the handle, and its metadata at that offset. This is why
+`views_are_made_beside_the_heap_and_copied_in` fails, and why `move_raw`, which reads at the handle, never finds its
+view there (it is only used with `VICTORY_TWIN_EXACT=0`).
+
+Tried and taken out: a cache of raw and structured buffer views shared by the recording threads. Its entries held the
+pair made and the copy's resource. An entry was served only when the making's own lookup (`shadow::find`, then
+`view_home`) gave the same copies again. Counting runs pvc2 (with it) and pvc3 (without), pool:
+- A view served took 546 ns, against 388 ns for a making.
+- A making kept for the other threads cost about 330 ns more.
+- `make_listed` took 20.8 ms a frame on all threads with the cache, 18.0 without.
+
+The proof of a served view is most of a making's cost; the device's part of a making is about 160 ns of 390. The code
+is in the history of PR #169.
+
+### Ray-tracing robustness from the watch: instances out of bound or flat, replaced structures kept, TLAS views checked again (`VICTORY_HWRT_INSTANCE_GUARD`, `VICTORY_HWRT_KEEP_REPLACED`, `VICTORY_HWRT_TLAS_RECHECK`, on; issue #165, 2026-12-15)
+
+Three preventive fixes in our ray-tracing runtime (`hwrt.rs`, `descriptor/host.rs`), none in the translator. No fault
+of ours is tied to them; they remove ways for a trace to walk into values or memory that are not there.
+
+- `VICTORY_HWRT_INSTANCE_GUARD` (on; `0`: as before). In the instance pass before each TLAS build (`REMAP_HLSL`), an
+  instance whose 3x4 transform holds a value that is no number, infinite or past 1e10 (`(bits & 0x7FFFFFFF) >
+  0x501502F9`), or whose 3x3 part has no inverse (`|det| < 1e-20`: flattened along an axis or shrunk to a point), gets
+  the identity and mask 0. It keeps its place in the array, so instance indices do not move, and keeps its id,
+  contribution and structure; no ray meets it. The flags byte keeps its four D3D12 flags (the title can set 0xC0
+  there). A decoded quantised vertex position past the same bound becomes a quiet NaN, an inactive triangle. From
+  ka1qux/clancy-larp `fda86e86` and `520ef39`, and thehexieoss/soda `8288501d` (port of larp #2004). A Rust twin of
+  the rule is tested against the pass run on the card.
+- `VICTORY_HWRT_KEEP_REPLACED` (on; `0`: as before). A structure replaced at its title address (a BLAS built again
+  with another shape, a refit given a new destination, a TLAS outgrown, a copy over another) is held by the list that
+  builds or copies over it until that list is reset. Before, its buffer was retired after the submissions already sent
+  or queued only, so a list translated before the replacement but submitted after it, tracing a TLAS built over the
+  old BLAS, was not covered. A list dropped without a reset lets it go with the rest of what it kept. From
+  iceboerg00/larp-amd PR #1364.
+- `VICTORY_HWRT_TLAS_RECHECK` (on; `0`: as before). After a slot is noted as a TLAS view, the buffer it holds is
+  compared with the TLAS at its title address now, and the view is made again if the TLAS moved to a new buffer between
+  the reading of its address and the noting (a window `refresh_tlas_views` cannot see). From lobomfz/VIctory-xmem PR
+  #1239, part 1 only.
+
+Counters, in the TLAS log line (`hwrt: built native DXR TLAS`): `instances_out_of_bound`, `instances_flat`,
+`instance_flags_cut`, `vertices_nan`, `kept_replaced_blas`, `kept_replaced_tlas`, `tlas_views_remade`, and `frame`.
+Boat save, ray tracing on, 165 s (run rr0-count, about 10,200 frames): 0 out of bound, 226,876 flat instances masked
+(most at the pool, about 75 a frame there), 0 flag bytes cut, 0 vertices made NaN, 13,946 BLAS and 5 TLAS kept by the
+list that replaced them (about 1.4 a frame), 0 views made again. No card line.
+
+Series rr (3 rounds by turns, filmed, ray tracing on; off = the three switches at `0`):
+- pool 40.3 -> 41.7 fps, p90 low 28.8 -> 29.4 (pairs 42.9/43.3, 37.3/41.3, 40.6/40.5);
+- café 63.4 -> 63.2, p90 low 53.8 -> 53.7; interview 88.3 -> 88.3;
+- slowest 8 s 39.4 -> 40.1 fps, p90 low 28.8 -> 29.1;
+- counters on the "on" side alike in every round: 220,000 to 230,000 flat instances masked, 8,400 to 10,700 BLAS
+  and 5 TLAS kept, 0 out of bound, 0 flag bytes cut, 0 vertices made NaN, 0 views made again; host structures
+  alive at the end 2,247 MB (off) and 2,291 MB (on) on average, the process at most 22.1 to 22.2 GB either way;
+- no card line. Films compared side by side at the same moments, the pool (water, reflections, shadows) and the
+  shore: nothing missing on the "on" side. The flat instances masked are most likely objects the title hides by
+  scaling them to nothing.
+
+On by the rule for changes that act and cost nothing. Not measured: a drive in town, where many more BLAS are built
+again.
+
 ### Tables read as lists, compute programs (`VICTORY_INDEX_TABLES=compute`, off; issue #148, 2026-12-15)
 
 larp's form of descriptor tables (86f734ef4f, `SLOT_TABLES`): a compute program reads entry `k` of a table of views at

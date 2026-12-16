@@ -3781,6 +3781,12 @@ impl Shadow {
         self.in_place
     }
 
+    /// Whether it is a window of title memory outside buffers.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -6353,6 +6359,30 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return find(address, len);
     }
     lookup(address, len, true)
+}
+
+/// Diagnostics (issue #148, views kept): the copy [`find`] would give for
+/// `[address, address + len)` now, without making one or noting the ask: a
+/// title buffer's copy if it was made, else a window there already. `None`:
+/// [`find`] would make one.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn answer(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
+    {
+        let map = buffers_read();
+        if let Some((_, e)) = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+            return e.shadow.clone();
+        }
+    }
+    let named = ask_window(address, end, len <= 1, 0, window());
+    LOOSE.read().unwrap_or_else(|e| e.into_inner()).get(&named).cloned()
+}
+
+/// Diagnostics: the copy of a view's own bytes [`exact`] keeps for
+/// `(address, len)`, without taking or making it.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn exact_there(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.get(&(address, len)).map(|(s, _)| s.clone())
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.

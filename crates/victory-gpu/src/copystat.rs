@@ -1416,6 +1416,15 @@ struct Local {
     listed: [[u64; 3]; listed::COUNT],
     /// [`listed_switch`]: per way, switches, entries held then.
     switches: [[u64; 2]; listed::SWITCHES],
+    /// [`sub`]: per finer part of a table's making, entries and ns.
+    sub: [[u64; 2]; finer::COUNT],
+    /// [`view_made`], [`view_again`], [`views_cleared`], [`view_not_kept`].
+    views_made: [[u64; 6]; views::CLASSES],
+    views_home: [[u64; views::HOMES]; views::CLASSES],
+    views_again: [[u64; views::AGAIN]; 2],
+    views_cleared: [u64; 4],
+    views_not_kept: [u64; views::NOT_KEPT],
+    views_twins: [u64; views::TWINS],
 }
 
 impl Local {
@@ -1461,6 +1470,26 @@ impl Local {
                 }
             }
         }
+        for (all, own) in FINER.iter().zip(&mut self.sub) {
+            for (all, own) in all.iter().zip(own.iter_mut()) {
+                if *own != 0 {
+                    all.fetch_add(std::mem::take(own), Relaxed);
+                }
+            }
+        }
+        let rows = VIEWS_MADE.iter().zip(self.views_made.iter_mut()).map(|(a, o)| (&a[..], &mut o[..]));
+        let rows = rows.chain(VIEWS_HOME.iter().zip(self.views_home.iter_mut()).map(|(a, o)| (&a[..], &mut o[..])));
+        let rows = rows.chain(VIEWS_AGAIN.iter().zip(self.views_again.iter_mut()).map(|(a, o)| (&a[..], &mut o[..])));
+        let rows = rows
+            .chain([(&VIEWS_CLEARED[..], &mut self.views_cleared[..]), (&VIEWS_NOT_KEPT[..], &mut self.views_not_kept[..])])
+            .chain([(&VIEWS_TWINS[..], &mut self.views_twins[..])]);
+        for (all, own) in rows {
+            for (all, own) in all.iter().zip(own.iter_mut()) {
+                if *own != 0 {
+                    all.fetch_add(std::mem::take(own), Relaxed);
+                }
+            }
+        }
         self.marks = 0;
     }
 }
@@ -1485,6 +1514,13 @@ fn with_local(f: impl FnOnce(&mut Local)) {
                 args: false,
                 listed: [[0; 3]; listed::COUNT],
                 switches: [[0; 2]; listed::SWITCHES],
+                sub: [[0; 2]; finer::COUNT],
+                views_made: [[0; 6]; views::CLASSES],
+                views_home: [[0; views::HOMES]; views::CLASSES],
+                views_again: [[0; views::AGAIN]; 2],
+                views_cleared: [0; 4],
+                views_not_kept: [0; views::NOT_KEPT],
+                views_twins: [0; views::TWINS],
             })
         });
         f(l);
@@ -1512,6 +1548,11 @@ pub(crate) fn parts() -> Parts {
 }
 
 impl Parts {
+    /// The ns since the last mark (0: not timed).
+    pub(crate) fn since(&self) -> u64 {
+        self.last.map_or(0, |last| last.elapsed().as_nanos() as u64)
+    }
+
     /// `part` ends here.
     pub(crate) fn mark(&mut self, part: usize) {
         let Some(last) = self.last else { return };
@@ -1729,6 +1770,360 @@ pub(crate) mod listed {
         "cleared: textures changed",
         "cleared: full",
     ];
+}
+
+/// The views a thread's cache of views made anew (issue #148, views kept,
+/// `VICTORY_CALL_KINDS=1`): by class, the copy a buffer view was made on,
+/// what the making's time went to, what a clear for buffers dropped, and
+/// whether the same record had been made before, by which thread.
+pub(crate) mod views {
+    pub(crate) const TEXTURE: u8 = 0;
+    pub(crate) const RAW_SRV: u8 = 1;
+    pub(crate) const RAW_UAV: u8 = 2;
+    pub(crate) const STRUCT_SRV: u8 = 3;
+    pub(crate) const STRUCT_UAV: u8 = 4;
+    pub(crate) const TYPED_SRV: u8 = 5;
+    pub(crate) const TYPED_UAV: u8 = 6;
+    pub(crate) const OTHER: u8 = 7;
+    pub(crate) const CLASSES: usize = 8;
+    pub(super) const CLASS_NAMES: [&str; CLASSES] = [
+        "texture",
+        "raw buffer shader view",
+        "raw buffer unordered view",
+        "structured buffer shader view",
+        "structured buffer unordered view",
+        "typed buffer shader view",
+        "typed buffer unordered view",
+        "other",
+    ];
+    pub(crate) const IN_PLACE: u8 = 0;
+    pub(crate) const COPY: u8 = 1;
+    pub(crate) const WINDOW_IN_PLACE: u8 = 2;
+    pub(crate) const WINDOW_COPY: u8 = 3;
+    pub(crate) const OWN: u8 = 4;
+    pub(crate) const NO_COPY: u8 = 5;
+    pub(crate) const HOMES: usize = 6;
+    pub(super) const HOME_NAMES: [&str; HOMES] =
+        ["in place", "a buffer's copy", "window in place", "window copy", "own bytes", "none found"];
+    pub(crate) const FIRST: u8 = 0;
+    pub(crate) const SAME_THREAD: u8 = 1;
+    pub(crate) const ALIVE: u8 = 3;
+    pub(crate) const CLEARED: u8 = 5;
+    /// (Each of the three before `FIRST`'s next is followed by its "copy moved".)
+    pub(crate) const AGAIN: usize = 7;
+    pub(super) const AGAIN_NAMES: [&str; AGAIN] = [
+        "first in 8 frames",
+        "by this thread before its clear, same copy",
+        "by this thread before its clear, copy moved",
+        "alive in another thread's cache, same copy",
+        "alive in another thread's cache, copy moved",
+        "by another thread that cleared since, same copy",
+        "by another thread that cleared since, copy moved",
+    ];
+    pub(crate) const CB_IN_PLACE: u8 = 0;
+    pub(crate) const CB_COPY: u8 = 1;
+    pub(crate) const CB_NONE: u8 = 2;
+    pub(crate) const NOT_KEPT_OTHER: u8 = 3;
+    pub(crate) const NOT_KEPT: usize = 4;
+    pub(super) const NOT_KEPT_NAMES: [&str; NOT_KEPT] =
+        ["constant buffer in place", "constant buffer on a copy", "constant buffer without a copy yet", "other"];
+    /// Raw twins of buffer views (all makings, not only `make_listed`'s).
+    pub(crate) const TWIN_COPIED: u8 = 0;
+    pub(crate) const TWIN_SAME_MADE: u8 = 1;
+    pub(crate) const TWIN_OTHER: u8 = 2;
+    pub(crate) const TWINS: usize = 3;
+    pub(super) const TWIN_NAMES: [&str; TWINS] =
+        ["copied from the view", "same description made (switch off or a slot not copied from)", "another description made"];
+}
+
+/// [`views`]: per class, made, ns making, ns of `view_at`, ns of the
+/// device's makings, ns of a warm lookup of the copy (the probe), views of
+/// placed memory; per class, by copy.
+static VIEWS_MADE: [[AtomicU64; 6]; views::CLASSES] = [const { [const { AtomicU64::new(0) }; 6] }; views::CLASSES];
+static VIEWS_HOME: [[AtomicU64; views::HOMES]; views::CLASSES] =
+    [const { [const { AtomicU64::new(0) }; views::HOMES] }; views::CLASSES];
+/// [`views::AGAIN_NAMES`], of buffer views and of the others.
+static VIEWS_AGAIN: [[AtomicU64; views::AGAIN]; 2] = [const { [const { AtomicU64::new(0) }; views::AGAIN] }; 2];
+/// Clears for buffers: clears, entries dropped, buffer views on the same
+/// copy still, on another or none.
+static VIEWS_CLEARED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static VIEWS_NOT_KEPT: [AtomicU64; views::NOT_KEPT] = [const { AtomicU64::new(0) }; views::NOT_KEPT];
+static VIEWS_TWINS: [AtomicU64; views::TWINS] = [const { AtomicU64::new(0) }; views::TWINS];
+
+/// A view made anew of `class` ([`views`]), of placed memory or not, on a
+/// copy of kind `home` (buffers), in `ns`: the making, `view_at`, the
+/// device's makings, the probe.
+pub(crate) fn view_made(class: u8, placed: bool, home: Option<u8>, ns: [u64; 4]) {
+    if !kinds_on() {
+        return;
+    }
+    with_local(|l| {
+        let c = usize::from(class).min(views::CLASSES - 1);
+        let m = &mut l.views_made[c];
+        m[0] += 1;
+        for (m, n) in m[1..5].iter_mut().zip(ns) {
+            *m += n;
+        }
+        m[5] += u64::from(placed);
+        if let Some(home) = home {
+            l.views_home[c][usize::from(home).min(views::HOMES - 1)] += 1;
+        }
+    });
+}
+
+/// A view made anew was made before as `way` ([`views::AGAIN_NAMES`]).
+pub(crate) fn view_again(buffer: bool, way: u8) {
+    if kinds_on() {
+        with_local(|l| l.views_again[usize::from(!buffer)][usize::from(way).min(views::AGAIN - 1)] += 1);
+    }
+}
+
+/// A clear of the thread's cache for buffers dropped `dropped` entries, of
+/// which `same` buffer views on the copy they were made on still and
+/// `moved` on another or none.
+pub(crate) fn views_cleared(dropped: u64, same: u64, moved: u64) {
+    if kinds_on() {
+        with_local(|l| {
+            for (c, n) in l.views_cleared.iter_mut().zip([1, dropped, same, moved]) {
+                *c += n;
+            }
+        });
+    }
+}
+
+/// A view not kept, as `way` ([`views::NOT_KEPT_NAMES`]).
+pub(crate) fn view_not_kept(way: u8) {
+    if kinds_on() {
+        with_local(|l| l.views_not_kept[usize::from(way).min(views::NOT_KEPT - 1)] += 1);
+    }
+}
+
+/// A raw twin of a buffer view made as `way` ([`views::TWIN_NAMES`]).
+pub(crate) fn view_twin(way: u8) {
+    if kinds_on() {
+        with_local(|l| l.views_twins[usize::from(way).min(views::TWINS - 1)] += 1);
+    }
+}
+
+/// The line of [`views`], per frame.
+fn views_line(frames: f64) {
+    let made = VIEWS_MADE.each_ref().map(|c| c.each_ref().map(|n| n.swap(0, Relaxed) as f64));
+    let homes = VIEWS_HOME.each_ref().map(|c| c.each_ref().map(|n| n.swap(0, Relaxed) as f64));
+    let again = VIEWS_AGAIN.each_ref().map(|c| c.each_ref().map(|n| n.swap(0, Relaxed) as f64));
+    let cleared = VIEWS_CLEARED.each_ref().map(|n| n.swap(0, Relaxed) as f64);
+    let not_kept = VIEWS_NOT_KEPT.each_ref().map(|n| n.swap(0, Relaxed) as f64);
+    let twins = VIEWS_TWINS.each_ref().map(|n| n.swap(0, Relaxed) as f64);
+    if made.iter().all(|c| c[0] == 0.0) {
+        return;
+    }
+    let classes: Vec<String> = views::CLASS_NAMES
+        .iter()
+        .zip(made.iter().zip(&homes))
+        .map(|(name, (m, h))| {
+            let each = |i: usize| m[i] / m[0].max(1.0);
+            let by: Vec<String> =
+                views::HOME_NAMES.iter().zip(h).map(|(home, n)| format!("{home} {:.0}", n / frames)).collect();
+            format!(
+                "{name}: {:.0} made {:.2} ms ({:.0} ns each, view_at {:.0}, device {:.0}, probe {:.0}), placed {:.0}, copies {}",
+                m[0] / frames,
+                m[1] / 1e6 / frames,
+                each(1),
+                each(2),
+                each(3),
+                each(4),
+                m[5] / frames,
+                by.join(" / ")
+            )
+        })
+        .collect();
+    let ways = |w: &[f64; views::AGAIN]| {
+        views::AGAIN_NAMES.iter().zip(w).map(|(name, n)| format!("{name} {:.0}", n / frames)).collect::<Vec<_>>().join(" / ")
+    };
+    let nk: Vec<String> = views::NOT_KEPT_NAMES.iter().zip(&not_kept).map(|(name, n)| format!("{name} {:.0}", n / frames)).collect();
+    let tw: Vec<String> = views::TWIN_NAMES.iter().zip(&twins).map(|(name, n)| format!("{name} {:.0}", n / frames)).collect();
+    tracing::info!(
+        "views made anew by class per frame (VICTORY_CALL_KINDS, all threads, make_listed): {}; not kept: {}; clears for buffers: {:.1} clears {:.0} entries dropped, buffer views on the same copy still {:.0}, on another or none {:.0}; made before, buffer views: {}; made before, other views: {}; raw twins (all makings): {}",
+        classes.join("; "),
+        nk.join(" / "),
+        cleared[0] / frames,
+        cleared[1] / frames,
+        cleared[2] / frames,
+        cleared[3] / frames,
+        ways(&again[0]),
+        ways(&again[1]),
+        tw.join(" / ")
+    );
+}
+
+/// Finer parts of a table's making (issue #148, `VICTORY_CALL_KINDS=1`):
+/// what an entry did in the part "the title's slot of a cached entry", and
+/// the parts "slots taken", "descriptors written" and "after its entries"
+/// cut finer. (Names without ':' or ';': the line's separators.)
+pub(crate) mod finer {
+    /// A cached entry: no title slot, or not a texture view.
+    pub(crate) const CACHED_NONE: u8 = 0;
+    /// A cached entry, noted already for this slot and read: only checked.
+    pub(crate) const CACHED_KNOWN: u8 = 1;
+    /// A cached entry whose ready mark only changed: noted.
+    pub(crate) const CACHED_NOTED: u8 = 2;
+    /// A cached entry tabled and mirrored.
+    pub(crate) const CACHED_TABLED: u8 = 3;
+    /// An entry made: a texture view tabled and mirrored.
+    pub(crate) const MADE_TABLED: u8 = 4;
+    /// An entry made: no title slot, or not a texture view.
+    pub(crate) const MADE_NONE: u8 = 5;
+    /// Of [`CACHED_TABLED`]: the time of `texture_slot_tabled` alone.
+    pub(crate) const TABLED_ALONE: u8 = 6;
+    /// Of [`CACHED_TABLED`] read: the mirror found the slot showing the record already.
+    pub(crate) const MIRROR_SHOWN: u8 = 7;
+    /// Of [`CACHED_TABLED`] read: the mirror made the slot (another view, or none).
+    pub(crate) const MIRROR_MADE: u8 = 8;
+    /// Slots: the known table not found, the dynamic slots taken.
+    pub(crate) const SLOTS_TAKEN: u8 = 9;
+    /// Slots: the table noted in `fresh_tables`.
+    pub(crate) const SLOTS_NOTED: u8 = 10;
+    /// Slots: the diagnostics count of tables made (`table_made`).
+    pub(crate) const SLOTS_COUNTED: u8 = 11;
+    /// Slots: the title's slots marked a table's (`slot_tabled_range`).
+    pub(crate) const SLOTS_TITLE: u8 = 12;
+    /// Slots: switches, the recording, `copies_begin`.
+    pub(crate) const SLOTS_BEGIN: u8 = 13;
+    /// Writes: a cached entry's word.
+    pub(crate) const WRITE_CACHED: u8 = 14;
+    /// Writes: a made entry's word and view.
+    pub(crate) const WRITE_MADE: u8 = 15;
+    /// After the entries: `finish_into` (`copies_flush`).
+    pub(crate) const END_FLUSH: u8 = 16;
+    /// Of [`END_FLUSH`]: `CopyDescriptors` (entries: the descriptors copied).
+    pub(crate) const END_COPY: u8 = 17;
+    /// After the entries: the rest (`forget`, `made`).
+    pub(crate) const END_REST: u8 = 18;
+    /// Of [`END_FLUSH`]: the batch taken from the thread.
+    pub(crate) const FLUSH_TAKEN: u8 = 19;
+    /// Of [`END_FLUSH`]: the twin and stride bits set (entries: words).
+    pub(crate) const FLUSH_BITS: u8 = 20;
+    /// Of [`END_FLUSH`]: the resources kept for the list (entries: resources).
+    pub(crate) const FLUSH_KEPT: u8 = 21;
+    /// Of [`END_FLUSH`]: the ranges of the copies.
+    pub(crate) const FLUSH_RANGES: u8 = 22;
+    /// Of [`END_FLUSH`]: resources let go (entries: resources).
+    pub(crate) const FLUSH_RETIRED: u8 = 23;
+    /// Of [`END_FLUSH`]: the batch's vectors given back to the thread.
+    pub(crate) const FLUSH_BACK: u8 = 24;
+    /// A mirror for a draw that makes its slot (`HostHeap::mirror_inner`):
+    /// the record read and the slot's lock taken.
+    pub(crate) const MIRROR_LOCK: u8 = 25;
+    /// Of it: the views of the memory it shows told (`note_buffer_inner`).
+    pub(crate) const MIRROR_NOTE: u8 = 26;
+    /// Of it: the view made, a shader view of a texture object.
+    pub(crate) const MAKE_SHADER: u8 = 27;
+    /// Of it: the view made, a view of a texture the title placed.
+    pub(crate) const MAKE_PLACED: u8 = 28;
+    /// Of it: the view made, another view.
+    pub(crate) const MAKE_OTHER: u8 = 29;
+    /// Of it: put in place, twin, kept resource, keys.
+    pub(crate) const MIRROR_REST: u8 = 30;
+    /// Of it: the stale slots let go (`unmake_stale`).
+    pub(crate) const MIRROR_STALE: u8 = 31;
+    /// Of it: the slot shown later (a texture new to it), not made.
+    pub(crate) const MIRROR_LATER: u8 = 32;
+    /// Of it: the checks before the making (kept views, shown later).
+    pub(crate) const MIRROR_CHECKS: u8 = 33;
+    pub(crate) const COUNT: usize = 34;
+    pub(super) const NAMES: [&str; COUNT] = [
+        "title, cached, nothing (not a texture or no title slot)",
+        "title, cached, its slot noted already (checked only)",
+        "title, cached, only its ready mark noted",
+        "title, cached, tabled and mirrored",
+        "title, made, tabled and mirrored",
+        "title, made, nothing (not a texture or no title slot)",
+        "title, of cached tabled, texture_slot_tabled alone",
+        "title, of cached tabled read, mirror, the slot shows the record already",
+        "title, of cached tabled read, mirror, the slot made again",
+        "slots, known table not found, dynamic slots taken",
+        "slots, noted in fresh_tables",
+        "slots, diagnostics count table_made",
+        "slots, title slots marked (slot_tabled_range)",
+        "slots, switches, recording, copies_begin",
+        "writes, a cached entry's word",
+        "writes, a made entry's word and view",
+        "end, finish_into (copies_flush)",
+        "end, of it CopyDescriptors (descriptors)",
+        "end, the rest (forget, made)",
+        "end, of it the batch taken",
+        "end, of it twin and stride bits set (words)",
+        "end, of it resources kept for the list (resources)",
+        "end, of it the copies' ranges",
+        "end, of it resources let go (resources)",
+        "end, of it the vectors given back",
+        "mirror made, record read and lock taken",
+        "mirror made, memory told (note_buffer_inner)",
+        "mirror made, view made, texture object",
+        "mirror made, view made, placed texture",
+        "mirror made, view made, other",
+        "mirror made, put, twin, kept, keys",
+        "mirror made, stale slots let go",
+        "mirror made, shown later instead (new texture)",
+        "mirror made, checks before the making",
+    ];
+}
+
+/// [`finer::NAMES`]: entries, ns.
+static FINER: [[AtomicU64; 2]; finer::COUNT] = [const { [const { AtomicU64::new(0) }; 2] }; finer::COUNT];
+
+/// `n` entries of finer part `class` ([`finer`]) took `ns`.
+#[inline]
+pub(crate) fn sub(class: u8, n: u64, ns: u64) {
+    if !kinds_on() {
+        return;
+    }
+    with_local(|l| {
+        let c = &mut l.sub[usize::from(class).min(finer::COUNT - 1)];
+        c[0] += n;
+        c[1] += ns;
+    });
+}
+
+/// A clock for [`lap`]s: `None` without `VICTORY_CALL_KINDS=1`.
+#[inline]
+pub(crate) fn lap_clock() -> Option<crate::clock::Instant> {
+    kinds_on().then(crate::clock::Instant::now)
+}
+
+/// `n` entries of finer part `class` took the time since `at`, which moves to now.
+#[inline]
+pub(crate) fn lap(class: u8, n: u64, at: &mut Option<crate::clock::Instant>) {
+    if let Some(at) = at {
+        let now = crate::clock::Instant::now();
+        sub(class, n, now.duration_since(*at).as_nanos() as u64);
+        *at = now;
+    }
+}
+
+/// [`sub`] of one entry, timed from `at` (ns of `parts` since its last mark)
+/// to now; returns now.
+#[inline]
+pub(crate) fn sub_since(class: u8, parts: &Parts, at: u64) -> u64 {
+    let now = parts.since();
+    sub(class, 1, now.saturating_sub(at));
+    now
+}
+
+/// The line of [`FINER`], per frame.
+fn finer_line(frames: f64) {
+    let n = FINER.each_ref().map(|c| c.each_ref().map(|v| v.swap(0, Relaxed) as f64));
+    if n.iter().all(|c| c[0] == 0.0) {
+        return;
+    }
+    let by: Vec<String> = finer::NAMES
+        .iter()
+        .zip(&n)
+        .map(|(name, c)| format!("{name}: {:.0} ({:.2} ms, {:.0} ns each)", c[0] / frames, c[1] / 1e6 / frames, c[1] / c[0].max(1.0)))
+        .collect();
+    tracing::info!(
+        "tables made anew by finer part per frame (VICTORY_CALL_KINDS, all threads, entries): {}",
+        by.join("; ")
+    );
 }
 
 /// `crate::shadow::buffers_changed`, `crate::resource::texture_changes` at the last line.
@@ -2144,6 +2539,8 @@ pub(crate) fn log(frames: f64) {
     kinds_line(frames);
     parts_lines(frames);
     listed_line(frames);
+    views_line(frames);
+    finer_line(frames);
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
