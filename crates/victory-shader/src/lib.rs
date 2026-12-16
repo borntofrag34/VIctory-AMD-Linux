@@ -86,8 +86,20 @@ pub mod structure;
 /// when off: an immediate sampler's handle is made once in the entry block for
 /// each (slot, comparison) and reused (tyr0nsur/Darner d776246a, from Paliton's
 /// PR #438): 7,867 of 25,694 translations change, 195 refused as before (counted
-/// on 0x4c00_0016).)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_0026;
+/// on 0x4c00_0016);
+/// 0x4c00_0020 (issue #166): with `VICTORY_HWRT`, the guard of a lifted query's
+/// ray gives a t min below `+0`, or `-0`, as `+0` and wants the two ends in
+/// order as bits too (`VICTORY_HWRT_TMIN_CLAMP`, after larp #3586 and #4550),
+/// and refuses an origin or direction outside ±1e10 and a direction that goes
+/// nowhere (`VICTORY_HWRT_RAY_FINITE`, after ka1qux/clancy-larp 34c733f0); both
+/// on, each in the shader cache's key when off: the 64 lifted programs change
+/// (61 by the first alone, 64 by the second), nothing else, 195 refused as
+/// before; with both `=0` all 25,694 translations are as before (counted on
+/// 0x4c00_0016);
+/// 0x4c00_0021: issue #166's guard (0x4c00_0020 on its branch) and issue #68's
+/// handles (0x4c00_0026) together, both on: against 0x4c00_0026 the 64 lifted
+/// programs change, nothing else, 195 refused as before (counted on 0x4c00_0026).)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_0021;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

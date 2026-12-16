@@ -5487,6 +5487,116 @@ Series rr (3 rounds by turns, filmed, ray tracing on; off = the three switches a
 On by the rule for changes that act and cost nothing. Not measured: a drive in town, where many more BLAS are built
 again.
 
+### The ray guard: t min brought to +0, rays that are infinite or go nowhere not traced (`VICTORY_HWRT_TMIN_CLAMP`, `VICTORY_HWRT_RAY_FINITE`, on; issue #166, 2026-12-15; same picture, fps within the runs' spread)
+
+**What was there.** A lifted ray query's guard (`VICTORY_HWRT_RAY_GUARD`, `crates/victory-shader/src/emit/rayquery.rs`)
+traced a ray unless one of its eight values was a NaN or its t min lay past its t max; a lane it refuses traces a ray
+of no length against no instance. That left three kinds of ray a host query may not be given: a t min below 0 (D3D12
+leaves it undefined; Vulkan's `OpRayQueryInitializeKHR` wants t min and t max at 0 or above), an infinite origin or
+direction (Vulkan wants them finite, and Mesa's `radv_acceleration_structure.c` says the box test of our card's
+generation can return garbage with infinities), and a direction of zero. Preventive, for the freezes of issue #149:
+none of these rays has been seen to cause one.
+
+**Step 0: nothing below us clamps t min.** vkd3d-proton's SPIR-V of two lifted programs (`VKD3D_SHADER_DUMP_PATH`,
+`translate --pipelines`, the base build) gives `OpRayQueryInitializeKHR` the t min our DXIL gives `TraceRayInline`,
+with nothing between: `%2631 = OpSelect %float %2622 %2587 %float_0` (our guard's own select) in
+`CS_RTShadowTrace32HQ`, a constant `%float_0` in `CS_LaserLightShadowRaytracing`. RADV stores it as it comes
+(`radv_nir_lower_ray_queries.c`) and accepts a triangle past it.
+
+**Point 1, `VICTORY_HWRT_TMIN_CLAMP`** (on; `0`: t min as it is; after larp 67f33f49d, #3586, ExzoTikStyle, and its
+follow-up 3c5225dc3, #4550, cjt42554-crypto). The chain is now a function, `ray_ok`:
+- the ordered compare `t max >= t min` stays first, on the two values as they came: it is what refuses a NaN;
+- then t min is clamped on its bits: read as an unsigned integer, `+0` up to `+infinity` is 0 up to infinity's
+  bits, and everything above (a negative t min, `-0`, a NaN) becomes `+0`. A constant t min at `+0` or above goes as
+  it is, with nothing emitted for its clamp (the fast path: 106 of the archive's 404 emitted sites; the other 298
+  read their t min from a register);
+- then the two ends are compared once more as signed integers, after the clamp: a ray from -5 to -1 passes the first
+  compare and must not be traced from 0 to -1. A negative t max is refused, but for `-0`.
+
+It is done on the bits, as larp's follow-up does it (larp's `main` still has that form), for two reasons found
+here. A float compare on the card takes a subnormal for 0: with the clamp off, a t max of `-1e-45` passes
+`t max >= 0`, and so do two subnormal ends the wrong way round (the test below records both). And Mesa has a rule
+that makes a float maximum of a float compare and a select where it holds the sign of zero not to matter
+(`nir_opt_algebraic.py`, `bcsel(fge(b, a), b, a)`); a maximum may give `-0` back. (The rule was not seen to fire on
+our programs: a caution.) The first compare never refuses a ray the bit test takes, so nothing is lost by keeping it.
+
+**Point 2, `VICTORY_HWRT_RAY_FINITE`** (on; `0`: only a NaN is refused, as before; after ka1qux/clancy-larp
+34c733f0). Every coordinate of the origin and of the direction must lie strictly inside ±1e10, by two ordered
+compares each, which fail for an infinity and for a NaN alike; and one coordinate of the direction at least must be
+past 1e-20 from 0. clancy's other 59 files are its replacement shaders: not ours.
+
+Both are parts of the guard (nothing with `VICTORY_HWRT_RAY_GUARD=0`), read once, and in the shader cache's key
+when off. `VICTORY_HWRT_WHY=1` writes one `HWRT-RAY` line per emitted site. `TRANSLATOR_VERSION` 0x4c00_0020.
+
+**Tests.** `the_guards_chain_answers_on_the_card` (Windows; here under Wine on RADV) builds a compute program around
+`ray_ok` and runs 36 rays through it for each of the four settings and five kinds of t min (read, and the constants 0,
+0.25, -0 and -1): 720 answers, each compared with a model written on the bits.
+`a_constant_t_min_in_the_rule_is_told_from_the_others` checks the fast path's test on the host. The whole of
+`victory-shader` under Wine with both parts on: 355 passed, 4 ignored, 1 failed (`stub_pipeline_is_created`, which
+fails on the base as well: vkd3d-proton takes a container without its hash); in it the archive's 64 lifted programs
+validate and compile to pipelines on the card (`lifted_gta6_rt_shaders_compile_to_d3d12_psos`), and
+`lifted_gta6_laser_shadow_executes_on_rt_cores` traces its ray and reads the same hit as before (2.04).
+
+**Count** (whole archive, `VICTORY_HWRT=1`, before the version was raised; the base build `e45eabd9bf` over an empty
+cache, then this build): 25,694 translated and 195 refused on every side (all "a container without a
+vertex, pixel, compute or mesh program"), 405 loops lifted, none skipped, no emit error.
+- Both parts on, over the base's cache (the same key): 64 of 25,694 translations come out different, the 64 that
+  declare inline ray tracing, and nothing else. Both sides of the 64 pass `dxv`.
+- Each part alone, and both off, have keys of their own, so their caches were compared with the base's by content
+  (the payloads past the translator's build): point 1 alone changes 61 programs (the three others have sites whose
+  two ends are constants, 0 and 10,000: the optimizer folds the whole test away), point 2 alone 64, and with both
+  switches at 0 all 25,694 translations are byte for byte the base's.
+- `HWRT-RAY` lines: 404 sites emitted, 298 with a t min that is read and 106 with a constant in the rule, for 405
+  `HWRT-LIFT` lines (the one of difference was not looked into).
+- `dxc -dumpbin` of the smallest changed program (a constant t min) and of one with a read t min: the guard's lines
+  alone differ, as written above (point 1: 4 instructions at a constant site, 7 at a read one; point 2: 18 compares
+  where there were 6).
+
+**Game** (series `rg`, 2026-12-16; boat save by turns, three rounds, ray tracing on, filmed, each run cut at 165 s;
+off = both switches at 0, whose translations are the base's; `cd ~/.local/share/victory-watch && wc/turns.sh rg 3
+~/Code/VIctory-7900XTX-v166 "VICTORY_HWRT_TMIN_CLAMP=0 VICTORY_HWRT_RAY_FINITE=0" ""`). The caches were warmed on
+both sides first (`scripts/play-1080p.sh --warm`, then with the two switches at 0): 93,837 pipelines each, none
+without a host pipeline. Six runs to their end, no error line, no card line. Means of the three rounds:
+
+| scene | off | on |
+|---|---|---|
+| café | 64.2 fps (p90 low 54.7) | 63.8 (53.8) |
+| interview | 89.1 (80.5) | 88.5 (79.8) |
+| pool | 42.8 (31.2) | 42.6 (30.7) |
+| slowest 8 s | 41.5 (30.0) | 41.9 (30.1) |
+
+By pair the differences go both ways (pool -0.3, +0.4, -0.6 fps; café -1.1, -0.4, +0.3; interview -0.2, -1.4,
+-0.1; slowest 8 s -0.3, +1.5, -0.1). On the scenes' means "on" is 0.2 to 0.6 fps under "off", which three pairs do
+not tell from the spread between two runs of one side (the pool with both off: 42.0 to 43.6 fps). Other series'
+runs came between ours on the card, one at a time. The run logs carry the same warnings on both sides.
+
+Films, off and on side by side at the same instants of the last scenes, the three rounds (the sea and its bridge,
+the road, the truck by the shore, the pool at three instants, the yard, the sculpture, the bridge's wall): the
+shadows and the water are the same on both sides; nothing that was hit is missed. One run of the off side
+(`rg1-off`) has dark blotches on the back of the man at the pool, fixed on his body through the shot: on the
+base's own translations, and not a shadow, which would move over him; it looks like the decoration bake's fault
+(issue #77: a stain or blotches for a whole run, about one run in four). The five other runs do not have it, nor
+do eight runs of another series of that evening.
+
+Since several trees shared the card that night, the first run of a pair often started cold at the pool (2 to 6
+fps under its usual 42-43), which favours the side played second. Series `rgb` (three rounds, REVERSED: the guard
+on played first, `NO_EARLY=1 wc/turns.sh rgb 3 <tree> "" "VICTORY_HWRT_TMIN_CLAMP=0 VICTORY_HWRT_RAY_FINITE=0"`):
+pool 43.9 fps off against 43.0 on (p90 low 33.4 -> 32.3, lower in all three pairs), café 63.4 -> 63.5 (54.2 ->
+53.7), interview 88.6 -> 88.6 (80.0 -> 80.2). Over the six pairs of `rg` and `rgb` the guard costs about 0.5 fps at
+the pool, 0.3 in the interview, 0.1 in the café.
+
+Point 1 alone (`VICTORY_HWRT_RAY_FINITE=0`) against both off, series `rgc`, `rgd` and `rge` (five whole pairs: in
+`rgc1`, `rgd1`, `rgd2` point 1 alone played first, in `rge1`, `rge2` both off first): corrected for the order, the
+café -0.5 fps (lower in four pairs of five, in both orders), the interview -0.1, the pool +1.1 with a 2.3 fps edge
+for whichever run is second, so the pool does not tell. Point 1 alone costs about what the whole guard costs.
+Merged with both parts on at Carlos's word (2026-12-16), for the freezes of #149, at about half a frame a second.
+TRANSLATOR_VERSION 0x4c00_0021 with issue #68's handles: against 0x4c00_0026 the 64 lifted programs change,
+nothing else, 195 refused as before.
+
+**Not checked:** a ray of the kinds the two parts refuse was not looked for in the game (no counter on the card):
+the series shows the cost and the picture, not that such a ray ever comes. The town, a night scene and the boat
+itself were not run. `docs/fork-ray-tracing.md` does not name the two switches yet.
+
 ### The queue of textures picked by index read from an index by due frame (`VICTORY_TEXQ_INDEX`, on; issue #148, 2026-12-15)
 
 At each texture pass, `HostHeap::texture_slots_due` walked every slot of the queue twice under the textures' lock:

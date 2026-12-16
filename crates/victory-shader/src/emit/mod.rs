@@ -590,6 +590,39 @@ pub fn hw_rt_ray_guard() -> bool {
     *ON.get_or_init(|| !std::env::var_os("VICTORY_HWRT_RAY_GUARD").is_some_and(|v| v == "0"))
 }
 
+/// `VICTORY_HWRT_TMIN_CLAMP` (on unless `0`, issue #166 point 1): the guard gives a lifted
+/// query a t min of `+0` where the title's is below it or `-0`, and wants the ray's two ends
+/// in order as bits too (after larp #3586 and #4550). `0`: t min as it is. Part of the guard
+/// (nothing with `VICTORY_HWRT_RAY_GUARD=0`). In the shader cache's key when off.
+pub fn hw_rt_tmin_clamp() -> bool {
+    #[cfg(test)]
+    if let Some((clamp, _)) = TEST_RAY_GUARD.get() {
+        return clamp;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HWRT_TMIN_CLAMP").is_some_and(|v| v == "0"))
+}
+
+/// `VICTORY_HWRT_RAY_FINITE` (on unless `0`, issue #166 point 2): the guard traces a lifted
+/// query's ray only when its origin and direction lie within ±1e10 (so neither infinite nor
+/// NaN) and the direction goes somewhere (after ka1qux/clancy-larp 34c733f0). `0`: only a
+/// NaN there is refused. Part of the guard (nothing with `VICTORY_HWRT_RAY_GUARD=0`). In the
+/// shader cache's key when off.
+pub fn hw_rt_ray_finite() -> bool {
+    #[cfg(test)]
+    if let Some((_, finite)) = TEST_RAY_GUARD.get() {
+        return finite;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HWRT_RAY_FINITE").is_some_and(|v| v == "0"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A test's choice for [`hw_rt_tmin_clamp`] and [`hw_rt_ray_finite`], for its thread only.
+    pub(crate) static TEST_RAY_GUARD: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_RQ_GETTERS` (on unless `0`, issue #150): a lifted query reads a committed hit's
 /// object-to-world rows with DXIL's committed getter, 188. `0`: with 187, the candidate's
 /// world-to-object getter, as the op table had it (undefined after the traversal, and the
