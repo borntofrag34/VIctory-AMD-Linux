@@ -799,6 +799,7 @@ fn decode_rockstar_quant24_vb(
 
     let stage_off = align_stage(stage);
     stage.reserve((vcount as usize) * 12);
+    let guard = instance_guard();
     let mut first_pos = [0.0f32; 3];
     let mut all_same = vcount > 2;
     let mut any_bits = 0u32;
@@ -817,11 +818,15 @@ fn decode_rockstar_quant24_vb(
         let a = scale[0].mul_add(q0 as f32, bias[0]);
         let b = scale[1].mul_add(q1 as f32, bias[1]);
         let c = scale[2].mul_add(q2 as f32, bias[2]);
-        let pos = match swizzle {
+        let mut pos = match swizzle {
             0 => [c, b, a],
             1 => [b, c, a],
             _ => [a, b, c],
         };
+        if guard && !positions_in_bound(&pos) {
+            pos = [f32::from_bits(QUIET_NAN); 3];
+            GUARDED[0].fetch_add(1, Ordering::Relaxed);
+        }
         if i == 0 {
             first_pos = pos;
         }
@@ -838,6 +843,70 @@ fn decode_rockstar_quant24_vb(
         GEOM[21].fetch_add(1, Ordering::Relaxed);
     }
     Some((stage_off, bias, scale, swizzle, first_pos))
+}
+
+/// `VICTORY_HWRT_INSTANCE_GUARD` (on; `=0`: as before), issue #165: values no
+/// structure can take are kept out of the structures. In the instance pass
+/// ([`REMAP_HLSL`]) an instance whose transform holds a value that is no number,
+/// infinite or past 1e10 ([`BOUND_BITS`]), or that flattens it to nothing along
+/// an axis (no inverse, by which a ray goes into an instance), gets the identity
+/// and mask 0: it keeps its place, so instance indices do not move, and no ray
+/// meets it (ka1qux/clancy-larp `fda86e86`, `520ef39`). The bits of the flags
+/// byte that are no D3D12 instance flag (the title sets 0xC0 there) are cut, as
+/// clancy and larp `main` do. A decoded quantised vertex position past the same
+/// bound becomes a quiet NaN, an inactive triangle in DXR (thehexieoss/soda
+/// `8288501d`, port of larp #2004). Counted in [`GUARDED`] and the instance
+/// pass's stats words 4..6.
+fn instance_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_INSTANCE_GUARD").is_none_or(|v| v != "0"))
+}
+
+/// 1e10 as `f32` bits: a magnitude (sign bit cut) above it is no number,
+/// infinite or past 1e10. The same constant is written in [`REMAP_HLSL`].
+const BOUND_BITS: u32 = 0x5015_02F9;
+
+/// A quiet NaN, what a position out of bound becomes.
+const QUIET_NAN: u32 = 0x7FC0_0000;
+
+/// [`instance_guard`]: decoded vertices set to NaN (0).
+static GUARDED: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+
+/// Whether every coordinate of `pos` is a number within 1e10 ([`BOUND_BITS`]).
+fn positions_in_bound(pos: &[f32; 3]) -> bool {
+    pos.iter().all(|f| f.to_bits() & 0x7FFF_FFFF <= BOUND_BITS)
+}
+
+/// What [`REMAP_HLSL`]'s guard does to an instance: the Rust twin of its rule
+/// (the shader is not run on the host in tests). `words` is the instance's 16
+/// dwords; returns 1 if its transform was out of bound, 2 if flattened (both
+/// get the identity and mask 0), 0 otherwise. The flags byte is cut to the
+/// four D3D12 instance flags either way.
+#[cfg(test)]
+fn guard_instance(words: &mut [u32; 16]) -> u32 {
+    words[13] &= 0x0FFF_FFFF;
+    let out = words[..12].iter().any(|w| w & 0x7FFF_FFFF > BOUND_BITS);
+    let row = |r: usize| [0, 1, 2].map(|c| f32::from_bits(words[r * 4 + c]));
+    let (r0, r1, r2) = (row(0), row(1), row(2));
+    let cross = [
+        r1[1] * r2[2] - r1[2] * r2[1],
+        r1[2] * r2[0] - r1[0] * r2[2],
+        r1[0] * r2[1] - r1[1] * r2[0],
+    ];
+    let det = r0[0] * cross[0] + r0[1] * cross[1] + r0[2] * cross[2];
+    let why = if out {
+        1
+    } else if det.abs() < 1e-20 {
+        2
+    } else {
+        return 0;
+    };
+    let identity = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    for (w, f) in words.iter_mut().zip(identity) {
+        *w = f.to_bits();
+    }
+    words[12] &= 0x00FF_FFFF;
+    why
 }
 
 // ---------------------------------------------------------------------------
@@ -875,12 +944,18 @@ uint hash_u64(uint lo, uint hi) {
 }
 
 groupshared uint gs_matched;
+groupshared uint gs_guarded;
+groupshared uint gs_flat;
+groupshared uint gs_flags;
 
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
     if (gtid == 0) {
         gs_matched = 0;
+        gs_guarded = 0;
+        gs_flat = 0;
+        gs_flags = 0;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -893,6 +968,33 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
         uint4 d1 = g_src.Load4(src_off + 16);
         uint4 d2 = g_src.Load4(src_off + 32);
         uint4 d3 = g_src.Load4(src_off + 48);
+
+#ifdef INSTANCE_GUARD
+        // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
+        if ((d3.y & 0xF0000000u) != 0) {
+            uint dummy;
+            InterlockedAdd(gs_flags, 1, dummy);
+            d3.y &= 0x0FFFFFFFu;
+        }
+        // A transform with a value no structure can take (no number, infinite,
+        // past 1e10 = 0x501502F9), or one that flattens the instance to nothing
+        // (no inverse): the identity and mask 0, in its place.
+        bool out_of_bound = any((d0 & 0x7FFFFFFFu) > 0x501502F9u) || any((d1 & 0x7FFFFFFFu) > 0x501502F9u)
+            || any((d2 & 0x7FFFFFFFu) > 0x501502F9u);
+        bool flat = !out_of_bound && abs(dot(asfloat(d0.xyz), cross(asfloat(d1.xyz), asfloat(d2.xyz)))) < 1e-20;
+        if (out_of_bound || flat) {
+            uint dummy;
+            if (out_of_bound) {
+                InterlockedAdd(gs_guarded, 1, dummy);
+            } else {
+                InterlockedAdd(gs_flat, 1, dummy);
+            }
+            d0 = asuint(float4(1.0, 0.0, 0.0, 0.0));
+            d1 = asuint(float4(0.0, 1.0, 0.0, 0.0));
+            d2 = asuint(float4(0.0, 0.0, 1.0, 0.0));
+            d3.x &= 0x00FFFFFFu;
+        }
+#endif
 
         uint c_lo = d3.z;
         uint c_hi = d3.w;
@@ -951,8 +1053,19 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
         uint dummy;
         g_stats.InterlockedAdd(0, gs_matched, dummy);
     }
+    if (gtid == 0 && (gs_guarded | gs_flat | gs_flags) != 0) {
+        uint dummy;
+        g_stats.InterlockedAdd(16, gs_guarded, dummy);
+        g_stats.InterlockedAdd(20, gs_flat, dummy);
+        g_stats.InterlockedAdd(24, gs_flags, dummy);
+    }
 }
 "#;
+
+/// [`REMAP_HLSL`] with its guard ([`instance_guard`]) or as before.
+fn remap_source(guard: bool) -> String {
+    format!("{}{REMAP_HLSL}", if guard { "#define INSTANCE_GUARD 1\n" } else { "" })
+}
 
 #[inline]
 fn hash_u64(va: u64) -> u32 {
@@ -1075,6 +1188,72 @@ impl HostAs {
 fn now_ms() -> u64 {
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
     T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// `VICTORY_HWRT_KEEP_REPLACED` (on; `=0`: as before), issue #165: a structure
+/// replaced at its title address (a BLAS built again with another shape, a
+/// refit given a new destination, a TLAS outgrown, a copy over another) is
+/// held by the list that builds or copies over it until that list is reset
+/// ([`HostList::keep`]), as iceboerg00/larp-amd PR #1364's `keep_replaced`.
+/// Before, its last reference went with the map's entry and [`HostAs`]'s drop
+/// retired its buffer after the submissions already sent or queued only: a
+/// list translated before the replacement but submitted after it, tracing a
+/// TLAS built over the old BLAS, was not covered. The list that replaces it is
+/// reset only once it has run, so the old structure lives at least that long;
+/// a list dropped without a reset lets it go with the rest of what it kept.
+/// Counted by kind in [`KEPT_REPLACED`].
+fn keep_replaced() -> bool {
+    crate::toggled!("VICTORY_HWRT_KEEP_REPLACED")
+}
+
+/// [`keep_replaced`]: BLAS (0) and TLAS (1) held by the list that replaced them.
+static KEPT_REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`keep_replaced`]: `list` holds `old`'s buffer until its reset.
+fn keep_replaced_on(list: &HostList, old: &Arc<HostAs>) {
+    if !keep_replaced() {
+        return;
+    }
+    list.keep(&old.buffer);
+    KEPT_REPLACED[usize::from(old.kind == AsKind::Tlas)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `VICTORY_HWRT_TLAS_RECHECK` (on; `=0`: as before), issue #165: a slot's view
+/// of a TLAS is checked once more after the slot is noted as one
+/// ([`crate::descriptor`]'s `recheck_tlas_slot`, after lobomfz/VIctory-xmem PR
+/// #1239, part 1). A TLAS made again in a larger buffer between the reading of
+/// its address for the view ([`tlas_for_descriptor`]) and the slot's noting
+/// had its views made again without that slot, which kept the old buffer's
+/// address until the title wrote the descriptor again. Counted in
+/// [`TLAS_VIEWS_REMADE`].
+pub(crate) fn tlas_recheck() -> bool {
+    crate::toggled!("VICTORY_HWRT_TLAS_RECHECK")
+}
+
+/// [`tlas_recheck`]: views of a TLAS made again by the check.
+static TLAS_VIEWS_REMADE: AtomicU64 = AtomicU64::new(0);
+
+/// [`tlas_recheck`] made a slot's view again.
+pub(crate) fn note_tlas_view_remade() {
+    TLAS_VIEWS_REMADE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// [`TLAS_VIEWS_REMADE`] (tests).
+#[cfg(test)]
+pub(crate) fn tlas_views_remade() -> u64 {
+    TLAS_VIEWS_REMADE.load(Ordering::Relaxed)
+}
+
+/// A TLAS made at `console_va` (not built) as a build of `list` makes it
+/// (tests): its views noted are made again; its buffer.
+#[cfg(test)]
+pub(crate) fn new_test_tlas(list: &HostList, console_va: u64) -> ID3D12Resource {
+    let mgr = manager().expect("HwRtManager");
+    let size = mgr.as_map.read().unwrap().get(&console_va).map_or(4096, |e| e.size * 2);
+    mgr.alloc_or_reuse_as(console_va, AsKind::Tlas, size, false, 0, 0, Vec::new(), 0, false, list)
+        .expect("a TLAS")
+        .buffer
+        .clone()
 }
 
 /// A BLAS no sampled TLAS named and nothing built or refitted for this long is let
@@ -1375,7 +1554,7 @@ fn transition(
 impl HwRtManager {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         let device5: ID3D12Device5 = device.cast()?;
-        let code = crate::dxc::compile(REMAP_HLSL, "remap", "cs_5_1")?;
+        let code = crate::dxc::compile(&remap_source(instance_guard()), "remap", "cs_5_1")?;
         // SAFETY: compiled shader carries its own root signature.
         let (remap_root, remap_pso) = unsafe {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
@@ -1611,6 +1790,7 @@ impl HwRtManager {
         geom_keys: Vec<GeomKey>,
         num_descs: u32,
         force_new: bool,
+        list: &HostList,
     ) -> Option<Arc<HostAs>> {
         let need = size.max(256).next_multiple_of(256);
         if !force_new {
@@ -1663,16 +1843,22 @@ impl HwRtManager {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             map.insert(console_va, entry.clone())
         };
-        // A TLAS outgrown keeps what its last build may name until the new one's next build.
-        if let Some(old) = replaced
-            && old.kind == AsKind::Tlas
-        {
-            let held = std::mem::take(&mut *old.graveyard.lock().unwrap_or_else(|e| e.into_inner()));
-            entry.graveyard.lock().unwrap_or_else(|e| e.into_inner()).extend(held);
+        if let Some(old) = replaced {
+            // A TLAS outgrown keeps what its last build may name until the new one's next build.
+            if old.kind == AsKind::Tlas {
+                let held = std::mem::take(&mut *old.graveyard.lock().unwrap_or_else(|e| e.into_inner()));
+                entry.graveyard.lock().unwrap_or_else(|e| e.into_inner()).extend(held);
+            }
+            keep_replaced_on(list, &old);
         }
         if kind == AsKind::Blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
         } else {
+            if tlas_recheck() {
+                // Pairs with the fence of `HostHeap::recheck_tlas_slot`: the new
+                // TLAS is in the map before the slots are read.
+                std::sync::atomic::fence(Ordering::SeqCst);
+            }
             crate::descriptor::refresh_tlas_views(console_va, entry.gpu_va, &entry.buffer);
         }
         Some(entry)
@@ -2264,6 +2450,7 @@ impl HwRtManager {
                             src_as.geom_keys.clone(),
                             src_as.num_descs,
                             true,
+                            list,
                         )
                         .map(|dest_as| {
                             let uf = src_as.base_flags | PERFORM_UPDATE;
@@ -2341,6 +2528,7 @@ impl HwRtManager {
                         geom_keys,
                         host_geoms.len() as u32,
                         false,
+                        list,
                     ) else {
                         continue;
                     };
@@ -3040,6 +3228,7 @@ impl HwRtManager {
                 Vec::new(),
                 inputs.NumDescs,
                 false,
+                list,
             ) else {
                 return;
             };
@@ -3305,6 +3494,7 @@ impl HwRtManager {
                 Vec::new(),
                 p.n,
                 false,
+                list,
             ) else {
                 continue;
             };
@@ -3387,16 +3577,18 @@ impl HwRtManager {
         title_flags: u32,
         dest_va: u64,
     ) {
-        let (remap_matched, remap_missed, first_missed_blas) = {
+        let (remap_matched, remap_missed, first_missed_blas, guarded) = {
             let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((ref rb, ptr)) = pool.stats_rb {
                 // Zero-stall read of the previously completed snapshot,
                 // then queue a fresh GPU copy of `pool.stats` for the next log.
                 // SAFETY: persistently mapped 256-byte readback buffer.
-                let words = unsafe { std::slice::from_raw_parts(ptr, 4) };
+                let words = unsafe { std::slice::from_raw_parts(ptr, 8) };
                 let matched = words[0];
                 let missed = words[1];
                 let miss_va = u64::from(words[2]) | (u64::from(words[3]) << 32);
+                // Instances out of bound, flattened, with flag bits cut ([`instance_guard`]).
+                let guarded = [words[4], words[5], words[6]];
                 list.keep(&pool.stats);
                 list.keep(rb);
                 let to_src = D3D12_RESOURCE_BARRIER {
@@ -3430,12 +3622,12 @@ impl HwRtManager {
                 // SAFETY: open list, buffers kept on list.
                 unsafe {
                     list4.ResourceBarrier(&[to_src]);
-                    list4.CopyBufferRegion(rb, 0, &pool.stats, 0, 16);
+                    list4.CopyBufferRegion(rb, 0, &pool.stats, 0, 32);
                     list4.ResourceBarrier(&[to_uav]);
                 }
-                (matched, missed, miss_va)
+                (matched, missed, miss_va, guarded)
             } else {
-                (0, 0, 0)
+                (0, 0, 0, [0; 3])
             }
         };
         // Live structures and their bytes on the card (a copy under another key
@@ -3475,6 +3667,14 @@ impl HwRtManager {
             remap_matched,
             remap_missed,
             first_missed_blas = format_args!("{first_missed_blas:#x}"),
+            instances_out_of_bound = guarded[0],
+            instances_flat = guarded[1],
+            instance_flags_cut = guarded[2],
+            vertices_nan = GUARDED[0].load(Ordering::Relaxed),
+            kept_replaced_blas = KEPT_REPLACED[0].load(Ordering::Relaxed),
+            kept_replaced_tlas = KEPT_REPLACED[1].load(Ordering::Relaxed),
+            tlas_views_remade = TLAS_VIEWS_REMADE.load(Ordering::Relaxed),
+            frame = crate::frame::current(),
             live_as = live,
             live_mb,
             live_update_mb,
@@ -3576,11 +3776,12 @@ impl HwRtManager {
         }
     }
 
-    fn execute_copy(&self, dest: u64, src: u64, _mode: u32) {
+    fn execute_copy(&self, list: &HostList, dest: u64, src: u64, _mode: u32) {
         if dest == 0 || src == 0 || dest == src {
             return;
         }
         let mut is_blas = false;
+        let mut replaced = None;
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&src).cloned() {
@@ -3588,9 +3789,13 @@ impl HwRtManager {
                 // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `Arc::strong_count`
                 // so a future build/update at `src` allocates a fresh buffer without
                 // mutating `dest`!
-                map.insert(dest, existing);
+                replaced = map.insert(dest, existing.clone()).filter(|old| !Arc::ptr_eq(old, &existing));
                 STATS[4].fetch_add(1, Ordering::Relaxed);
             }
+        }
+        // (After the lock: the structure replaced may be let go here.)
+        if let Some(old) = replaced {
+            keep_replaced_on(list, &old);
         }
         if is_blas && idle_ms() > 0 {
             let mut recipes = self.recipes.lock().unwrap_or_else(|e| e.into_inner());
@@ -3932,7 +4137,7 @@ pub(crate) fn execute_op(list: &HostList, state: &mut crate::draw::State, op: Hw
                 }
             }
         }
-        HwRtOp::Copy { dest, src, mode } => mgr.execute_copy(dest, src, mode),
+        HwRtOp::Copy { dest, src, mode } => mgr.execute_copy(list, dest, src, mode),
     }
 }
 
@@ -4290,7 +4495,7 @@ void main() {
             },
         );
         // 2. Compact/copy BLAS 0x1000_0000 -> 0x2000_0000
-        mgr.execute_copy(0x2000_0000, 0x1000_0000, 1);
+        mgr.execute_copy(&list, 0x2000_0000, 0x1000_0000, 1);
         // 3. Build TLAS at 0x3000_0000 (runs GPU remap_instances shader + DXR TLAS build!)
         mgr.execute_build(
             &list,
@@ -4678,5 +4883,328 @@ void main() {
         );
         assert_eq!(hit2[2], 0xBBB, "refitted tri B must now be closest hit");
         let _ = (&verts_a, &verts_b, &insts);
+    }
+
+    /// An instance's 16 dwords: `transform`, then id 0x1234 with mask 0xFF,
+    /// contribution 0x56 with flags 0xC3 (the title's 0xC0 and two D3D12
+    /// flags), and the structure `blas`.
+    fn instance_words(transform: [f32; 12], blas: u64) -> [u32; 16] {
+        let mut w = [0u32; 16];
+        for (d, f) in w.iter_mut().zip(transform) {
+            *d = f.to_bits();
+        }
+        w[12] = 0xFF00_1234;
+        w[13] = 0xC300_0056;
+        w[14] = blas as u32;
+        w[15] = (blas >> 32) as u32;
+        w
+    }
+
+    const GOOD: [f32; 12] = [1.5, 0.0, 0.25, -4096.0, 0.0, 2.0, 0.0, 12.0, 0.0, 0.0, 0.5, 300.0];
+    const IDENTITY: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+    /// The guard's cases: (transform given, transform wanted, mask kept, why).
+    fn guard_cases() -> Vec<([f32; 12], [f32; 12], bool, u32)> {
+        let mut cases = vec![(GOOD, GOOD, true, 0)];
+        for (at, bad) in [(0, f32::NAN), (3, f32::INFINITY), (6, f32::NEG_INFINITY), (11, -2.0e10), (5, 1.5e10)] {
+            let mut t = GOOD;
+            t[at] = bad;
+            cases.push((t, IDENTITY, false, 1));
+        }
+        // 1e10 itself is within the bound.
+        let mut t = GOOD;
+        t[3] = 1.0e10;
+        cases.push((t, t, true, 0));
+        // Flattened to nothing along an axis, and shrunk to a point; a thin one passes.
+        let scaled = |x: f32, y: f32, z: f32| [x, 0.0, 0.0, 5.0, 0.0, y, 0.0, 6.0, 0.0, 0.0, z, 7.0];
+        cases.push((scaled(1.0, 0.0, 1.0), IDENTITY, false, 2));
+        cases.push((scaled(0.0, 0.0, 0.0), IDENTITY, false, 2));
+        cases.push((scaled(1.0, 1e-5, -1.0), scaled(1.0, 1e-5, -1.0), true, 0));
+        cases
+    }
+
+    /// The guard's rule (the Rust twin of [`REMAP_HLSL`]'s): a transform that is
+    /// no number, infinite, past 1e10 or flattened gets the identity and mask 0;
+    /// the id, contribution and structure stay; the flags byte keeps its four
+    /// D3D12 flags.
+    #[test]
+    fn instances_out_of_bound_or_flat_get_the_identity_and_mask_0() {
+        for (given, wanted, mask_kept, why) in guard_cases() {
+            let mut w = instance_words(given, 0x1_2345_6780);
+            assert_eq!(guard_instance(&mut w), why, "{given:?}");
+            assert_eq!(w[..12], wanted.map(f32::to_bits), "transform of {given:?}");
+            assert_eq!(w[12], if mask_kept { 0xFF00_1234 } else { 0x0000_1234 }, "id and mask of {given:?}");
+            assert_eq!(w[13], 0x0300_0056, "contribution and flags of {given:?}");
+            assert_eq!(w[14..], [0x2345_6780, 1], "structure of {given:?}");
+        }
+    }
+
+    /// The bound is the same 1e10 in the Rust twin, the positions and the shader.
+    #[test]
+    fn the_bound_is_1e10_everywhere() {
+        assert_eq!(f32::from_bits(BOUND_BITS), 1.0e10);
+        assert!(REMAP_HLSL.matches("0x501502F9u").count() >= 3);
+        assert!(positions_in_bound(&[1.0e10, -1.0e10, 0.0]));
+        assert!(!positions_in_bound(&[0.0, f32::NAN, 0.0]));
+        assert!(!positions_in_bound(&[0.0, 0.0, f32::NEG_INFINITY]));
+        assert!(!positions_in_bound(&[2.0e10, 0.0, 0.0]));
+        assert!(f32::from_bits(QUIET_NAN).is_nan());
+    }
+
+    /// The instance pass compiles with its guard and without.
+    #[test]
+    fn the_instance_pass_compiles_with_and_without_its_guard() {
+        for guard in [true, false] {
+            let code = crate::dxc::compile(&remap_source(guard), "remap", "cs_5_1");
+            assert!(code.as_ref().is_ok_and(|c| !c.is_empty()), "guard {guard}: {:?}", code.err());
+        }
+    }
+
+    /// A quantised vertex past 1e10 is decoded as a quiet NaN (all three
+    /// coordinates), the others as before.
+    #[test]
+    fn quantised_positions_past_the_bound_become_nan() {
+        if !instance_guard() {
+            return;
+        }
+        // Header (bias, swizzle 2: as read, scale), then two vertices: q = 0 and q = max.
+        let mut bytes: Vec<u32> = Vec::new();
+        bytes.extend([1.0f32, 2.0, 3.0].map(f32::to_bits));
+        bytes.push(2);
+        bytes.extend([1.0e9f32, 1.0, 1.0].map(f32::to_bits));
+        bytes.push(0);
+        bytes.extend([0u32, 0u32]);
+        bytes.extend([0xFFFF_FF00u32, 0]);
+        let vb_va = bytes.as_ptr() as u64 + 0x20;
+        let before = GUARDED[0].load(Ordering::Relaxed);
+        let mut stage = Vec::new();
+        let (off, ..) = decode_rockstar_quant24_vb(vb_va, 2, 8, &mut stage).expect("decoded");
+        let f = |i: usize| f32::from_le_bytes(stage[off as usize + 4 * i..][..4].try_into().unwrap());
+        assert_eq!([f(0), f(1), f(2)], [1.0, 2.0, 3.0]);
+        assert!((3..6).all(|i| f(i).to_bits() == QUIET_NAN), "{:?}", (f(3), f(4), f(5)));
+        assert!(GUARDED[0].load(Ordering::Relaxed) > before);
+    }
+
+    /// The instance pass on the card gives what its Rust twin gives: the
+    /// guarded instances keep their place, id, contribution and structure; a
+    /// missing structure is masked as before; the counters count.
+    #[test]
+    #[ignore = "needs a D3D12 card and a shader compiler (the CI's runner has neither): --ignored"]
+    fn the_instance_pass_on_the_card_matches_its_twin() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let device = &host.device;
+        let code = crate::dxc::compile(&remap_source(true), "remap", "cs_5_1").expect("compiled");
+        let cases = guard_cases();
+        const KNOWN: u64 = 0x1_2345_6780;
+        const HOST_VA: u64 = 0x9_8765_4300;
+        let mut src: Vec<u32> = Vec::new();
+        for (given, ..) in &cases {
+            src.extend(instance_words(*given, KNOWN));
+        }
+        // And one whose structure is unknown.
+        src.extend(instance_words(GOOD, 0xDEAD_0000));
+        let n = (src.len() / 16) as u32;
+        // The table: 16 entries, KNOWN at its hash.
+        let cap = 16u32;
+        let mut table = vec![0u32; cap as usize * 4];
+        let slot = (hash_u64(KNOWN) & (cap - 1)) as usize;
+        table[slot * 4..slot * 4 + 4].copy_from_slice(&[KNOWN as u32, (KNOWN >> 32) as u32, HOST_VA as u32, (HOST_VA >> 32) as u32]);
+        let upload = |words: &[u32]| {
+            let buf = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, (words.len() * 4) as u64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            unsafe {
+                let mut p = std::ptr::null_mut();
+                buf.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::copy_nonoverlapping(words.as_ptr(), p.cast::<u32>(), words.len());
+                buf.Unmap(0, None);
+            }
+            buf
+        };
+        let src_buf = upload(&src);
+        let table_buf = upload(&table);
+        let uav = |bytes: u64| make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let dst = uav(u64::from(n) * 64);
+        let stats = uav(256);
+        let seen = uav(256);
+        let rb_size = u64::from(n) * 64 + 256;
+        let readback = make_buffer(device, D3D12_HEAP_TYPE_READBACK, rb_size, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let list = host.new_list().expect("new_list");
+        unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            for r in [&src_buf, &table_buf, &dst, &stats, &seen, &readback] {
+                list.keep(r);
+            }
+            list.keep(&root);
+            list.keep(&pso);
+            let params: [u32; 4] = [n, cap - 1, 0, 0];
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
+            list.list.SetComputeRootShaderResourceView(1, src_buf.GetGPUVirtualAddress());
+            list.list.SetComputeRootShaderResourceView(2, table_buf.GetGPUVirtualAddress());
+            list.list.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress());
+            list.list.SetComputeRootUnorderedAccessView(4, stats.GetGPUVirtualAddress());
+            list.list.SetComputeRootUnorderedAccessView(5, seen.GetGPUVirtualAddress());
+            list.list.Dispatch(n.div_ceil(64), 1, 1);
+            let to_copy = [
+                transition(&dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&stats, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ];
+            list.list.ResourceBarrier(&to_copy);
+            list.list.CopyBufferRegion(&readback, 0, &dst, 0, u64::from(n) * 64);
+            list.list.CopyBufferRegion(&readback, u64::from(n) * 64, &stats, 0, 32);
+            list.list.Close().expect("Close");
+        }
+        host.execute(&[&list]);
+        let out = unsafe {
+            let mut p = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut p)).unwrap();
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), (rb_size / 4) as usize).to_vec();
+            readback.Unmap(0, None);
+            out
+        };
+        let (mut out_of_bound, mut flat) = (0, 0);
+        for (i, (given, ..)) in cases.iter().enumerate() {
+            let mut want = instance_words(*given, KNOWN);
+            match guard_instance(&mut want) {
+                1 => out_of_bound += 1,
+                2 => flat += 1,
+                _ => {}
+            }
+            want[14] = HOST_VA as u32;
+            want[15] = (HOST_VA >> 32) as u32;
+            assert_eq!(out[i * 16..i * 16 + 16], want, "instance {i}: {given:?}");
+        }
+        // The unknown structure: masked, no structure, its transform as given.
+        let last = cases.len() * 16;
+        assert_eq!(out[last..last + 12], GOOD.map(f32::to_bits));
+        assert_eq!(out[last + 12..last + 16], [0x0000_1234, 0x0300_0056, 0, 0]);
+        let words = &out[n as usize * 16..];
+        assert_eq!(words[0], n - 1, "matched");
+        assert_eq!(words[1], 1, "missed");
+        assert_eq!([words[4], words[5], words[6]], [out_of_bound, flat, n], "out of bound, flat, flags cut");
+    }
+
+    /// COM references held on `r` (read with an AddRef and its Release).
+    fn refs(r: &ID3D12Resource) -> u32 {
+        let u: windows::core::IUnknown = r.cast().expect("IUnknown");
+        // SAFETY: a live object; the AddRef is released at once.
+        unsafe {
+            let n = (u.vtable().AddRef)(u.as_raw());
+            (u.vtable().Release)(u.as_raw());
+            n
+        }
+    }
+
+    /// A BLAS built again with another shape at its title address while a
+    /// list not yet submitted traces a TLAS built over it: the list that builds
+    /// it again holds the old one until its reset, and gives it back there (not
+    /// before); a list dropped without a reset lets it go too.
+    #[test]
+    #[ignore = "needs dxcompiler.dll and a card with DXR 1.1 (the CI's runner has neither): --ignored"]
+    fn a_blas_replaced_while_a_waiting_list_traces_it_is_kept_until_the_reset() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        assert!(supported(&host.device), "host GPU does not support DXR 1.1");
+        if !keep_replaced() {
+            return;
+        }
+        let mgr = manager().expect("HwRtManager init");
+        const BLAS: u64 = 0x5100_0000;
+        const TLAS: u64 = 0x5300_0000;
+        let verts: Box<[f32; 18]> = Box::new([
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 3.0, 0.0, 0.0, 2.0, 1.0, 0.0,
+        ]);
+        let vb_va = verts.as_ptr() as u64;
+        let blas = |vertex_count: u32| OwnedBuild {
+            dest_va: BLAS,
+            source_va: 0,
+            is_tlas: false,
+            is_rehydrate: false,
+            flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32,
+            num_descs: 1,
+            instance_descs_va: 0,
+            geometries: vec![OwnedGeometry::Triangles {
+                flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0 as u32,
+                transform3x4: 0,
+                index_format: 0,
+                vertex_format: DXGI_FORMAT_R32G32B32_FLOAT.0 as u32,
+                index_count: 0,
+                vertex_count,
+                index_buffer: 0,
+                vertex_buffer: vb_va,
+                vertex_stride: 12,
+                tx_copy: None,
+            }],
+            postbuild: Vec::new(),
+        };
+        let insts: Box<[D3D12_RAYTRACING_INSTANCE_DESC; 1]> = Box::new([D3D12_RAYTRACING_INSTANCE_DESC {
+            Transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            _bitfield1: 0x1 | (0xFF << 24),
+            _bitfield2: 0,
+            AccelerationStructure: BLAS,
+        }]);
+        let host_blas = || {
+            let map = mgr.as_map.read().unwrap();
+            let e = map.get(&BLAS).expect("BLAS built");
+            (e.gpu_va, e.buffer.clone())
+        };
+        let mut state = crate::draw::State::default();
+
+        // A list that builds the BLAS and a TLAS over it, and traces the TLAS:
+        // translated, not yet submitted.
+        let waiting = host.new_list().expect("new_list");
+        mgr.execute_build(&waiting, &mut state, &blas(3));
+        mgr.execute_build(
+            &waiting,
+            &mut state,
+            &OwnedBuild {
+                dest_va: TLAS,
+                source_va: 0,
+                is_tlas: true,
+                is_rehydrate: false,
+                flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32,
+                num_descs: 1,
+                instance_descs_va: insts.as_ptr() as u64,
+                geometries: Vec::new(),
+                postbuild: Vec::new(),
+            },
+        );
+        assert_ne!(tlas_gpu_va(&waiting, TLAS), mgr.empty_tlas.gpu_va);
+        let (old_va, old) = host_blas();
+
+        // Another list builds it again with another shape: a new buffer.
+        let kept_before = KEPT_REPLACED[0].load(Ordering::Relaxed);
+        let rebuild = host.new_list().expect("new_list");
+        mgr.execute_build(&rebuild, &mut state, &blas(6));
+        let (new_va, newer) = host_blas();
+        assert_ne!(new_va, old_va, "built again into a new buffer");
+        assert!(KEPT_REPLACED[0].load(Ordering::Relaxed) > kept_before, "counted");
+        // Held by the rebuilding list until its reset, and given back there.
+        let held = refs(&old);
+        unsafe { rebuild.list.Close() }.expect("Close");
+        rebuild.reset();
+        assert_eq!(refs(&old), held - 1, "the old BLAS given back at the reset");
+
+        // Built again by a list dropped without a reset: let go with it.
+        let other = host.new_list().expect("new_list");
+        mgr.execute_build(&other, &mut state, &blas(3));
+        assert_ne!(host_blas().0, new_va);
+        let held = refs(&newer);
+        drop(other);
+        assert_eq!(refs(&newer), held - 1, "let go with the list's other objects");
+
+        unsafe { waiting.list.Close() }.expect("Close");
+        drop(waiting);
+        let _ = (&verts, &insts);
     }
 }
