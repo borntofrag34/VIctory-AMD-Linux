@@ -720,6 +720,11 @@ pub(crate) struct State {
     /// waits, [`UNCLAMPED_AFTER`]).
     #[cfg(feature = "diagnostics")]
     since_wait: [bool; 2],
+    /// Diagnostics (`VICTORY_QUAD_MASK_COUNT=1`): the title's quad sample
+    /// mask (newer lists' slot 142, vt+0x470) set since its last pipeline
+    /// set, counted at each draw ([`quad_mask`]).
+    #[cfg(feature = "diagnostics")]
+    quad_mask: Option<u64>,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -1561,6 +1566,20 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        // (A pipeline set puts its own sample mask back on the four pixels
+        // of the quad: larp-gpu's `State::set_pipeline`.)
+        #[cfg(feature = "diagnostics")]
+        {
+            self.quad_mask = None;
+        }
+    }
+
+    /// Diagnostics (`VICTORY_QUAD_MASK_COUNT=1`): the title set its quad
+    /// sample mask ([`quad_mask`]).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn set_quad_mask(&mut self, mask: u64) {
+        quad_mask::set(mask);
+        self.quad_mask = Some(mask);
     }
 
     /// A host compute library bound its own pipeline, root signature and heaps.
@@ -3664,6 +3683,9 @@ impl State {
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let filter = FILTER.get_or_init(|| std::env::var("VICTORY_OP_LOG").ok().filter(|v| !v.is_empty()));
         let census = !compute && crate::host::rec::census::on();
+        if !compute && quad_mask::on() {
+            quad_mask::draw(self.quad_mask, self.pipeline);
+        }
         if filter.is_none() && !census {
             return;
         }
@@ -5477,6 +5499,124 @@ thread_local! {
 fn state_call(bit: u8) {
     if crate::host::rec::census::on() {
         STATE_CALLS.with(|c| c.set(c.get() | (1 << bit)));
+    }
+}
+
+/// Diagnostics (`VICTORY_QUAD_MASK_COUNT=1`; issue #148): what the title
+/// does with its quad sample mask, which this layer does not honour (newer
+/// lists' slot 142, vt+0x470: `crate::list`'s `quad_mask`, which only
+/// counts). Read from larp-gpu (`draw.rs`, `State::set_quad_mask`,
+/// `quad_class_of`; the bit order is larp's inference): sixteen bits of
+/// sample enables for each pixel of a 2 x 2 quad, from the low bits up the
+/// pixels at (x even, y even), (x odd, y even), (x even, y odd), (x odd,
+/// y odd), in place of the pipeline's sample mask until the next pipeline
+/// set. larp draws a draw whose mask enables only some pixels with a
+/// pipeline variant for them, and records none for one that enables no
+/// pixel and stores nothing. Here every draw is drawn whole: the line says
+/// how many draws a frame, by the pixels their mask enables (one sample
+/// assumed: bit 0 of each field), and which pipelines.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod quad_mask {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_MASK_COUNT").is_some_and(|v| v == "1"))
+    }
+
+    /// Sets, of them not all enabled; draws with no mask, all four pixels,
+    /// three, two, one, none.
+    static N: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    /// Values set since the last line, and how often.
+    static VALUES: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+    /// Draws under a mask that leaves out pixels, by pipeline and pixels.
+    static PIPES: Mutex<Option<HashMap<(usize, u32), u64>>> = Mutex::new(None);
+
+    /// The pixels of the quad `mask` enables (one sample: bit 0 of each field).
+    pub(crate) fn pixels(mask: u64) -> u32 {
+        (0..4).fold(0, |b, i| b | (u32::from((mask >> (16 * i)) & 1 != 0) << i))
+    }
+
+    pub(crate) fn set(mask: u64) {
+        if !on() {
+            return;
+        }
+        N[0].fetch_add(1, Relaxed);
+        if pixels(mask) != 0xf {
+            N[1].fetch_add(1, Relaxed);
+        }
+        *VALUES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(mask).or_default() += 1;
+    }
+
+    pub(crate) fn draw(mask: Option<u64>, pipeline: usize) {
+        let Some(mask) = mask else {
+            N[2].fetch_add(1, Relaxed);
+            return;
+        };
+        let p = pixels(mask);
+        N[3 + (4 - p.count_ones() as usize)].fetch_add(1, Relaxed);
+        if p != 0xf {
+            *PIPES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry((pipeline, p)).or_default() += 1;
+        }
+    }
+
+    /// The line over `frames` frames, then from zero again.
+    pub(crate) fn line(frames: f64) {
+        if !on() || frames <= 0.0 {
+            return;
+        }
+        let n = N.each_ref().map(|a| a.swap(0, Relaxed) as f64 / frames);
+        let mut values: Vec<(u64, u64)> =
+            VALUES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect();
+        values.sort_by(|a, b| b.1.cmp(&a.1));
+        let values: Vec<String> =
+            values.iter().take(8).map(|(m, c)| format!("{m:#018x} {:.1}", *c as f64 / frames)).collect();
+        let mut pipes: Vec<((usize, u32), u64)> =
+            PIPES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect();
+        pipes.sort_by(|a, b| b.1.cmp(&a.1));
+        let pipes: Vec<String> = pipes
+            .iter()
+            .take(12)
+            .map(|((pipe, px), c)| {
+                let name = crate::pipeline::host_pipeline(*pipe as crate::object::This)
+                    .map_or_else(|| format!("{pipe:#x}"), |p| p.name.clone());
+                format!("[{name}] pixels {px:#x} {:.1}", *c as f64 / frames)
+            })
+            .collect();
+        tracing::info!(
+            "quad sample mask (VICTORY_QUAD_MASK_COUNT=1), per frame: {:.1} set ({:.1} not all four pixels); \
+             draws with none since their pipeline {:.1}, under one with all four pixels {:.1}, three {:.1}, \
+             two {:.1}, one {:.1}, none {:.1}; values {}; draws left drawn whole by pipeline {}",
+            n[0],
+            n[1],
+            n[2],
+            n[3],
+            n[4],
+            n[5],
+            n[6],
+            n[7],
+            values.join(", "),
+            pipes.join("; "),
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::pixels;
+
+        /// One field of sixteen bits a pixel, bit 0 the first sample.
+        #[test]
+        fn pixels_by_field() {
+            assert_eq!(pixels(u64::MAX), 0xf);
+            assert_eq!(pixels(0), 0);
+            assert_eq!(pixels(0x0000_0000_0000_ffff), 0x1);
+            assert_eq!(pixels(0xffff_0000_0000_0000), 0x8);
+            assert_eq!(pixels(0x0001_0000_0001_0000), 0xa);
+            // Only bit 0 of each field counts (one sample).
+            assert_eq!(pixels(0xfffe_fffe_fffe_fffe), 0);
+        }
     }
 }
 

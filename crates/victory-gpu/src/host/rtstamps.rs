@@ -261,6 +261,12 @@ const BLOCKS: usize = 64;
 pub(crate) const LIST_START: usize = 0;
 /// The key of a list's close (it begins no stretch).
 const CLOSE: usize = usize::MAX;
+/// The key of what a host library records into a title's list (the
+/// FidelityFX upscaler: `crate::external::record`). Without its own mark its
+/// passes went to the stretch of the title's draw before them (issue #148:
+/// the depth of field's composite, `456f02b5`, read 0.29 ms in every scene,
+/// with five million compute invocations a frame in its stretch).
+pub(crate) const EXTERNAL: usize = 6;
 
 /// The phase of work recorded outside the title's render phases
 /// ([`title_phase`]).
@@ -658,8 +664,24 @@ fn counted(key: usize, name: &str) -> bool {
     }
     SEEN.with(|s| {
         *s.borrow_mut().entry(key).or_insert_with(|| {
-            name.contains("mesh ") || name.contains("3b471c12") || (compute_on() && name.contains("compute "))
+            name.contains("mesh ")
+                || name.contains("3b471c12")
+                || (compute_on() && name.contains("compute "))
+                || also().iter().any(|h| name.contains(h.as_str()))
         })
+    })
+}
+
+/// `VICTORY_MESH_STATS_ALSO=<hashes>` (with [`stats_on`], comma-separated
+/// program hashes or parts of them): the stretches of pipelines whose name
+/// holds one are counted too (issue #148: the depth of field's composite
+/// draw, `456f02b5`, whose card time is fixed in every scene).
+fn also() -> &'static [String] {
+    static ALSO: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    ALSO.get_or_init(|| {
+        std::env::var("VICTORY_MESH_STATS_ALSO")
+            .map(|v| v.split(',').map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned).collect())
+            .unwrap_or_default()
     })
 }
 
