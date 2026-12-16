@@ -5578,6 +5578,21 @@ base's own translations, and not a shadow, which would move over him; it looks l
 (issue #77: a stain or blotches for a whole run, about one run in four). The five other runs do not have it, nor
 do eight runs of another series of that evening.
 
+Since several trees shared the card that night, the first run of a pair often started cold at the pool (2 to 6
+fps under its usual 42-43), which favours the side played second. Series `rgb` (three rounds, REVERSED: the guard
+on played first, `NO_EARLY=1 wc/turns.sh rgb 3 <tree> "" "VICTORY_HWRT_TMIN_CLAMP=0 VICTORY_HWRT_RAY_FINITE=0"`):
+pool 43.9 fps off against 43.0 on (p90 low 33.4 -> 32.3, lower in all three pairs), café 63.4 -> 63.5 (54.2 ->
+53.7), interview 88.6 -> 88.6 (80.0 -> 80.2). Over the six pairs of `rg` and `rgb` the guard costs about 0.5 fps at
+the pool, 0.3 in the interview, 0.1 in the café.
+
+Point 1 alone (`VICTORY_HWRT_RAY_FINITE=0`) against both off, series `rgc`, `rgd` and `rge` (five whole pairs: in
+`rgc1`, `rgd1`, `rgd2` point 1 alone played first, in `rge1`, `rge2` both off first): corrected for the order, the
+café -0.5 fps (lower in four pairs of five, in both orders), the interview -0.1, the pool +1.1 with a 2.3 fps edge
+for whichever run is second, so the pool does not tell. Point 1 alone costs about what the whole guard costs.
+Merged with both parts on at Carlos's word (2026-12-16), for the freezes of #149, at about half a frame a second.
+TRANSLATOR_VERSION 0x4c00_0021 with issue #68's handles: against 0x4c00_0026 the 64 lifted programs change,
+nothing else, 195 refused as before.
+
 **Not checked:** a ray of the kinds the two parts refuse was not looked for in the game (no counter on the card):
 the series shows the cost and the picture, not that such a ray ever comes. The town, a night scene and the boat
 itself were not run. `docs/fork-ray-tracing.md` does not name the two switches yet.
