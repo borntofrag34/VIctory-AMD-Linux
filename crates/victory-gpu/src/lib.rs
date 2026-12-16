@@ -166,6 +166,29 @@ pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }
 
+/// Diagnostics: whether the card's time is marked (`VICTORY_CARD_MARKS=1`,
+/// `host::rtstamps::marks_on`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn card_marks_on() -> bool {
+    host::rtstamps::marks_on()
+}
+
+/// Diagnostics (`VICTORY_CARD_MARKS=1`): the title's render phase this thread
+/// records in from here on (`u32::MAX`: none), for the card's time by phase;
+/// the one said before, to put back when the phase returns
+/// (`host::rtstamps::title_phase`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn card_marks_phase(phase: u32) -> u32 {
+    host::rtstamps::title_phase(phase)
+}
+
+/// Diagnostics (`VICTORY_CARD_MARKS=1`): the names of the title's render
+/// phases by number, for the line by phase.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn card_marks_phase_names(names: &'static [(u32, &'static str)]) {
+    host::rtstamps::phase_names(names)
+}
+
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {
