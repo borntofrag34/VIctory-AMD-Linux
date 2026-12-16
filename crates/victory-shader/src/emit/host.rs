@@ -255,6 +255,16 @@ impl Host {
         &self,
         stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
     ) -> Result<ID3D12RootSignature, String> {
+        self.root_signature_with(stages, &[])
+    }
+
+    /// [`Host::root_signature_for`] with `extra` parameters after the user
+    /// data's (at `stages.len()..`), before the root views.
+    pub fn root_signature_with(
+        &self,
+        stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
+        extra: &[D3D12_ROOT_PARAMETER1],
+    ) -> Result<ID3D12RootSignature, String> {
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = stages
             .iter()
             .map(|&(s, vis)| D3D12_ROOT_PARAMETER1 {
@@ -269,6 +279,7 @@ impl Host {
                 ShaderVisibility: vis,
             })
             .collect();
+        params.extend_from_slice(extra);
         // By slot, then kind: 0 CBV, 1 SRV, 2 UAV.
         let mut views: Vec<(u8, u8)> = stages
             .iter()

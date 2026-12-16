@@ -15,6 +15,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 /// s0 and the view heap at s1; `srv`: the dwords and the stride of the used
 /// resource at the table's first entry (the third is a raw UAV).
 fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
+    build_used(words, &[(ResourceType::Srv, 0, srv.0, srv.1), (ResourceType::Uav, 16, 4, 0)])
+}
+
+/// [`build`] with these used resources of the table at s0: (kind, dword in the table,
+/// dwords, stride).
+fn build_used(words: &[u32], used: &[(ResourceType, u32, u8, u32)]) -> Result<HostShader, ShaderError> {
     let param = |root, user_data| RootParam {
         root,
         table_offset_dwords: 0,
@@ -38,10 +44,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         wave64: false,
         vgprs: 32,
         layout: vec![param(RootType::Table, 0), param(RootType::ResourceHeap, 1)],
-        used: vec![
-            range(ResourceType::Srv, 0, srv.0, srv.1),
-            range(ResourceType::Uav, 16, 4, 0),
-        ],
+        used: used.iter().map(|&(kind, at, dwords, stride)| range(kind, at, dwords, stride)).collect(),
         io: StageIo::Cs(ComputeIo {
             rsrc2: 2 << 1,
             threads: [1, 1, 1],
@@ -551,4 +554,127 @@ fn a_buffer_picked_from_the_heap_is_not_read_through_a_list() {
     // The store's UAV is the table's: read as a list.
     assert!(listed.root_srvs.contains(&SLOT_TABLES), "{:?}", listed.root_srvs);
     assert!(!plain.root_srvs.contains(&SLOT_TABLES), "{:?}", plain.root_srvs);
+}
+
+/// List words on the card (`VICTORY_LIST_WORDS=1`, issue #148, before the form's first run
+/// since `pbe1-cnt`): a program reads six raw buffers and writes a raw UAV, each through an
+/// entry of the table at s0. The table names decoy views; the words name others. Without
+/// words the program reads and writes the decoys; with them, the views its words name, value
+/// by value (each word in its row and component of the words' constant buffer), in a root
+/// signature of a few dwords and in ones of 63 and 64, all a root signature may hold (what
+/// vkd3d-proton makes of root constants near its push constants' limit).
+#[test]
+fn list_words_name_the_views_a_program_reads_and_writes_on_the_card() {
+    use super::host::{Dispatch, Host, Root};
+    use super::shader::{LIST_CONSTS_REGISTER, USER_DATA_SPACE, list_words_dwords, with_list_words};
+    use windows::Win32::Graphics::Direct3D12::*;
+    // Entries read (raw buffers) and the SGPRs their descriptors are loaded in; the UAV is
+    // entry 2 (`TABLE`, s[20:23]).
+    const READ: [(u32, u32); 6] = [(0, 8), (1, 12), (3, 24), (4, 28), (5, 32), (6, 36)];
+    let mut words = TABLE.to_vec();
+    for &(entry, s) in &READ {
+        // s_load_dwordx4 s[s:s+3], s[2:3], 32 * entry
+        words.extend([0xF408_0001 | (s << 6), 0xFA00_0000 | (32 * entry)]);
+    }
+    for (j, &(_, s)) in READ.iter().enumerate() {
+        // buffer_load_dword v(5 + j), off, s[s:s+3], 0
+        words.extend([0xE030_0000, 0x8000_0000 | ((s / 4) << 16) | ((5 + j as u32) << 8)]);
+    }
+    for j in 0..READ.len() as u32 {
+        // buffer_store_dword v(5 + j), off, s[20:23], 0 offset:4j
+        words.extend([0xE070_0000 | (4 * j), 0x8005_0000 | ((5 + j) << 8)]);
+    }
+    words.push(0xBF81_0000); // s_endpgm
+    let mut used: Vec<(ResourceType, u32, u8, u32)> = READ.iter().map(|&(e, _)| (ResourceType::Srv, 8 * e, 4, 0)).collect();
+    used.push((ResourceType::Uav, 16, 4, 0));
+    let plain = build_used(&words, &used).expect("translates");
+    super::shader::list_words_failed();
+    let worded = with_list_words(true, || build_used(&words, &used)).expect("translates with list words");
+    assert!(!super::shader::list_words_failed(), "every entry is fixed");
+    assert!(plain.list_words.is_empty());
+    let mut entries = worded.list_words.clone();
+    entries.sort_unstable();
+    assert_eq!(entries, vec![(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (0, 6)]);
+    for s in [&plain, &worded] {
+        assert!(s.root_cbvs.is_empty() && s.root_srvs.is_empty() && s.root_uavs.is_empty());
+    }
+    // The view heap: the table's decoys at 0..=6 (its UAV at 2), the views the words name at
+    // 7..=13 (the UAV last), then plain buffers, so that a wrong small index still reads a view.
+    let decoy: Vec<[u32; 4]> = (0..7).map(|e| [0xD0 + e; 4]).collect();
+    let named: Vec<[u32; 4]> = (0..7).map(|e| [0x70 + e; 4]).collect();
+    let spare = [0xEEu32; 4];
+    let mut views = Vec::new();
+    for e in 0..7usize {
+        views.push(if e == 2 { View::RawUav(8) } else { View::Buffer { data: &decoy[e], stride: Stride::Raw } });
+    }
+    for &(e, _) in &READ {
+        views.push(View::Buffer { data: &named[e as usize], stride: Stride::Raw });
+    }
+    views.push(View::RawUav(8));
+    views.extend(std::iter::repeat_n(View::Buffer { data: &spare, stride: Stride::Raw }, 50));
+    // The heap slot each entry's word names.
+    let slot = |entry: u32| match entry {
+        2 => 13,
+        e => 7 + READ.iter().position(|r| r.0 == e).expect("an entry read") as u32,
+    };
+    let constants = |register, space, n| D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: register, RegisterSpace: space, Num32BitValues: n },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let none = vec![0u32; 8];
+    let read_decoys: Vec<u32> = READ.iter().map(|&(e, _)| 0xD0 + e).chain([0, 0]).collect();
+    let read_named: Vec<u32> = READ.iter().map(|&(e, _)| 0x70 + e).chain([0, 0]).collect();
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let host = match Host::new(warp) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                continue;
+            }
+        };
+        let samplers: [D3D12_SAMPLER_DESC; 0] = [];
+        // The table at heap index 0: dword 0.
+        let user = |s: &HostShader| Root::Constants(vec![0; s.user_data_dwords().max(1) as usize]);
+        // Without words: the table's views.
+        let root = host
+            .root_signature_for(&[(&plain, D3D12_SHADER_VISIBILITY_ALL)])
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let pso = host.compute_pipeline_with(&root, &plain.dxil).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let d = Dispatch { roots: vec![(0, user(&plain))], views: &views, samplers: &samplers, groups: [1, 1, 1] };
+        let uavs = host.dispatch(&root, &pso, &d).unwrap_or_else(|e| panic!("{label}: dispatch: {e}"));
+        assert_eq!(uavs, vec![read_decoys.clone(), none.clone()], "{label}: without words");
+        // With words, the user data's dwords, then (to fill the signature) zeros at a register
+        // nothing reads, then the words.
+        let n = list_words_dwords(worded.list_words.len());
+        let mut list: Vec<u32> = worded.list_words.iter().map(|&(_, e)| slot(e)).collect();
+        list.resize(n as usize, 0);
+        let user_dwords = worded.user_data_dwords().max(1);
+        for total in [None, Some(63u32), Some(64)] {
+            let fill = total.map_or(0, |t| t - user_dwords - n);
+            let mut extra = Vec::new();
+            if fill > 0 {
+                extra.push(constants(0, 999, fill));
+            }
+            extra.push(constants(LIST_CONSTS_REGISTER, USER_DATA_SPACE, n));
+            let cost = user_dwords + fill + n;
+            assert_eq!(total.unwrap_or(cost), cost);
+            let root = host
+                .root_signature_with(&[(&worded, D3D12_SHADER_VISIBILITY_ALL)], &extra)
+                .unwrap_or_else(|e| panic!("{label}, {cost} dwords: {e}"));
+            let pso = host.compute_pipeline_with(&root, &worded.dxil).unwrap_or_else(|e| panic!("{label}, {cost} dwords: {e}"));
+            let mut roots = vec![(0, user(&worded))];
+            if fill > 0 {
+                roots.push((1, Root::Constants(vec![0; fill as usize])));
+            }
+            roots.push((extra.len() as u32, Root::Constants(list.clone())));
+            let d = Dispatch { roots, views: &views, samplers: &samplers, groups: [1, 1, 1] };
+            let uavs = host.dispatch(&root, &pso, &d).unwrap_or_else(|e| panic!("{label}, {cost} dwords: dispatch: {e}"));
+            eprintln!("{label}: words {list:?}, {cost} dwords: {uavs:x?}");
+            assert_eq!(uavs, vec![none.clone(), read_named.clone()], "{label}, {cost} dwords: with words {list:?}");
+        }
+    }
 }
