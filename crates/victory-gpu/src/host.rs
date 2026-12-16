@@ -1510,6 +1510,7 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         tracing::info!("host D3D12 device ready");
+        crate::draw::quad_mask::say_once();
         Ok(Host {
             device,
             queue,

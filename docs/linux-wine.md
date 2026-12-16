@@ -6012,7 +6012,9 @@ the 9 runs below): run qa1-cnt (system RADV, `VICTORY_QUAD_MASK_COUNT=1`, unfilm
 translated, 126 variant pipelines made (2 given a pixel stage), 0 refused; of the masked draws, summed by frame over the
 run, 99.3 % drawn with the variant and 0.7 % whole while variants were being made, none partial or skipped; 167 masked
 draws a frame at the pool. Eye films `film-qe1-off.mkv` (`=0`) and `film-qe1-on.mkv` (default), patched RADV, for the
-maintainer's eye; each log says `honoured false` or `honoured true`.
+maintainer's eye; each log says `honoured false` or `honoured true`. The maintainer's eye accepted the default's picture
+on `film-qe1-on.mkv` against `film-qe1-off.mkv` (2026-12-16). Every build says once at the host's start whether the
+mask is honoured (`quad sample mask: honoured` or `not honoured`), the line that tells an arm of this switch.
 
 Series qb by turns (patched RADV, 165 s, filmed for the scene cuts, orders balanced: on/off, off/on, on/off; the
 "off" arms made no variant, the "on" arms 82 to 85: MEASURED, `agents/qm/run-series.out`):
@@ -6025,6 +6027,6 @@ Series qb by turns (patched RADV, 165 s, filmed for the scene cuts, orders balan
 
 No fps lost; the differences are within the runs' spread.
 
-Not checked: the picture by an eye other than the films' (the maintainer's to judge); a scene in town; the variants on
+Not checked: a scene in town; the variants on
 the system RADV over more than one run; the pipeline count on the picture while variants are made at a first launch
 on the new version.

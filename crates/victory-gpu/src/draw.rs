@@ -5671,6 +5671,20 @@ pub(crate) mod quad_mask {
         crate::toggled!("VICTORY_QUAD_MASK")
     }
 
+    /// Says once, in every build, whether the mask is honoured (at the host's
+    /// start): what tells an arm of a measurement of `VICTORY_QUAD_MASK` in
+    /// its log. (Under `VICTORY_AB` the value said is the one at the start.)
+    pub(crate) fn say_once() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            if honoured() {
+                tracing::info!("quad sample mask: honoured (VICTORY_QUAD_MASK on; =0 draws every draw whole)");
+            } else {
+                tracing::info!("quad sample mask: not honoured (VICTORY_QUAD_MASK=0): every draw drawn whole");
+            }
+        });
+    }
+
     /// Whether the line is asked for (`VICTORY_QUAD_MASK_COUNT=1`).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn on() -> bool {
