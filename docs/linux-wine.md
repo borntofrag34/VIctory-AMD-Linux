@@ -5432,3 +5432,17 @@ Counters, in the TLAS log line (`hwrt: built native DXR TLAS`): `instances_out_o
 Boat save, ray tracing on, 165 s (run rr0-count, about 10,200 frames): 0 out of bound, 226,876 flat instances masked
 (most at the pool, about 75 a frame there), 0 flag bytes cut, 0 vertices made NaN, 13,946 BLAS and 5 TLAS kept by the
 list that replaced them (about 1.4 a frame), 0 views made again. No card line.
+
+Series rr (3 rounds by turns, filmed, ray tracing on; off = the three switches at `0`):
+- pool 40.3 -> 41.7 fps, p90 low 28.8 -> 29.4 (pairs 42.9/43.3, 37.3/41.3, 40.6/40.5);
+- café 63.4 -> 63.2, p90 low 53.8 -> 53.7; interview 88.3 -> 88.3;
+- slowest 8 s 39.4 -> 40.1 fps, p90 low 28.8 -> 29.1;
+- counters on the "on" side alike in every round: 220,000 to 230,000 flat instances masked, 8,400 to 10,700 BLAS
+  and 5 TLAS kept, 0 out of bound, 0 flag bytes cut, 0 vertices made NaN, 0 views made again; host structures
+  alive at the end 2,247 MB (off) and 2,291 MB (on) on average, the process at most 22.1 to 22.2 GB either way;
+- no card line. Films compared side by side at the same moments, the pool (water, reflections, shadows) and the
+  shore: nothing missing on the "on" side. The flat instances masked are most likely objects the title hides by
+  scaling them to nothing.
+
+On by the rule for changes that act and cost nothing. Not measured: a drive in town, where many more BLAS are built
+again.
