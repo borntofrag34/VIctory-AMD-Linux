@@ -12559,8 +12559,8 @@ impl Meter {
                         crate::resource::PLANES[1].load(Ordering::Relaxed),
                         crate::resource::PLANES[2].load(Ordering::Relaxed),
                         PLANES_NOW.load(Ordering::Relaxed),
-                        crate::descriptor::host::VIEW_MARGINS[0].load(Ordering::Relaxed),
-                        crate::descriptor::host::VIEW_MARGINS[1].load(Ordering::Relaxed)
+                        crate::descriptor::host::view_margins()[0],
+                        crate::descriptor::host::view_margins()[1]
                     ),
                     making = crate::pipeline::making(),
                     placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),

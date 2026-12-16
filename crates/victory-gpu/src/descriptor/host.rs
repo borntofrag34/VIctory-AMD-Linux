@@ -4232,7 +4232,13 @@ impl HostHeap {
                         list_views_keep() && frame.saturating_sub(views.cleared_frame) < 40 && views.buf_gen != buf_gen,
                     );
                     views.index.clear();
+                    #[cfg(feature = "diagnostics")]
+                    let (dropping, started) = (views.entries.len() as u64, crate::copystat::atoms_on().then(crate::copystat::tsc));
                     views.entries.clear();
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(started) = started {
+                        crate::copystat::atom(crate::copystat::atoms::RELEASE, dropping, crate::copystat::tsc().wrapping_sub(started));
+                    }
                     views.fast.fill((0, u32::MAX));
                     views.cleared_frame = frame;
                     views.buf_gen = buf_gen;
@@ -5869,8 +5875,96 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
 
 /// Raw twins ([`raw_twins`]) made since the last frame line, and those of them that
 /// do not begin on 16 bytes, as a raw view must ([`move_raw`]), and those of
-/// these that could not be moved there (null).
-pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// these that could not be moved there (null); counted here with
+/// `VICTORY_THREAD_VIEW_COUNTS=0` ([`view_counts`]), read by [`twins_taken`].
+static TWINS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether the counters of buffer view makings that only log lines read
+/// ([`TWINS`], [`VIEW_MARGINS`]) are counted in the counting thread's own
+/// cache line ([`view_counts`]) and summed by the readers (on by default;
+/// `VICTORY_THREAD_VIEW_COUNTS=0`: in the atomics all threads share, as
+/// before). The lines say the same numbers both ways. Issue #148: ~24,000
+/// twins and ~17,500 margins counted a frame at the pool by the recording
+/// threads; an add on the shared line took ~200 cycles (a fifth of them 400
+/// to 1,600, the line on another core), one on a thread's own line ~13.
+fn thread_view_counts() -> bool {
+    crate::toggled!("VICTORY_THREAD_VIEW_COUNTS")
+}
+
+/// Counters of [`thread_view_counts`]: banks of a cache line pair each, a
+/// thread taking one in turn at its first count (past [`view_counts::BANKS`]
+/// threads, two share one: their adds stay whole).
+mod view_counts {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    pub(super) const BANKS: usize = 64;
+    /// (128 bytes: the line and the one the core fetches with it.)
+    #[repr(align(128))]
+    struct Bank<const N: usize>([AtomicU64; N]);
+    /// `N` counters, a bank of them to a thread.
+    pub(super) struct Counts<const N: usize>([Bank<N>; BANKS]);
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static MINE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+
+    impl<const N: usize> Counts<N> {
+        pub(super) const fn new() -> Self {
+            Self([const { Bank([const { AtomicU64::new(0) }; N]) }; BANKS])
+        }
+
+        /// Counts one at `i` in this thread's bank.
+        pub(super) fn add(&self, i: usize) {
+            let bank = MINE.with(|mine| {
+                if mine.get() == usize::MAX {
+                    mine.set(NEXT.fetch_add(1, Relaxed) % BANKS);
+                }
+                mine.get()
+            });
+            self.0[bank].0[i].fetch_add(1, Relaxed);
+        }
+
+        /// Diagnostics: the threads that took a bank so far (past [`BANKS`],
+        /// two threads share one).
+        #[cfg(feature = "diagnostics")]
+        pub(super) fn taken() -> usize {
+            NEXT.load(Relaxed)
+        }
+
+        /// The sum of the banks at `i`; taken (left at 0) when `take`.
+        pub(super) fn sum(&self, i: usize, take: bool) -> u64 {
+            self.0.iter().map(|b| if take { b.0[i].swap(0, Relaxed) } else { b.0[i].load(Relaxed) }).sum()
+        }
+    }
+}
+
+/// [`TWINS`] and [`VIEW_MARGINS`] counted on the counting thread's line.
+static THREAD_TWINS: view_counts::Counts<4> = view_counts::Counts::new();
+static THREAD_MARGINS: view_counts::Counts<2> = view_counts::Counts::new();
+
+/// Diagnostics: the threads that took a bank of [`view_counts`] so far.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn view_count_banks_taken() -> usize {
+    view_counts::Counts::<4>::taken()
+}
+
+/// Counts one at [`TWINS`]`[i]` ([`thread_view_counts`]).
+fn count_twin(i: usize) {
+    if thread_view_counts() {
+        THREAD_TWINS.add(i);
+    } else {
+        TWINS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// [`TWINS`] since the last call, counted either way.
+pub(crate) fn twins_taken() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed) + THREAD_TWINS.sum(i, true))
+}
+
+/// [`VIEW_MARGINS`] since the start, counted either way.
+pub(crate) fn view_margins() -> [u64; 2] {
+    [0, 1].map(|i| VIEW_MARGINS[i].load(std::sync::atomic::Ordering::Relaxed) + THREAD_MARGINS.sum(i, false))
+}
 
 /// Whether raw twins of buffer views that do not begin on 16 bytes begin at
 /// the view's own dword (on by default; `VICTORY_TWIN_EXACT=0`: a null view,
@@ -5889,6 +5983,22 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 fn twin_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TWIN_EXACT").is_none_or(|v| v != "0"))
+}
+
+/// `$e`, timed as op `$op` of [`crate::copystat::atoms`] in diagnostics
+/// builds with `VICTORY_CALL_KINDS=1` (issue #148: the shared atomics of a
+/// buffer view's making); `$e` alone otherwise.
+#[cfg(feature = "diagnostics")]
+macro_rules! atom {
+    ($op:ident, $e:expr) => {
+        crate::copystat::timed(crate::copystat::atoms::$op, || $e)
+    };
+}
+#[cfg(not(feature = "diagnostics"))]
+macro_rules! atom {
+    ($op:ident, $e:expr) => {
+        $e
+    };
 }
 
 /// Whether the raw twin of a buffer view whose description is the view's own
@@ -5965,14 +6075,24 @@ fn typed_view_margin() -> bool {
 }
 
 /// Buffer views given [`TYPED_VIEW_MARGIN`] (widened), and those whose host
-/// copy had no room past their last element (left as the title made them).
-pub(crate) static VIEW_MARGINS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// copy had no room past their last element (left as the title made them);
+/// counted here with `VICTORY_THREAD_VIEW_COUNTS=0` ([`view_counts`]), read by
+/// [`view_margins`].
+static VIEW_MARGINS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Counts one at [`VIEW_MARGINS`]`[i]` ([`thread_view_counts`]).
+fn count_margin(i: usize) {
+    if thread_view_counts() {
+        THREAD_MARGINS.add(i);
+    } else {
+        VIEW_MARGINS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// `count` elements of `element` bytes from `first`, and up to
 /// [`TYPED_VIEW_MARGIN`] bytes more where the copy of `width` bytes has
 /// them. A view the host would refuse as it is keeps its count.
 fn with_margin(first: u64, count: u32, element: u64, width: u64) -> u32 {
-    use std::sync::atomic::Ordering::Relaxed;
     if element == 0 || count == 0 || !typed_view_margin() {
         return count;
     }
@@ -5981,11 +6101,11 @@ fn with_margin(first: u64, count: u32, element: u64, width: u64) -> u32 {
     let more = room.min(TYPED_VIEW_MARGIN / element);
     if more == 0 {
         if end <= width / element {
-            VIEW_MARGINS[1].fetch_add(1, Relaxed);
+            atom!(MARGINS_ADD, count_margin(1));
         }
         return count;
     }
-    VIEW_MARGINS[0].fetch_add(1, Relaxed);
+    atom!(MARGINS_ADD, count_margin(0));
     count.saturating_add(u32::try_from(more).unwrap_or(0))
 }
 
@@ -6026,8 +6146,7 @@ pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, 
 /// view (first dword, dwords, and the bytes past that dword it begins: a raw
 /// view begins on 16 bytes); of a buffer of `width` bytes.
 fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> Option<(u64, u32, u32)> {
-    use std::sync::atomic::Ordering::Relaxed;
-    TWINS[0].fetch_add(1, Relaxed);
+    atom!(TWINS_ADD, count_twin(0));
     let element = if raw {
         4
     } else if stride > 0 {
@@ -6043,7 +6162,7 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     }
     let dwords = u32::try_from((end - from) / 4).ok()?;
     if from != start {
-        TWINS[1].fetch_add(1, Relaxed);
+        atom!(TWINS_ADD, count_twin(1));
     }
     Some((from / 4, dwords, (start - from) as u32))
 }
@@ -6055,18 +6174,32 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    #[cfg(feature = "diagnostics")]
+    let started = crate::copystat::atoms_on().then(|| {
+        crate::shadow::view_find(true);
+        crate::copystat::tsc()
+    });
+    let found = crate::shadow::find(address, len);
+    #[cfg(feature = "diagnostics")]
+    if let Some(started) = started {
+        views_diag::found_time(started);
+    }
+    let mut shadow = found?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(atom!(ARC_CLONE, shadow.clone()), start, u64::from(own.NumElements) * unit, kind);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
-        (shadow, offset) = (home, 0);
+        let before = std::mem::replace(&mut shadow, home);
+        atom!(ARC_DROP, drop(before));
+        offset = 0;
         own.FirstElement = 0;
+    } else {
+        atom!(ARC_DROP, drop(home));
     }
     // A structured view as a raw view of the same bytes (see `raw_window`).
     // SAFETY: a buffer view's union member.
@@ -6153,13 +6286,13 @@ fn buffer_srv(
             if by > 0 && twin_exact() {
                 // The raw twin from the view's own first dword (on 4 bytes, not
                 // 16), not a null view ([`twin_exact`]).
-                TWINS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                count_twin(3);
                 desc.Anonymous.Buffer.FirstElement = first + u64::from(by / 4);
                 desc.Anonymous.Buffer.NumElements = count - by / 4;
                 // SAFETY: a live buffer and a slot of our heap.
                 unsafe { host.device.CreateShaderResourceView(&shadow.buffer, Some(&desc), twin) };
             } else if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                count_twin(2);
                 null_buffer_view(twin);
             }
         } else {
@@ -6168,7 +6301,9 @@ fn buffer_srv(
     }
     #[cfg(feature = "diagnostics")]
     views_diag::device_time(device_clock);
-    Some(Some(shadow.buffer.clone()))
+    let kept = atom!(ADDREF, shadow.buffer.clone());
+    atom!(ARC_DROP, drop(shadow));
+    Some(Some(kept))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -6183,7 +6318,17 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    #[cfg(feature = "diagnostics")]
+    let started = crate::copystat::atoms_on().then(|| {
+        crate::shadow::view_find(true);
+        crate::copystat::tsc()
+    });
+    let found = crate::shadow::find(address, len);
+    #[cfg(feature = "diagnostics")]
+    if let Some(started) = started {
+        views_diag::found_time(started);
+    }
+    let mut shadow = found?;
     let unit = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
@@ -6199,12 +6344,16 @@ fn buffer_uav(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(atom!(ARC_CLONE, shadow.clone()), start, u64::from(own.NumElements) * unit, kind);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
-        (shadow, address) = (home, start);
+        let before = std::mem::replace(&mut shadow, home);
+        atom!(ARC_DROP, drop(before));
+        address = start;
         own.FirstElement = 0;
+    } else {
+        atom!(ARC_DROP, drop(home));
     }
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
@@ -6298,13 +6447,13 @@ fn buffer_uav(
             if by > 0 && twin_exact() {
                 // The raw twin from the view's own first dword (on 4 bytes, not
                 // 16), not a null view ([`twin_exact`]).
-                TWINS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                count_twin(3);
                 desc.Anonymous.Buffer.FirstElement = first + u64::from(by / 4);
                 desc.Anonymous.Buffer.NumElements = count - by / 4;
                 // SAFETY: a live buffer and a slot of our heap.
                 unsafe { host.device.CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin) };
             } else if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                count_twin(2);
                 null_buffer_view(twin);
             }
         } else {
@@ -6313,7 +6462,9 @@ fn buffer_uav(
     }
     #[cfg(feature = "diagnostics")]
     views_diag::device_time(device_clock);
-    Some(Some(shadow.buffer.clone()))
+    let kept = atom!(ADDREF, shadow.buffer.clone());
+    atom!(ARC_DROP, drop(shadow));
+    Some(Some(kept))
 }
 
 /// Whether the host can make a shader (or unordered access) view of
@@ -8467,6 +8618,33 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         bytes
     }
 
+    /// Counters counted on each thread's own line sum to what one shared
+    /// atomic counts ([`thread_view_counts`]): the log lines say the same
+    /// numbers both ways.
+    #[test]
+    fn thread_counts_sum_to_the_shared_count() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static OWN: view_counts::Counts<2> = view_counts::Counts::new();
+        static SHARED: AtomicU64 = AtomicU64::new(0);
+        let threads = view_counts::BANKS + 6;
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                s.spawn(move || {
+                    for _ in 0..1000 + t {
+                        OWN.add(1);
+                        SHARED.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+        });
+        let shared = SHARED.load(Relaxed);
+        assert_eq!(shared, (0..threads as u64).map(|t| 1000 + t).sum::<u64>());
+        assert_eq!(OWN.sum(0, false), 0);
+        assert_eq!(OWN.sum(1, false), shared, "read");
+        assert_eq!(OWN.sum(1, true), shared, "taken");
+        assert_eq!(OWN.sum(1, false), 0, "left at 0");
+    }
+
     /// What a slot is made as is made beside the heap and copied in whole: the
     /// slot's descriptor is the one the view has, and each thread makes its
     /// own.
@@ -9934,6 +10112,28 @@ mod views_diag {
 
     pub(super) fn device_ns() -> u64 {
         DEVICE_NS.with(std::cell::Cell::get)
+    }
+
+    thread_local! {
+        /// An atomic of this thread's alone, for the uncontended reference.
+        static OWN: std::sync::atomic::AtomicU64 = const { std::sync::atomic::AtomicU64::new(0) };
+    }
+
+    /// A buffer view making's `shadow::find`, begun at TSC `started`, by the
+    /// way it answered; then, once a making, the references: the timer alone
+    /// and an atomic add of this thread's own ([`crate::copystat::atoms`]).
+    pub(super) fn found_time(started: u64) {
+        use crate::copystat::{atom, atoms as a, tsc};
+        let cycles = tsc().wrapping_sub(started);
+        crate::shadow::view_find_ended();
+        atom(if crate::shadow::last_find_quick() { a::FIND_QUICK } else { a::FIND_MAP }, 1, cycles);
+        let t = tsc();
+        atom(a::EMPTY, 1, tsc().wrapping_sub(t));
+        OWN.with(|own| {
+            let t = tsc();
+            std::hint::black_box(own.fetch_add(1, Relaxed));
+            atom(a::LOCAL_ADD, 1, tsc().wrapping_sub(t));
+        });
     }
 
     /// The device's makings of a buffer view began at `at` (timed) and end now.

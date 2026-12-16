@@ -5423,6 +5423,13 @@ Series pvs and pvt (6 rounds by turns, filmed, `VICTORY_TWIN_COPY=0` against on)
 - Interview: 88.8 -> 88.2 fps; 0.5 fps or more lower in 4 pairs of 6.
 - Films alike at the café, the interview, the pool and the boat; no card line.
 
+Series pvr (3 rounds, order reversed: on first, `VICTORY_TWIN_COPY=0` second), 2026-12-16:
+- Pool: 43.1 fps on, 43.1 off; p90 low 32.3 on, 32.2 off.
+- Café: 63.0 on, 63.1 off. Interview: 88.6 on, 88.5 off.
+
+So the pool's gain in pvs and pvt came from the order: `=0` always ran first, and the first run of a pair often ran
+low at the pool. The twin copy removes thread time and shows no fps either way.
+
 Wine test `twins_of_raw_views_are_copied_from_the_view`: the copied twin has the bytes of a twin made, and a typed or
 off-16 structured view keeps its creation. It fails with `VICTORY_TWIN_COPY=0`.
 
@@ -5522,72 +5529,30 @@ No fps lost, no card line, the films alike at the same moments of the café, the
 held by the card, so the thread time removed (about 1 ms a frame there) does not show as fps; on by the rule. In town
 the queue reaches 7,700 slots on average and 31,000 at most: not driven yet.
 
-### Immediate sampler handles made once in the entry block (`VICTORY_SAMPLER_ONCE`, on; issue #68, 2026-12-16)
+### Log counters of buffer view makings on each thread's line (`VICTORY_THREAD_VIEW_COUNTS`, on; issue #148, 2026-12-16)
 
-A sampler the console gives as an immediate constant (four words in the program, not a heap entry) is bound as
-`s<n>` in its own space. `Shader::sampler_handle` (`emit/shader.rs`) used to make its handle anew at every sample,
-in the sample's block: one `createHandleFromBinding` and one `annotateHandle` each time. With
-`VICTORY_SAMPLER_ONCE` (on; `0`: as before, and in the shader cache's key) the handle is made once in the entry
-block for each (slot, comparison) and reused by every sample of the program, as the root views' handles already
-are. Port of tyr0nsur/Darner d776246a (Jesper-Andersson), itself Paliton's PR #438 on the NVIDIA line, with its
-unit test (`sampler_tests`). `TRANSLATOR_VERSION` 0x4c00_0026.
+Two counters are read only by log lines: the raw twins made (`TWINS`, the frame line) and the buffer views given a
+margin (`VIEW_MARGINS`, the heap line). Every recording thread added to the same atomics, about 24,000 and 17,500
+times a frame at the pool. Counting run pva1 (`VICTORY_CALL_KINDS=1`, each add timed by TSC) found one add on these
+shared lines took about 200 cycles, a fifth of them 400 to 1,600 while the line came from another core. One add on a
+line of the thread's own took 13.
 
-Whole archive (`VICTORY_HWRT=1`, counted on 0x4c00_0016 over the base's cache): 7,867 of 25,694 translations
-change, the 195 refusals stay the same, no new one.
+With the switch on, each thread adds in a bank of its own, 128 bytes with 64 banks taken in turn, and the readers sum
+the banks and the shared atomics. The lines say the same numbers both ways. `VICTORY_THREAD_VIEW_COUNTS=0` adds to
+the shared atomics, as before. In counting run pva2, the adds took 167 and 102 cycles where pva1 took 265 and 229,
+timer included: about 1 ms a frame less on all threads at the pool. Wine test `thread_counts_sum_to_the_shared_count`
+checks that 70 threads' adds sum to what one atomic counts.
 
-Series sa (3 rounds by turns at the boat save, filmed, ray tracing on, after a `--warm` of each side). **The
-labels are reversed**: `saN-off` is the switch on, played first in each pair (the first run of a pair started
-cold while other series shared the card), `saN-on` is `VICTORY_SAMPLER_ONCE=0`. From `=0` to on, means of the
-three rounds:
-- pool 43.2 -> 43.2 fps, p90 low 32.3 -> 32.7;
-- café 63.3 -> 63.6 fps, interview 88.8 -> 88.8;
-- slowest 8 s 41.9 -> 42.2 fps.
+Series pvu (3 rounds by turns, filmed, ray tracing on, on first and `=0` second):
 
-Films alike at the same instants (café, interview, pool; sa3 pair frame for frame), no card line. RADV's compiler most likely merged the repeated handles already, so the card runs about the same
-code either way; on by the rule for a change that may help elsewhere and costs nothing here.
+| pair | pool on / off | pool p90 low on / off | café on / off | interview on / off |
+|---|---|---|---|---|
+| 1 | 42.5 / 43.6 | 32.0 / 32.3 | 63.1 / 63.1 | 88.4 / 88.8 |
+| 2 | 43.2 / 43.5 | 32.5 / 32.0 | 62.8 / 63.0 | 88.5 / 88.7 |
+| 3 | 42.4 / 43.2 | 30.8 / 32.0 | 63.3 / 62.7 | 88.1 / 88.4 |
 
-#### The hair's colour tables read when their copy is recorded (`VICTORY_HAIR_TABLES`, on)
-
-Issue #66, after iceboerg00/larp-amd PR #1322 (its three commits: a847980d7, 1b679c163, 0785aff8d), itself after
-larpcity/larp #3450. The title keeps the colours of the hair on screen in two small textures, a row for each, and
-copies both whole from a buffer every frame. A copy out of title memory into a texture goes through an upload buffer
-filled at the list's submission (`copy_texture_region`, `HostList::defer_fill_buffer`). By then the title can have
-the next frame's rows in that buffer, and a hair whose entry still named its old row took another's colour for a
-frame: hair, wigs and beards, most at a 30 fps cap (larp's #3450 and #4295).
-
-The hair resolve (`CS_ResolveToGBufferTiled_0` to `_7`, eight programs known by their hash) names the two textures in
-its first descriptor table, at bytes 31*32 and 32*32. Each of its dispatches, direct or indirect, notes them
-(`crate::hairtables`). A buffer-to-texture copy into either is then read when it is recorded (`HostList::fill_now`);
-with written-down lists (`VICTORY_THIN=1`) that is when our thread translates the call, still ahead of the
-submission. Every other copy is as before. Two differences from larp:
-- a copy whose list already holds a step that writes any of its source (a buffer copy, a copy at its place, shader
-  writes, or title memory copied on the CPU) is left to the submission, as before, and counted apart;
-- larp forgets a released texture at the resource's drop. Here each noted table keeps the serial of its host copy,
-  and a copy counts as one into a table only if its destination still has that host copy. A texture made later at
-  the same address is copied as any other.
-
-`VICTORY_HAIR_TABLES=0` reads them at the submission as before (A/B-able with `VICTORY_AB` in diagnostics builds).
-The log says when the first resolve names the tables, then at each power of two how many copies were read when
-recorded and how many were left to the submission. No shader change, no new setting in the cache key.
-
-Counted (boat save, ray tracing on): about 2 copies into the tables a frame, all read when recorded (16,384 by
-165 s; none left to the submission), and 8 resolves a frame noting them.
-
-Eye runs, the interview at a 30 fps cap (`VICTORY_FRAME_INTERVAL_MS=33.333`), filmed, one setting per run: ht0,
-ht0b and ht0d, each on and `=0`. Read frame by frame (one-frame colour flashes counted by `hair-flash.py`, then the
-worst looked at): 34 candidates on and 37 with `=0`, at the same cuts and motions, and no hair colour that jumps on
-either side; the one-frame flicker of larp's #3450 did not show here. One fault did: in ht0 with `=0` the social
-worker's face is white in every shot of the interview, the whole scene through; on in ht0, and in the five other
-runs (ht0b and ht0d with `=0`, the three on), her skin is right, as in the six runs of the series. Seen once in six
-runs with `=0` and never on: not enough to say the switch fixes it, worth watching.
-
-Series ht (3 rounds by turns, filmed, ray tracing on), played in reverse because the series of other branches shared
-the card and the first run of each pair started cold: `htN-off` is the switch on, played first, `htN-on` is
-`VICTORY_HAIR_TABLES=0`. From `=0` to on, means of the three rounds:
-- pool 41.6 -> 40.5 fps, p90 low 30.4 -> 28.4 (by round 40.2 -> 42.5, 42.2 -> 36.9, 42.5 -> 42.2: the median is
-  42.2 on both sides, and the 36.9 is ht2-off, the first and cold run of its pair);
-- café 63.9 -> 63.9 fps, p90 low 54.6 -> 54.8; interview 88.7 -> 88.9 fps, p90 low 80.2 -> 80.5;
-- slowest 8 s 39.5 -> 39.4 fps.
-
-No card line in these runs. Two small reads a frame cost nothing measurable; on by the rule for a change
-that acts (the counter moves) and costs nothing here.
+- Café and interview are within 0.4 fps in every pair.
+- The pool is 0.7 fps lower on average with the switch on (lower in all three pairs; slowest 8 s 0.2 to 0.6 lower).
+  The order does not account for it: in pvr, in the same order, the two slots came out equal, and here both slots
+  mostly ran just after another series' run. The cause is not known, on three pairs.
+- No card line.
