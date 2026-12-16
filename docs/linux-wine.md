@@ -5923,3 +5923,39 @@ now asks the rule of the translated program itself.)
 **Default.** `scripts/play-1080p.sh` sets `VICTORY_UNCLAMPED=1` again: what issue #111 measured
 for it (car park 53.3 -> 55.0 fps, run 944) comes back with the sand drawn. Not measured again
 today; the first launch translates the title's programs again.
+
+### The wait for new card memory's mapping off by default (`VICTORY_WAIT_RESIDENT`, off; `=1`: on as before; issue #148, 2026-12-16)
+
+New memory was made not resident, made resident and waited for until the card had mapped it, before anything could
+name it: the safety after the device losses of 2026-11-25 (a slot of the descriptor heaps showing a texture in a block
+made that tenth of a second, read by a list already on the card). It is now off by default at the maintainer's word;
+`VICTORY_WAIT_RESIDENT=1` brings it back.
+
+What it cost (MEASURED): on the boat save with the system RADV (`VICTORY_RADV_KEEP_CHUNKS=0`) 8.0 to 8.4 s of waiting a
+165 s run, 1.3 to 1.4 s of it at the pool; in runs with `VICTORY_CARD_MARKS=1`, 9 to 21 s, and one run (cz5-us) whose
+pool fell to 14 fps behind single waits of up to a second. Who waits at the pool (`VICTORY_MAP_WHO`, wr3-who, 2,632
+waits, 2.17 s): copies of title memory (`shadow.rs` exact views 775 ms, windows 559, buffer copies 445, their card
+sides 221) and hash buffers (83; at the cafe they lead, 1.3 of 3.2 s).
+
+Series `wn` (boat save, ray tracing on, 165 s, unfilmed, orders balanced, main checkout diag aa547ca51a; MEASURED,
+`agents/wr/series-wn.sh`): ten runs, five with the wait off, no card fault, no amdgpu line.
+
+| driver | scene | wait on | wait off |
+| --- | --- | --- | --- |
+| system RADV, 3 pairs | pool 147-157 s | 49.5 fps (p90 low 34.7) | 50.6 (35.1), higher in every pair |
+| system RADV, 3 pairs | cafe 37-66 s | 67.3 (57.8) | 67.4 (58.1) |
+| patched RADV, 2 pairs | pool | 50.9 (35.5) | 47.9 (34.2); without the cold first run wn4-nores 51.3 |
+| patched RADV, 2 pairs | cafe | 67.9 (58.2) | 68.2 (59.1) |
+
+The wait runs on our copy and list threads, off the frame's critical path, so taking it out frees little.
+
+**The hazard is still in the code** (READ IN CODE, `descriptor/host.rs` `view_home` and `show_new_later`): copies of
+title memory can be shown through descriptor slots that lists already on the card read by index, and only texture
+slots are held back until their block is mapped. A lost device with the wait off is to be retried with `=1` first.
+
+Tried and parked: buffers placed in 64 MiB heaps made and mapped ahead by a thread of ours (branch `wait-ahead`,
+`VICTORY_MAP_AHEAD`): the waits went, but the cafe fell 67.4 -> 47.5 fps with the card 97-99 % busy (one run, cause
+not found). larp makes these copies committed with no residency call and no wait (`larp-gpu` `host.rs`
+`shared_buffer`; `made.rs`: under vkd3d-proton they are pieces of larger Vulkan allocations).
+
+Not checked: the town, films of the picture with the wait off, more pairs on the patched driver.

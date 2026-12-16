@@ -238,7 +238,8 @@ fn plane_now() -> bool {
 static PLANES_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether new memory is made resident, and waited for, before anything can
-/// name it (on by default; `VICTORY_WAIT_RESIDENT=0`: as before). A heap or
+/// name it (off by default since issue #148's series `wn` of 2026-12-16;
+/// `VICTORY_WAIT_RESIDENT=1`: on, as before). A heap or
 /// resource of the default kind is resident once it is made, but its
 /// mapping into the card's address space is work of the system's that runs
 /// later: only lists sent after it wait for it. Lists sent before run on,
@@ -246,6 +247,13 @@ static PLANES_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// in a new block is a page fault for them until the block is mapped. The
 /// device losses of the night of 2026-11-25 were that (run n08: the fault
 /// lay in a texture made in the same tenth of a second, in a new block).
+///
+/// Off by default at the maintainer's word: on the boat save (series `wn`,
+/// ten runs, five without the wait, no card fault) the pool went 49.5 ->
+/// 50.6 fps on the system driver (p90 low 34.7 -> 35.1) and the cafe did
+/// not move. The hazard above is still in the code (copies of title memory
+/// shown through descriptor slots that lists already on the card read by
+/// index): a lost device with the wait off is to be retried with `=1`.
 fn wait_resident() -> bool {
     #[cfg(feature = "diagnostics")]
     {
@@ -255,7 +263,7 @@ fn wait_resident() -> bool {
         }
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_some_and(|v| v == "1"))
 }
 
 /// The flag memory is made with that [`resident`] waits for.
@@ -454,7 +462,7 @@ fn mapped_with(device: &ID3D12Device, batch: bool) -> windows::core::Result<()> 
         // (A batched call's time is the send alone: its wait is counted by
         // `mapped_barrier`.)
         tracing::info!(
-            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not; VICTORY_MAPPED_BATCH=0: every call waits), since the start: {n} times ({} only sent, waited for at the next barrier), {:.1} ms, the longest {:.1} ms",
+            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=1 only; VICTORY_MAPPED_BATCH=0: every call waits), since the start: {n} times ({} only sent, waited for at the next barrier), {:.1} ms, the longest {:.1} ms",
             MAPPED[3].load(Ordering::Relaxed),
             MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
             MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
@@ -575,7 +583,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     if n >= 1000 * (SAID.load(Ordering::Relaxed) + 1) {
         SAID.store(n / 1000, Ordering::Relaxed);
         tracing::info!(
-            "new memory waited for (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
+            "new memory waited for (VICTORY_WAIT_RESIDENT=1 only), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
             RESIDENT[1].load(Ordering::Relaxed) as f64 / 1000.0,
             RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0
         );
