@@ -167,6 +167,11 @@ fn build() -> [u8; 32] {
         if !victory_shader::emit::norm_split() {
             bytes.extend_from_slice(b"VICTORY_NORM_SPLIT=0\0");
         }
+        // Immediate sampler handles made once in the entry block (`VICTORY_SAMPLER_ONCE`, on):
+        // only when off, so the default's translations keep their key.
+        if !victory_shader::emit::sampler_once() {
+            bytes.extend_from_slice(b"VICTORY_SAMPLER_ONCE=0\0");
+        }
         // The same for a pixel program's kill as a discard (`VICTORY_KILL_CONTINUE=1`): unset
         // and `=0` are one set of translations.
         if victory_shader::emit::kill_continue() {

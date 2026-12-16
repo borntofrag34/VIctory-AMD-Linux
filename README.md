@@ -212,7 +212,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   the rain height map's range taken with its view (39f14dad, from CNF-Larp / larp), the title's
   record sets kept from passing their 16-bit capacity (e41113d2, Lucid, from Gimzzy-Larp), the
   title's limit on the camera's turn between frames taken out, for fast-turn motion vectors
-  (8d7b3f74, trustno1-coder; `VICTORY_TURN_LIMIT`, issue #121).
+  (8d7b3f74, trustno1-coder; `VICTORY_TURN_LIMIT`, issue #121), immediate sampler handles made once
+  in the entry block (d776246a, Jesper-Andersson, from Paliton's PR #438; `VICTORY_SAMPLER_ONCE`,
+  issue #68).
 - **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**: keyboard-and-mouse
   play (the mouse hook, key caps in the prompts, vehicle keys), the story-mode cheats and the
   free camera, the title's hidden settings tabs, the ray-tracing passes left out with ray
@@ -233,7 +235,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   ReTerryDavis/ReVIctory b1d65e8), the streaming thread's priority asked once and not at every
   mapping batch (86b74851, PR #1009, chefulano; `VICTORY_STREAM_PRIORITY_ONCE`), upload
   footprints aligned from the range's start and not from a rounded base (PR #1143, delacor;
-  `VICTORY_FOOTPRINT_RELATIVE`, issue #121). In the translator: a skip over a numeric scalar that is
+  `VICTORY_FOOTPRINT_RELATIVE`, issue #121), the queue of textures picked by index read from
+  an index by due frame and not by walking every queued slot (00e353f7, TreXito; its compact
+  entry from PR #1218, delacor and Tommie Hansen; `VICTORY_TEXQ_INDEX`, issue #148). In the translator: a skip over a numeric scalar that is
   read after its join taken wave-wide, as the console takes it, in programs without a group
   barrier (`scalar_execz_splits`, PR #1115, 6a629a7a, delacor, from larp #4114; issue #68). A slot's view of a ray-tracing
   top level made again when the structure moved between its reading and the slot's noting (PR #1239, part 1;
@@ -319,6 +323,11 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   3c5225dc3, #4550, cjt42554-crypto): a lifted ray query's t min brought to `+0` before the
   order of its two ends is tested, and that order read from the ends' bits
   (`VICTORY_HWRT_TMIN_CLAMP`, on; issue #166).
+
+  From iceboerg00/larp-amd PR #1322 (a847980d7, 1b679c163, 0785aff8d; after larpcity/larp #3450,
+  pedrovl97-netizen's patch, and Andrea Chiacchia's switch and release fix): `hairtables.rs`, the
+  hair resolve's two colour tables named at its dispatches and a copy into either read when it is
+  recorded, not at the submission (`VICTORY_HAIR_TABLES`, on; issue #66).
 - **[VictoryX-dev/Revive](https://github.com/VictoryX-dev/Revive)** (Szabolcs05): the port of
   larp-amd's exact mesh output counts ours follows, without larp-amd's report buffer (PR #138,
   70b5a4b).

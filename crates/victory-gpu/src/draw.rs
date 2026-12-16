@@ -2108,6 +2108,19 @@ impl State {
         crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
     }
 
+    /// Where `p` is the title's hair resolve, the tables of the hair's
+    /// colours it is about to read (`crate::hairtables`).
+    fn note_hair_tables(&self, p: &HostPipeline) {
+        if !p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
+            return;
+        }
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note(crate::hairtables::VIEWS_AT.map(|at| {
+                self.heap_of(first + at).and_then(|_| crate::descriptor::view(first + at))
+            }));
+        }
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
@@ -3759,6 +3772,7 @@ impl State {
         if clear_miss && !crate::ambient::miss_clear_on() {
             return;
         }
+        self.note_hair_tables(p);
         if !self.bind(list, p, true) {
             list.draw_counts.dropped();
             // A stage of the structure builder that cannot be bound is a
@@ -5666,6 +5680,9 @@ impl State {
                 p.compute, p.mesh, self.topology
             ));
             return false;
+        }
+        if kind == DISPATCH {
+            self.note_hair_tables(p);
         }
         part!(parts, EI_LOOKUP);
         let len = u64::from(stride) * u64::from(max.max(1));
