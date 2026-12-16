@@ -5423,6 +5423,13 @@ Series pvs and pvt (6 rounds by turns, filmed, `VICTORY_TWIN_COPY=0` against on)
 - Interview: 88.8 -> 88.2 fps; 0.5 fps or more lower in 4 pairs of 6.
 - Films alike at the café, the interview, the pool and the boat; no card line.
 
+Series pvr (3 rounds, order reversed: on first, `VICTORY_TWIN_COPY=0` second), 2026-12-16:
+- Pool: 43.1 fps on, 43.1 off; p90 low 32.3 on, 32.2 off.
+- Café: 63.0 on, 63.1 off. Interview: 88.6 on, 88.5 off.
+
+So the pool's gain in pvs and pvt came from the order: `=0` always ran first, and the first run of a pair often ran
+low at the pool. The twin copy removes thread time and shows no fps either way.
+
 Wine test `twins_of_raw_views_are_copied_from_the_view`: the copied twin has the bytes of a twin made, and a typed or
 off-16 structured view keeps its creation. It fails with `VICTORY_TWIN_COPY=0`.
 
@@ -5701,3 +5708,40 @@ the card and the first run of each pair started cold: `htN-off` is the switch on
 
 No card line in these runs. Two small reads a frame cost nothing measurable; on by the rule for a change
 that acts (the counter moves) and costs nothing here.
+
+### Log counters of buffer view makings on each thread's line (`VICTORY_THREAD_VIEW_COUNTS`, on; issue #148, 2026-12-16)
+
+Two counters are read only by log lines: the raw twins made (`TWINS`, the frame line) and the buffer views given a
+margin (`VIEW_MARGINS`, the heap line). Every recording thread added to the same atomics, about 24,000 and 17,500
+times a frame at the pool. Counting run pva1 (`VICTORY_CALL_KINDS=1`, each add timed by TSC) found one add on these
+shared lines took about 200 cycles, a fifth of them 400 to 1,600 while the line came from another core. One add on a
+line of the thread's own took 13.
+
+With the switch on, each thread adds in a bank of its own, 128 bytes with 64 banks taken in turn, and the readers sum
+the banks and the shared atomics. The lines say the same numbers both ways. `VICTORY_THREAD_VIEW_COUNTS=0` adds to
+the shared atomics, as before. In counting run pva2, the adds took 167 and 102 cycles where pva1 took 265 and 229,
+timer included: about 1 ms a frame less on all threads at the pool. Wine test `thread_counts_sum_to_the_shared_count`
+checks that 70 threads' adds sum to what one atomic counts.
+
+Nine pairs, filmed, ray tracing on: series pvu (3 rounds by turns, on first), pvm1 and pvn (`=0` first), then pvp
+(3 rounds, `=0` first, so that a cold first run would weigh against `=0`):
+
+| pair | pool on / `=0` | pool p90 low on / `=0` | note |
+|---|---|---|---|
+| pvu1 | 42.5 / 43.6 | 32.0 / 32.3 | |
+| pvu2 | 43.2 / 43.5 | 32.5 / 32.0 | |
+| pvu3 | 42.4 / 43.2 | 30.8 / 32.0 | |
+| pvm1 | 43.5 / 43.6 | 31.0 / 33.2 | |
+| pvn1 | 43.4 / 35.9 | 32.0 / 21.5 | `=0` cold: first run after 1 h 40 idle and the card's reset |
+| pvn2 | 38.4 / 42.3 | 25.6 / 31.2 | on ran after a 420 s gap |
+| pvp1 | 43.3 / 43.3 | 32.5 / 32.4 | |
+| pvp2 | 39.0 / 43.9 | 27.5 / 33.4 | on ran after a 131 s gap, another tree's build ended 20 s before; frames of 100 to 180 ms at 148-154 s, the median frame the same |
+| pvp3 | 43.1 / 42.5 | 30.9 / 29.6 | |
+
+- Pool over the nine pairs: median 43.1 on, 43.3 `=0`; mean 42.1 and 42.4; p90 low median 31.0 and 32.0, mean 30.5
+  and 30.8. On is lower in 6 pairs of 9, in 1 of 3 in pvp.
+- Café and interview move up to 1.1 fps either way between the two slots of a pair, with no side: on minus `=0`
+  averages +0.1 fps at the café and 0.0 at the interview over the nine pairs.
+- On by the rule set before pvp: the pool not 0.5 fps or more lower in the median of the nine pairs, and pvp not
+  lower in its three pairs. The two runs that lost 4 to 5 fps both had the switch on and both came after a long gap.
+- No card line.
