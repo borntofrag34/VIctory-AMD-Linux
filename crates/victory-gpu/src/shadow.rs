@@ -5981,7 +5981,23 @@ pub(crate) fn buffers_changed() -> u64 {
 const FOUND_MOST: usize = 1024;
 /// MRU safe-range entries a thread remembers (`VICTORY_FIND_RANGE`): covers
 /// active title buffers and loose windows without falling back to `BUFFERS` BTreeMap walks.
+/// [`found_ranges_most`] sets another number.
 const FOUND_RANGES_MOST: usize = 32;
+
+/// How many ranges a thread's [`FOUND_RANGES`] keeps (`VICTORY_FOUND_RANGES`,
+/// 1 to 1,024; [`FOUND_RANGES_MOST`] otherwise). Issue #148, count run pva3:
+/// of the ~3,600 asks a frame at the pool that missed a thread's 32 and went
+/// through the map, 128 would have kept ~1,070 (64: ~510).
+fn found_ranges_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_FOUND_RANGES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|n| (1..=1024).contains(n))
+            .unwrap_or(FOUND_RANGES_MOST)
+    })
+}
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
@@ -6068,6 +6084,23 @@ impl FoundRangesCache {
             self.keys.swap(pos, pos - 1);
             self.vals.swap(pos, pos - 1);
         }
+    }
+
+    /// Keeps `key` (moved up one if it is there, else first), at most `most`
+    /// ranges: the last is let go to make room.
+    fn put(&mut self, key: FoundRangeKey, val: FoundRangeVal, most: usize) {
+        if let Some(pos) = self.keys.iter().position(|r| r.start == key.start && r.limit == key.limit && r.end == key.end) {
+            self.keys[pos].changed_loose = key.changed_loose;
+            self.vals[pos] = val;
+            self.promote(pos);
+            return;
+        }
+        while self.keys.len() >= most.max(1) {
+            self.keys.pop();
+            self.vals.pop();
+        }
+        self.keys.insert(0, key);
+        self.vals.insert(0, val);
     }
 }
 
@@ -6202,19 +6235,11 @@ fn remember_range(start: u64, limit: u64, end: u64, changed: u64, is_loose: bool
     FOUND_RANGES.with(|f| {
         let mut f = f.borrow_mut();
         f.prune_stale(changed);
-        if let Some(pos) = f.keys.iter().position(|r| r.start == start && r.limit == limit && r.end == end) {
-            f.keys[pos].changed_loose = changed_loose;
-            f.vals[pos].in_place = in_place;
-            f.vals[pos].shadow = Arc::downgrade(shadow);
-            f.promote(pos);
-            return;
-        }
-        if f.keys.len() == FOUND_RANGES_MOST {
-            f.keys.pop();
-            f.vals.pop();
-        }
-        f.keys.insert(0, FoundRangeKey { start, limit, end, changed_loose });
-        f.vals.insert(0, FoundRangeVal { in_place, shadow: Arc::downgrade(shadow) });
+        f.put(
+            FoundRangeKey { start, limit, end, changed_loose },
+            FoundRangeVal { in_place, shadow: Arc::downgrade(shadow) },
+            found_ranges_most(),
+        );
     });
 }
 
@@ -7443,5 +7468,54 @@ mod card_owned_tests {
         assert!(!held_for_the_card(true, || false));
         // Nothing of it is the card's: goes as before, without asking.
         assert!(!held_for_the_card(false, || panic!("not asked")));
+    }
+}
+
+#[cfg(test)]
+mod found_ranges_tests {
+    use super::{FoundRangeKey, FoundRangeVal, FoundRangesCache};
+
+    fn fill(most: usize, n: u64) -> FoundRangesCache {
+        let mut cache = FoundRangesCache::new();
+        for i in 0..n {
+            let start = 0x1_0000_0000 + i * 0x1_0000;
+            cache.put(
+                FoundRangeKey { start, limit: start + 0x1_0000, end: start + 0x1_0000, changed_loose: 7 },
+                FoundRangeVal { in_place: None, shadow: std::sync::Weak::new() },
+                most,
+            );
+        }
+        cache
+    }
+
+    fn kept(cache: &FoundRangesCache, n: u64) -> Vec<bool> {
+        (0..n)
+            .map(|i| {
+                let start = 0x1_0000_0000 + i * 0x1_0000;
+                cache.find_pos(start + 16, start + 32, 16, 7).is_some()
+            })
+            .collect()
+    }
+
+    /// A thread's ranges keep as many as asked (`VICTORY_FOUND_RANGES`), the
+    /// newest, and a range asked again is kept rather than added twice.
+    #[test]
+    fn ranges_kept_as_many_as_asked() {
+        let wide = fill(128, 100);
+        assert_eq!(wide.keys.len(), 100);
+        assert!(kept(&wide, 100).iter().all(|&k| k), "128: all 100 kept");
+        let narrow = fill(32, 100);
+        assert_eq!(narrow.keys.len(), 32);
+        let k = kept(&narrow, 100);
+        assert!(k[..68].iter().all(|&k| !k) && k[68..].iter().all(|&k| k), "32: the newest 32 kept");
+        let mut again = fill(32, 32);
+        let start = 0x1_0000_0000 + 5 * 0x1_0000;
+        again.put(
+            FoundRangeKey { start, limit: start + 0x1_0000, end: start + 0x1_0000, changed_loose: 7 },
+            FoundRangeVal { in_place: None, shadow: std::sync::Weak::new() },
+            32,
+        );
+        assert_eq!(again.keys.len(), 32);
+        assert!(kept(&again, 32).iter().all(|&k| k), "asked again: kept, nothing let go");
     }
 }
