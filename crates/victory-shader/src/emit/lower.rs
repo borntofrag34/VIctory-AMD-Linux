@@ -1667,6 +1667,13 @@ thread_local! {
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether the host's shaders run on AMD RDNA hardware ([`set_host_rdna`]), whatever
+/// `VICTORY_RDNA_FLOAT` says ([`super::fast_fp`]).
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn host_is_rdna() -> bool {
+    HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The bits of [`super::rdna`] that count on this host.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
@@ -4881,6 +4888,14 @@ impl<'a> Lower<'a> {
     }
 
     /// `0 × anything = 0`, as in D3D9.
+    ///
+    /// `VICTORY_FAST_FP` (`super::fast_fp`) leaves these forms as they are. larp-amd PR #1386
+    /// also made the bare product the default on AMD cards (`0 × ∞` is then no number and
+    /// `-3 × 0` is `-0`), which saves the compare and the select on Windows. Under RADV the
+    /// guarded form below is one instruction already (`v_mul_dx9_zero_f32`, Mesa's `fmulz`:
+    /// 393 of them against 193 plain multiplies in the pool's scattering program), so a bare
+    /// product would save nothing and lose the `+0` of a zero factor (larp `236f4d10`): no
+    /// product is made bare that was not before.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         if host_rdna() & super::rdna::LEGACY != 0 {

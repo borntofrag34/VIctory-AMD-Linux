@@ -214,6 +214,45 @@ pub fn sampler_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Whether a translated program's f32 adds, subtracts and multiplies are written with LLVM's
+/// `fast` flags (`VICTORY_FAST_FP`; on, on a host whose shaders run on AMD RDNA hardware;
+/// `0`: no flags, as before). Without flags, vkd3d-proton's dxil-spirv decorates every float
+/// operation `NoContraction`, Mesa takes it as exact, and ACO fuses no multiply with the add
+/// or subtract after it; with them the driver may fuse, reorder and simplify. **Not exact by
+/// construction**: the last bit of a sum can differ from the console's. Left exact
+/// (`bitcode::Module::strict_fp_insts`): what the position, the depth and the clip and cull
+/// distances are computed from, what a test for no number reads, divisions and the arithmetic
+/// on what may be an infinity; negations are untouched. The legacy product keeps its form
+/// (`lower.rs` `legacy_mul`): `0 x anything` stays `+0`. From iceboerg00/larp-amd PR #1386
+/// (vodka's `FAST_FP` pass, which that PR made the default on AMD cards). Part of the
+/// translation: the shader cache's key says when a translation is without the flags.
+///
+/// The unit tests check instructions bit for bit, so there it is off unless a test asks
+/// ([`TEST_FAST_FP`]).
+pub fn fast_fp() -> bool {
+    #[cfg(test)]
+    {
+        TEST_FAST_FP.get().unwrap_or(false)
+    }
+    #[cfg(not(test))]
+    {
+        fast_fp_asked() && lower::host_is_rdna()
+    }
+}
+
+/// `VICTORY_FAST_FP` alone, whatever the host.
+#[cfg_attr(test, allow(dead_code))]
+fn fast_fp_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAST_FP").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A test's choice for [`fast_fp`], for its thread only.
+    pub(crate) static TEST_FAST_FP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Which of a translated program's group barriers wait for the whole
 /// group (`GroupMemoryBarrierWithGroupSync`); the others keep their memory
 /// fence and lose the wait. A wait that some thread of the group never

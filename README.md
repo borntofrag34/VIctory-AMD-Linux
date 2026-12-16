@@ -328,6 +328,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   pedrovl97-netizen's patch, and Andrea Chiacchia's switch and release fix): `hairtables.rs`, the
   hair resolve's two colour tables named at its dispatches and a copy into either read when it is
   recorded, not at the submission (`VICTORY_HAIR_TABLES`, on; issue #66).
+  From iceboerg00/larp-amd PR #1386 (vodka's `FAST_FP` pass, made the default on AMD cards there):
+  f32 adds, subtracts and multiplies written with LLVM's `fast` flags outside what the position, the
+  depth and tests for no number are computed from (`VICTORY_FAST_FP`, issue #67).
 - **[VictoryX-dev/Revive](https://github.com/VictoryX-dev/Revive)** (Szabolcs05): the port of
   larp-amd's exact mesh output counts ours follows, without larp-amd's report buffer (PR #138,
   70b5a4b).

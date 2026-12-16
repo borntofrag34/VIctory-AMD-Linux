@@ -98,8 +98,21 @@ pub mod structure;
 /// 0x4c00_0016);
 /// 0x4c00_0021: issue #166's guard (0x4c00_0020 on its branch) and issue #68's
 /// handles (0x4c00_0026) together, both on: against 0x4c00_0026 the 64 lifted
-/// programs change, nothing else, 195 refused as before (counted on 0x4c00_0026).)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_0021;
+/// programs change, nothing else, 195 refused as before (counted on 0x4c00_0026);
+/// 0x4c00_0023 (issue #67; after 0x4c00_0026, its number was given out ahead
+/// with those of the other branches of the 2026-12-15 watch and never served
+/// before): `VICTORY_FAST_FP`, on, on an AMD RDNA host, told apart in the shader
+/// cache's key when a translation is without it: f32 adds, subtracts and
+/// multiplies carry LLVM's `fast` flags, but for what the position, the depth,
+/// the clip and cull distances and tests for no number are computed from, for
+/// divisions and for negations (iceboerg00/larp-amd PR #1386, vodka's `FAST_FP`
+/// pass): 22,399 of 25,694 translations change, 195 refused as before (counted
+/// on 0x4c00_0026; run on its branch only);
+/// 0x4c00_0024: issue #67's flags (0x4c00_0023 on its branch) with issue #166's
+/// guard and issue #68's handles (0x4c00_0021), all on: against 0x4c00_0021 the
+/// same 22,399 of 25,694 translations change, 195 refused as before (counted on
+/// 0x4c00_0021).)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_0024;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

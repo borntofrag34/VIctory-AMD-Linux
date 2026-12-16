@@ -211,6 +211,12 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    // Float arithmetic written with the `fast` flags (`VICTORY_FAST_FP`, on, on an AMD RDNA
+    // host): only when written without, so the default's translations keep their key. With
+    // the host's settings: the host's kind is part of it.
+    if !victory_shader::emit::fast_fp() {
+        hash.update(b"VICTORY_FAST_FP=0\0");
+    }
     *hash.finalize().as_bytes()
 }
 

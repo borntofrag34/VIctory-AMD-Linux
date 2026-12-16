@@ -3293,3 +3293,44 @@ fn skip_software(host: &Host) -> bool {
     host.adapter_name()
         .is_some_and(|name| name.contains("Microsoft Basic Render"))
 }
+
+/// `VICTORY_FAST_FP`: a multiply and the add after it are written with the `fast` flags,
+/// and the host may then fuse them: the sum is the rounded product's or the fused one.
+/// Without, it is the rounded product's alone.
+#[test]
+fn fast_float_flags_let_the_host_fuse_a_multiply_and_an_add() {
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    // v5 = v_mul_f32 v1, v2; v0 = v_add_f32 v5, v3
+    let body = [vop3(0x108, 5, a, b, 0), vop3(0x103, 0, vgpr(5), c, 0)].concat();
+    let numbers = [0.0f32, -0.0, 1.0, -1.0, 0.3, 1.000_000_1, -2.5e-7, 16_777_217.0, 3e38];
+    let mut cases = Vec::new();
+    for x in numbers {
+        for y in numbers {
+            for z in numbers {
+                cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+            }
+        }
+    }
+    let mut written = Vec::new();
+    let mut fused = 0;
+    for fast in [false, true] {
+        super::TEST_FAST_FP.set(Some(fast));
+        let shader = build_valu_cs(&body);
+        super::TEST_FAST_FP.set(None);
+        written.push(shader.dxil.clone());
+        run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, case, got| {
+            let [x, y, z] = [case[0], case[1], case[2]].map(f32::from_bits);
+            let (got, plain, one) = (f32::from_bits(got), x * y + z, x.mul_add(y, z));
+            let is = |want: f32| got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan();
+            // The sign of a zero sum is the card's own once the flags are there.
+            let zero = fast && got == 0.0 && plain == 0.0;
+            assert!(
+                is(plain) || fast && is(one) || zero,
+                "fast {fast}: {x} * {y} + {z}: {got}, not {plain} (fused {one})"
+            );
+            fused += usize::from(fast && !is(plain) && is(one));
+        });
+    }
+    assert_ne!(written[0], written[1], "written alike");
+    eprintln!("fast flags: {fused} of {} sums came out fused", cases.len());
+}

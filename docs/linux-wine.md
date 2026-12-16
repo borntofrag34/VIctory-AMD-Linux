@@ -5745,3 +5745,100 @@ Nine pairs, filmed, ray tracing on: series pvu (3 rounds by turns, on first), pv
 - On by the rule set before pvp: the pool not 0.5 fps or more lower in the median of the nine pairs, and pvp not
   lower in its three pairs. The two runs that lost 4 to 5 fps both had the switch on and both came after a long gap.
 - No card line.
+
+### Float arithmetic written with the `fast` flags on AMD cards (`VICTORY_FAST_FP`, on; issue #67, 2026-12-16)
+
+The translator wrote a program's float adds, subtracts, multiplies and divisions without fast-math flags. For each
+such instruction vkd3d-proton's dxil-spirv adds the `NoContraction` decoration (1,600,921 of the 1,601,209 float
+binary operations of the 1,423 SPIR-V modules a real run dumped; the rest are dxil-spirv's own `1/w`), Mesa reads the
+decoration as exact, and ACO then fuses no multiply with the add or subtract after it, and NIR reorders and
+simplifies nothing.
+
+With `VICTORY_FAST_FP` (on, on a host whose shaders run on AMD RDNA hardware; `0`: no flags, as before, told apart
+in the shader cache's key) f32 adds, subtracts and multiplies are written with LLVM's `fast` flags, as DXC writes
+them. Port of vodka's `FAST_FP` pass by way of iceboerg00/larp-amd PR #1386, which made it the default on AMD cards
+(`Module::strict_fp_insts` and `Module::fast_fp_insts` in `emit/bitcode.rs`, set in `Shader::finish`). Left exact:
+- everything the position, the layer and viewport indices, the depth and (ours only) the clip and cull distances
+  are computed from, through thread-group memory too;
+- everything a test for no number reads (`fcmp ord`/`uno`, `isSpecialFloat`);
+- every division, and the add, subtract or multiply of what may be an infinity or no number (a division's result, an
+  exponential, a logarithm, a reciprocal square root, such a constant);
+- negations (`-0.0 - x`).
+
+**The picture is not exact by construction**: the last bit of a sum can differ from the console's, and Mesa may
+simplify what it could not before.
+
+The other half of PR #1386 is not taken: it writes the legacy product (`0 x anything = 0`) as a bare multiply on AMD
+cards, which saves a compare and a select on Windows. Under RADV the guarded form is one instruction already
+(`v_mul_dx9_zero_f32`), so a bare product would save nothing and would lose the `+0` of a zero factor (`0 x inf`, and
+`-3 x 0 = -0`; larp `236f4d10`). `legacy_mul` (`emit/lower.rs`) is unchanged.
+
+What the card's compiler makes of five hot programs of the boat save (`RADV_DEBUG=shaderstats`, the SPIR-V
+vkd3d-proton made and ACO's disassembly; base linux-wine ceba596298 against the pass on it; with `=0` the DXIL given
+to vkd3d-proton is the base's byte for byte):
+
+| program | `NoContraction` | fused multiply-adds | operations | RADV "Instructions" | latency |
+| --- | --- | --- | --- | --- | --- |
+| `8bbcbda6` compute, scattering gather | 941 -> 179 | 411 -> 445 | 4,572 -> 4,547 | 4,136 -> 4,140 | 60,474 -> 60,261 |
+| `43e24028` pixel, deferred textured | 261 -> 62 | 41 -> 45 | 805 -> 793 | 805 -> 793 | 2,306 -> 2,300 |
+| `2dc364df` compute, final gather | 473 -> 155 | 451 -> 455 | 3,763 -> 3,752 | 3,398 -> 3,395 | 10,322 -> 10,235 |
+| `456f02b5` pixel, composite | 110 -> 19 | 35 -> 35 | 387 -> 387 | 387 -> 387 | 1,012 -> 1,011 |
+| `92b4790e` compute, shallow water | 66 -> 20 | 10 -> 28 | 389 -> 386 | 370 -> 378 | 4,152 -> 4,152 |
+
+("Operations" counts both halves of a dual instruction; RADV's "Instructions" counts a dual one once, and a fused
+legacy multiply-add cannot be half of one, hence the two programs where it rises.) The legacy products stay legacy
+products, alone or fused (`v_fma_dx9_zero_f32`). So the change acts, by 0 to 1.5 % of these programs' instructions.
+
+Whole archive (`VICTORY_HWRT=1`), counted twice over the base's cache, each time before the number was raised: on
+0x4c00_0026 against linux-wine ceba596298, then on 0x4c00_0021 against linux-wine afc87cd9c2, once issue #166's
+guard had come in. Both times 22,399 of 25,694 translations change, the 195 refusals stay the same, no new one, no
+emit error. `TRANSLATOR_VERSION` 0x4c00_0024 (0x4c00_0023 on the branch before that merge: the series and the first
+four runs for the eye below ran on 0x4c00_0023).
+
+Series ff (3 rounds by turns at the boat save, filmed, ray tracing on, runs cut at 165 s, after a `--warm` of each
+side: 93,837 pipelines made each time, none without a host pipeline). **The labels are reversed**: `ffN-off` is the
+switch on, played first in each pair (the first run of a pair starts colder while other series share the card),
+`ffN-on` is `VICTORY_FAST_FP=0`. From `=0` to on:
+- pool 42.8 / 42.7 / 43.1 -> 43.7 / 43.8 / 44.1 fps (means 42.9 -> 43.9), p90 low 31.9 / 30.0 / 31.1 -> 32.6 /
+  33.2 / 32.7 (31.0 -> 32.8);
+- café 63.2 / 62.3 / 62.9 -> 63.6 / 62.7 / 62.3 fps (62.8 -> 62.9), p90 low 53.2 -> 53.3;
+- interview 89.1 / 88.2 / 87.9 -> 88.5 / 88.5 / 88.4 fps (88.4 -> 88.5), p90 low 79.8 -> 79.7;
+- slowest 8 s 42.2 / 37.9 / 40.7 -> 42.7 / 39.6 / 43.1 fps (40.3 -> 41.8), p90 low 29.0 -> 31.4.
+
+No fps lost; the pool is ahead in each of the three rounds with the switch played first. No round was played in
+the straight order, so an effect of the place in the pair is not ruled out. No card line.
+
+What the films show, read frame by frame (this is not Carlos's eye, and the switch stays on only if he sees no
+difference on skin and water):
+- sheets of the six films of the series (`~/Games/victory-logs/film-ff1-off.mkv` to `film-ff3-on.mkv`): café,
+  interview, pool, alligator and whale look alike with and without the flags; no black or coloured square;
+- frames of the six films at the same instants of the interview (lined up on a shot change, then on the instant
+  within 6 frames): the mean difference of levels between one run with the flags and each of the three without is
+  1.1 to 2.0 at film seconds 80, 95 and 103, and between that run and the two others with the flags 1.1 to 1.8,
+  the same. Lined up on the shot change alone the runs without the flags sit 1 to 3 frames off, which reads as 2.4
+  to 5.0 where the face moves: compare frames of two films only once the instant is matched;
+- at the pool (film seconds 126 to 129 of the series) two runs differ by 5 to 13 whatever their settings (people
+  walk), so the numbers say nothing there; side by side the walkers' skin and the water at the frame's edge look
+  alike.
+
+Runs for the eye, one setting each, films in `~/Games/victory-logs/`:
+- `film-ffi-fast.mkv` (flags) and `film-ffi-exact.mkv` (`=0`): the boat save to 135 s at 30 frames a second
+  (`VICTORY_FRAME_INTERVAL_MS=33.333`), faces of the interview at film seconds 44 to 103. At the same instants the
+  two differ by 0.9 to 2.0 (at 103 s they are in two different shots);
+- `film-ffw-fast.mkv` and `film-ffw-exact.mkv`: the "water" place of `rt-run.sh`, 130 s. **They show no water**:
+  the character stands in a street beside cars for the whole film; only the loading view shows the sea, from far;
+- `film-ffe-on.mkv`: the boat save to 165 s on the merged tree (0x4c00_0024, flags on, after a `--warm`). The pool
+  is on screen from film second 125 to 129 (run seconds 150 to 154: a film starts 25 s into its run), its water at
+  the right edge and in the bottom right corner; the sea under the bridge is at film seconds 117 and 118. That one
+  run: café 63.3 fps, interview 88.5, pool 41.6 (p90 low 30.6; median frame 22.2 ms and one frame of 141 ms,
+  against a median of 20.3 to 21.7 ms and no frame over 90 ms in the six runs of the series). That is under both
+  sides of the series, on another base (issue #166's guard and issue #148's counters came in with the merge) and
+  alone: the flags and the base are not told apart there.
+
+Not checked: a round in the straight order (the flags' side played second); the pair with and without the flags on
+the merged tree (0x4c00_0024 ran once, above, and its pool is 1.3 fps under the series' `=0`); water seen from
+close with and without the flags (shore, sea from a boat); a town drive. The GPU test
+`fast_float_flags_let_the_host_fuse_a_multiply_and_an_add` passes but printed "0 of 729 sums came out fused" on
+this card: it shows the flags do no harm there, not that a fuse happens (the table above shows the fuses, on real
+programs). larp `236f4d10`'s stricter rule for the bare legacy product is not ported: there is no bare product here
+to apply it to.
