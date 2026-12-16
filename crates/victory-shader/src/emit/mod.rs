@@ -205,6 +205,15 @@ pub fn legacy_fused() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LEGACY_FUSED").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_SAMPLER_ONCE` (on unless `0`, issue #68): an immediate sampler's handle is made
+/// once, in the entry block, for each (slot, comparison), and reused by every sample
+/// (tyr0nsur/Darner d776246a, from Paliton's PR #438). `0`: made anew at each sample, in its
+/// block. In the shader cache's key when off.
+pub fn sampler_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_ONCE").is_none_or(|v| v != "0"))
+}
+
 /// Which of a translated program's group barriers wait for the whole
 /// group (`GroupMemoryBarrierWithGroupSync`); the others keep their memory
 /// fence and lose the wait. A wait that some thread of the group never

@@ -212,7 +212,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   the rain height map's range taken with its view (39f14dad, from CNF-Larp / larp), the title's
   record sets kept from passing their 16-bit capacity (e41113d2, Lucid, from Gimzzy-Larp), the
   title's limit on the camera's turn between frames taken out, for fast-turn motion vectors
-  (8d7b3f74, trustno1-coder; `VICTORY_TURN_LIMIT`, issue #121).
+  (8d7b3f74, trustno1-coder; `VICTORY_TURN_LIMIT`, issue #121), immediate sampler handles made once
+  in the entry block (d776246a, Jesper-Andersson, from Paliton's PR #438; `VICTORY_SAMPLER_ONCE`,
+  issue #68).
 - **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**: keyboard-and-mouse
   play (the mouse hook, key caps in the prompts, vehicle keys), the story-mode cheats and the
   free camera, the title's hidden settings tabs, the ray-tracing passes left out with ray
@@ -233,9 +235,13 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   ReTerryDavis/ReVIctory b1d65e8), the streaming thread's priority asked once and not at every
   mapping batch (86b74851, PR #1009, chefulano; `VICTORY_STREAM_PRIORITY_ONCE`), upload
   footprints aligned from the range's start and not from a rounded base (PR #1143, delacor;
-  `VICTORY_FOOTPRINT_RELATIVE`, issue #121). In the translator: a skip over a numeric scalar that is
+  `VICTORY_FOOTPRINT_RELATIVE`, issue #121), the queue of textures picked by index read from
+  an index by due frame and not by walking every queued slot (00e353f7, TreXito; its compact
+  entry from PR #1218, delacor and Tommie Hansen; `VICTORY_TEXQ_INDEX`, issue #148). In the translator: a skip over a numeric scalar that is
   read after its join taken wave-wide, as the console takes it, in programs without a group
-  barrier (`scalar_execz_splits`, PR #1115, 6a629a7a, delacor, from larp #4114; issue #68).
+  barrier (`scalar_execz_splits`, PR #1115, 6a629a7a, delacor, from larp #4114; issue #68). A slot's view of a ray-tracing
+  top level made again when the structure moved between its reading and the slot's noting (PR #1239, part 1;
+  `VICTORY_HWRT_TLAS_RECHECK`, issue #165).
 - **[TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay)**: descriptor heap fixes, the
   clean test of a range by words, pipeline stream bounds, XAsync's state, host lists landed
   by a helper thread.
@@ -310,7 +316,9 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   maxima (`VICTORY_MESH_EXACT`, on; `=0`: the maxima; issue #151).
   From larp 86f734ef4f's `crates/larp-gpu/src/cardzones.rs` (`LARP_CARD_TIMES`): the card's time
   marked with one timestamp wherever the kind of work changes, in diagnostics builds
-  (`VICTORY_CARD_MARKS=1`, off; issue #148).
+  (`VICTORY_CARD_MARKS=1`, off; issue #148). From iceboerg00/larp-amd PR #1364 (`keep_replaced`): a
+  ray-tracing structure replaced at its title address held by the list that replaces it until its reset
+  (`VICTORY_HWRT_KEEP_REPLACED`, issue #165).
   From iceboerg00/larp-amd PR #1322 (a847980d7, 1b679c163, 0785aff8d; after larpcity/larp #3450,
   pedrovl97-netizen's patch, and Andrea Chiacchia's switch and release fix): `hairtables.rs`, the
   hair resolve's two colour tables named at its dispatches and a copy into either read when it is
@@ -321,6 +329,10 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.
+- **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)** and
+  **[thehexieoss/soda](https://github.com/thehexieoss/soda)**: a top level's instance whose transform is no number,
+  infinite, past 1e10 or flattened given the identity and mask 0 (clancy fda86e86, 520ef39), a decoded vertex
+  position past 1e10 made a NaN (soda 8288501d, after larp #2004); `VICTORY_HWRT_INSTANCE_GUARD`, issue #165.
 - **[Edynu/larp-amd-rdna](https://github.com/Edynu/larp-amd-rdna)**: guards for more recording
   threads (e8a86d35f, 790d789bf, 03205382c): a phase moved to the front only while the title's
   spare command-buffer tokens are 16 or more, a push onto the full ring of 128 render jobs waits
