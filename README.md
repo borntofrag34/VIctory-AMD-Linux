@@ -319,6 +319,10 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   (`VICTORY_CARD_MARKS=1`, off; issue #148). From iceboerg00/larp-amd PR #1364 (`keep_replaced`): a
   ray-tracing structure replaced at its title address held by the list that replaces it until its reset
   (`VICTORY_HWRT_KEEP_REPLACED`, issue #165).
+  From iceboerg00/larp-amd PR #1322 (a847980d7, 1b679c163, 0785aff8d; after larpcity/larp #3450,
+  pedrovl97-netizen's patch, and Andrea Chiacchia's switch and release fix): `hairtables.rs`, the
+  hair resolve's two colour tables named at its dispatches and a copy into either read when it is
+  recorded, not at the submission (`VICTORY_HAIR_TABLES`, on; issue #66).
 - **[VictoryX-dev/Revive](https://github.com/VictoryX-dev/Revive)** (Szabolcs05): the port of
   larp-amd's exact mesh output counts ours follows, without larp-amd's report buffer (PR #138,
   70b5a4b).
