@@ -5403,7 +5403,7 @@ Series pth and pti (6 rounds by turns, filmed): pool 42.6 -> 42.8 fps, p90 low 3
 in the three pairs of pth, higher in the three of pti), interview 89.3 -> 89.2. Films alike, no card line. The time
 saved is about 0.6 ms a frame on all recording threads, too little to show as fps.
 
-### The ray guard: t min brought to +0, rays that are infinite or go nowhere not traced (`VICTORY_HWRT_TMIN_CLAMP`, `VICTORY_HWRT_RAY_FINITE`, on; issue #166, 2026-12-15; not measured in the game yet)
+### The ray guard: t min brought to +0, rays that are infinite or go nowhere not traced (`VICTORY_HWRT_TMIN_CLAMP`, `VICTORY_HWRT_RAY_FINITE`, on; issue #166, 2026-12-15; same picture, fps within the runs' spread)
 
 **What was there.** A lifted ray query's guard (`VICTORY_HWRT_RAY_GUARD`, `crates/victory-shader/src/emit/rayquery.rs`)
 traced a ray unless one of its eight values was a NaN or its t min lay past its t max; a lane it refuses traces a ray
@@ -5468,7 +5468,32 @@ vertex, pixel, compute or mesh program"), 405 loops lifted, none skipped, no emi
   alone differ, as written above (point 1: 4 instructions at a constant site, 7 at a read one; point 2: 18 compares
   where there were 6).
 
-**Not done yet:** the game. The series to run after the caches are warmed on both sides
-(`scripts/play-1080p.sh --warm`, then with the two switches at 0): `cd ~/.local/share/victory-watch && wc/turns.sh rg
-3 ~/Code/VIctory-7900XTX-v166 "VICTORY_HWRT_TMIN_CLAMP=0 VICTORY_HWRT_RAY_FINITE=0" ""` (boat save by turns, ray
-tracing on, filmed), then the films' pool and shores: nothing that was hit before should now be missed.
+**Game** (series `rg`, 2026-12-16; boat save by turns, three rounds, ray tracing on, filmed, each run cut at 165 s;
+off = both switches at 0, whose translations are the base's; `cd ~/.local/share/victory-watch && wc/turns.sh rg 3
+~/Code/VIctory-7900XTX-v166 "VICTORY_HWRT_TMIN_CLAMP=0 VICTORY_HWRT_RAY_FINITE=0" ""`). The caches were warmed on
+both sides first (`scripts/play-1080p.sh --warm`, then with the two switches at 0): 93,837 pipelines each, none
+without a host pipeline. Six runs to their end, no error line, no card line. Means of the three rounds:
+
+| scene | off | on |
+|---|---|---|
+| café | 64.2 fps (p90 low 54.7) | 63.8 (53.8) |
+| interview | 89.1 (80.5) | 88.5 (79.8) |
+| pool | 42.8 (31.2) | 42.6 (30.7) |
+| slowest 8 s | 41.5 (30.0) | 41.9 (30.1) |
+
+By pair the differences go both ways (pool -0.3, +0.4, -0.6 fps; café -1.1, -0.4, +0.3; interview -0.2, -1.4,
+-0.1; slowest 8 s -0.3, +1.5, -0.1). On the scenes' means "on" is 0.2 to 0.6 fps under "off", which three pairs do
+not tell from the spread between two runs of one side (the pool with both off: 42.0 to 43.6 fps). Other series'
+runs came between ours on the card, one at a time. The run logs carry the same warnings on both sides.
+
+Films, off and on side by side at the same instants of the last scenes, the three rounds (the sea and its bridge,
+the road, the truck by the shore, the pool at three instants, the yard, the sculpture, the bridge's wall): the
+shadows and the water are the same on both sides; nothing that was hit is missed. One run of the off side
+(`rg1-off`) has dark blotches on the back of the man at the pool, fixed on his body through the shot: on the
+base's own translations, and not a shadow, which would move over him; it looks like the decoration bake's fault
+(issue #77: a stain or blotches for a whole run, about one run in four). The five other runs do not have it, nor
+do eight runs of another series of that evening.
+
+**Not checked:** a ray of the kinds the two parts refuse was not looked for in the game (no counter on the card):
+the series shows the cost and the picture, not that such a ray ever comes. The town, a night scene and the boat
+itself were not run. `docs/fork-ray-tracing.md` does not name the two switches yet.
