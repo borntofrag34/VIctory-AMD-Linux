@@ -5923,6 +5923,13 @@ mod view_counts {
             self.0[bank].0[i].fetch_add(1, Relaxed);
         }
 
+        /// Diagnostics: the threads that took a bank so far (past [`BANKS`],
+        /// two threads share one).
+        #[cfg(feature = "diagnostics")]
+        pub(super) fn taken() -> usize {
+            NEXT.load(Relaxed)
+        }
+
         /// The sum of the banks at `i`; taken (left at 0) when `take`.
         pub(super) fn sum(&self, i: usize, take: bool) -> u64 {
             self.0.iter().map(|b| if take { b.0[i].swap(0, Relaxed) } else { b.0[i].load(Relaxed) }).sum()
@@ -5933,6 +5940,12 @@ mod view_counts {
 /// [`TWINS`] and [`VIEW_MARGINS`] counted on the counting thread's line.
 static THREAD_TWINS: view_counts::Counts<4> = view_counts::Counts::new();
 static THREAD_MARGINS: view_counts::Counts<2> = view_counts::Counts::new();
+
+/// Diagnostics: the threads that took a bank of [`view_counts`] so far.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn view_count_banks_taken() -> usize {
+    view_counts::Counts::<4>::taken()
+}
 
 /// Counts one at [`TWINS`]`[i]` ([`thread_view_counts`]).
 fn count_twin(i: usize) {

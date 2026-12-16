@@ -6042,6 +6042,8 @@ impl FoundRangesCache {
 
     #[inline]
     fn prune_stale(&mut self, changed: u64) {
+        #[cfg(feature = "diagnostics")]
+        ghost::prune(changed);
         if self.keys.first().is_some_and(|r| (r.changed_loose & !FOUND_RANGE_LOOSE_BIT) != changed) {
             let mut keep = 0usize;
             for i in 0..self.keys.len() {
@@ -6118,6 +6120,20 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
         FOUND_RANGES.with(|f| {
             let mut f = f.borrow_mut();
             f.prune_stale(changed);
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::atoms as a;
+                let depth = ghost::look(address, end, len, changed);
+                if find_diag::on() {
+                    let op = match depth {
+                        Some(d) if d < 32 => a::GHOST_32,
+                        Some(d) if d < 64 => a::GHOST_64,
+                        Some(_) => a::GHOST_128,
+                        None => a::GHOST_MISS,
+                    };
+                    crate::copystat::atom(op, 1, depth.map_or(0, |d| d as u64));
+                }
+            }
             let pos = f.find_pos(address, end, len, changed)?;
             let Some(got) = f.vals[pos].shadow.upgrade() else {
                 #[cfg(feature = "diagnostics")]
@@ -6133,6 +6149,18 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     .or_else(|| {
         FOUND.with(|f| {
             let f = f.borrow();
+            #[cfg(feature = "diagnostics")]
+            if find_diag::on() {
+                use crate::copystat::atoms as k;
+                let (two, wide) = ghost::found_look(address, len, changed);
+                let now = f.get(found_at(address, len)).is_some_and(|(a, n, at, s)| (*a, *n, *at) == (address, len, changed) && s.strong_count() > 0);
+                crate::copystat::atom(k::FOUND_LOOKS, 1, 0);
+                for (hit, op) in [(now, k::FOUND_HITS), (two, k::FOUND_2WAY), (wide, k::FOUND_4096)] {
+                    if hit {
+                        crate::copystat::atom(op, 1, 0);
+                    }
+                }
+            }
             let (a, n, at, shadow) = f.get(found_at(address, len))?;
             #[cfg(feature = "diagnostics")]
             if find_diag::LAST.get() == find_diag::NONE {
@@ -6180,6 +6208,8 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// Remembers an answer given while `changed` was the count.
 fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
+    #[cfg(feature = "diagnostics")]
+    ghost::remember(address, len, changed);
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.is_empty() {
@@ -6205,6 +6235,8 @@ pub(crate) fn with_in_place<R>(
     FOUND_RANGES.with(|cell| {
         let mut ranges = cell.borrow_mut();
         ranges.prune_stale(changed);
+        #[cfg(feature = "diagnostics")]
+        ghost::look(address, end, len, changed);
         let pos = ranges.find_pos(address, end, len, changed)?;
         let ip = ranges.vals[pos].in_place.as_ref()?;
         let gpu = ip.gpu + (address - ip.shadow_start);
@@ -6234,6 +6266,8 @@ fn remember_range(start: u64, limit: u64, end: u64, changed: u64, is_loose: bool
     FOUND_RANGES.with(|f| {
         let mut f = f.borrow_mut();
         f.prune_stale(changed);
+        #[cfg(feature = "diagnostics")]
+        ghost::remember_range(FoundRangeKey { start, limit, end, changed_loose });
         if let Some(pos) = f.keys.iter().position(|r| r.start == start && r.limit == limit && r.end == end) {
             f.keys[pos].changed_loose = changed_loose;
             f.vals[pos].in_place = in_place;
@@ -6487,6 +6521,131 @@ mod find_diag {
             }
         };
         crate::copystat::atom(op, 1, cycles);
+    }
+}
+
+/// Diagnostics (issue #148, `VICTORY_CALL_KINDS=1`): ghosts of this thread's
+/// caches, keys only, kept beside them the same way but bigger: 128 ranges
+/// rather than [`FOUND_RANGES_MOST`], and [`FOUND`] as 1,024 sets of 2 and as
+/// 4,096 slots. What they would catch, counted by [`found`].
+#[cfg(feature = "diagnostics")]
+mod ghost {
+    use super::{FOUND_MOST, FOUND_RANGE_LOOSE_BIT, FoundRangeKey};
+    use std::cell::RefCell;
+    const MOST: usize = 128;
+    const WIDE: usize = 4096;
+    type Ask = (u64, u64, u64);
+    thread_local! {
+        static RANGES: RefCell<Vec<FoundRangeKey>> = const { RefCell::new(Vec::new()) };
+        static TWO: RefCell<Vec<[Ask; 2]>> = const { RefCell::new(Vec::new()) };
+        static FOUR_K: RefCell<Vec<Ask>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn on() -> bool {
+        crate::copystat::atoms_on()
+    }
+
+    pub(super) fn prune(changed: u64) {
+        if !on() {
+            return;
+        }
+        let now = |k: &FoundRangeKey| (k.changed_loose & !FOUND_RANGE_LOOSE_BIT) == changed;
+        RANGES.with(|r| {
+            let mut r = r.borrow_mut();
+            // (As the cache: all are as new as the first.)
+            if r.first().is_some_and(|k| !now(k)) {
+                r.retain(now);
+            }
+        });
+    }
+
+    pub(super) fn remember_range(key: FoundRangeKey) {
+        if !on() {
+            return;
+        }
+        RANGES.with(|r| {
+            let mut r = r.borrow_mut();
+            if let Some(pos) = r.iter().position(|k| k.start == key.start && k.limit == key.limit && k.end == key.end) {
+                r[pos].changed_loose = key.changed_loose;
+                if pos >= 2 {
+                    r.swap(pos, pos - 1);
+                }
+                return;
+            }
+            if r.len() == MOST {
+                r.pop();
+            }
+            r.insert(0, key);
+        });
+    }
+
+    /// The depth the ask is found at, moved up one as the cache does.
+    pub(super) fn look(address: u64, end: u64, len: u64, changed: u64) -> Option<usize> {
+        if !on() {
+            return None;
+        }
+        let loose = changed | FOUND_RANGE_LOOSE_BIT;
+        RANGES.with(|r| {
+            let mut r = r.borrow_mut();
+            let pos = r.iter().position(|k| {
+                address >= k.start && address < k.limit && end <= k.end && (k.changed_loose == changed || (len > 1 && k.changed_loose == loose))
+            })?;
+            if pos >= 2 {
+                r.swap(pos, pos - 1);
+            }
+            Some(pos)
+        })
+    }
+
+    fn hash(address: u64, len: u64) -> u64 {
+        (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+
+    pub(super) fn remember(address: u64, len: u64, changed: u64) {
+        if !on() {
+            return;
+        }
+        let h = hash(address, len);
+        TWO.with(|t| {
+            let mut t = t.borrow_mut();
+            if t.is_empty() {
+                t.resize(FOUND_MOST, [(0, 0, 0); 2]);
+            }
+            let set = &mut t[(h >> 54) as usize % FOUND_MOST];
+            if (set[0].0, set[0].1) != (address, len) {
+                set[1] = set[0];
+            }
+            set[0] = (address, len, changed);
+        });
+        FOUR_K.with(|w| {
+            let mut w = w.borrow_mut();
+            if w.is_empty() {
+                w.resize(WIDE, (0, 0, 0));
+            }
+            w[(h >> 52) as usize % WIDE] = (address, len, changed);
+        });
+    }
+
+    /// Whether 2 ways and 4,096 slots would answer the ask now.
+    pub(super) fn found_look(address: u64, len: u64, changed: u64) -> (bool, bool) {
+        let h = hash(address, len);
+        let ask = (address, len, changed);
+        let two = TWO.with(|t| {
+            let mut t = t.borrow_mut();
+            let Some(set) = t.get_mut((h >> 54) as usize % FOUND_MOST) else {
+                return false;
+            };
+            if set[0] == ask {
+                return true;
+            }
+            if set[1] == ask {
+                set.swap(0, 1);
+                return true;
+            }
+            false
+        });
+        let wide = FOUR_K.with(|w| w.borrow().get((h >> 52) as usize % WIDE).is_some_and(|x| *x == ask));
+        (two, wide)
     }
 }
 

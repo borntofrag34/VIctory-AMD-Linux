@@ -1897,7 +1897,20 @@ pub(crate) mod atoms {
     /// writing (timed: the wait for it), loose windows let go.
     pub(crate) const CHANGED_WRITE: u8 = 22;
     pub(crate) const CHANGED_LOOSE: u8 = 23;
-    pub(crate) const COUNT: usize = 24;
+    /// What a making's range look would find with 128 ranges kept (a ghost
+    /// of the thread's cache, keys only, kept the same way): the cycles
+    /// column holds the depth of the hit.
+    pub(crate) const GHOST_32: u8 = 24;
+    pub(crate) const GHOST_64: u8 = 25;
+    pub(crate) const GHOST_128: u8 = 26;
+    pub(crate) const GHOST_MISS: u8 = 27;
+    /// A making's look in `FOUND` (its ranges missed): as now (1,024 slots),
+    /// with 1,024 sets of 2, with 4,096 slots.
+    pub(crate) const FOUND_LOOKS: u8 = 28;
+    pub(crate) const FOUND_HITS: u8 = 29;
+    pub(crate) const FOUND_2WAY: u8 = 30;
+    pub(crate) const FOUND_4096: u8 = 31;
+    pub(crate) const COUNT: usize = 32;
     pub(super) const NAMES: [&str; COUNT] = [
         "timer alone",
         "own atomic add (reference)",
@@ -1923,6 +1936,14 @@ pub(crate) mod atoms {
         "write path, the copy made or waited for",
         "BUFFERS_CHANGED moved, map taken for writing",
         "BUFFERS_CHANGED moved, loose windows let go",
+        "ranges of 128, hit in the first 32 (cycles = depth)",
+        "ranges of 128, hit at 32-63 (cycles = depth)",
+        "ranges of 128, hit at 64-127 (cycles = depth)",
+        "ranges of 128, missed",
+        "FOUND looked at",
+        "FOUND hit, 1,024 slots",
+        "FOUND would hit, 1,024 sets of 2",
+        "FOUND would hit, 4,096 slots",
     ];
     /// Bucket bounds in cycles: under 100, 100-399, 400-1599, 1600 and over.
     pub(super) const BOUNDS: [u64; 3] = [100, 400, 1600];
@@ -2070,8 +2091,9 @@ fn atoms_line(frames: f64) {
         })
         .collect();
     tracing::info!(
-        "shared atomics of buffer view makings per frame (VICTORY_CALL_KINDS, all threads, TSC {ghz:.3} GHz): {}",
-        parts.join("; ")
+        "shared atomics of buffer view makings per frame (VICTORY_CALL_KINDS, all threads, TSC {ghz:.3} GHz): {}; banks of view counts taken: {}",
+        parts.join("; "),
+        crate::descriptor::host::view_count_banks_taken()
     );
 }
 
