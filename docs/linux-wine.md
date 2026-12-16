@@ -5789,9 +5789,56 @@ to vkd3d-proton is the base's byte for byte):
 legacy multiply-add cannot be half of one, hence the two programs where it rises.) The legacy products stay legacy
 products, alone or fused (`v_fma_dx9_zero_f32`). So the change acts, by 0 to 1.5 % of these programs' instructions.
 
-Whole archive (`VICTORY_HWRT=1`, counted on 0x4c00_0026 over the base's cache): 22,399 of 25,694 translations
-change, the 195 refusals stay the same, no new one. `TRANSLATOR_VERSION` 0x4c00_0023 (the number was given out
-ahead with those of the other branches of the 2026-12-15 watch).
+Whole archive (`VICTORY_HWRT=1`), counted twice over the base's cache, each time before the number was raised: on
+0x4c00_0026 against linux-wine ceba596298, then on 0x4c00_0021 against linux-wine afc87cd9c2, once issue #166's
+guard had come in. Both times 22,399 of 25,694 translations change, the 195 refusals stay the same, no new one, no
+emit error. `TRANSLATOR_VERSION` 0x4c00_0024 (0x4c00_0023 on the branch before that merge: the series and the first
+four runs for the eye below ran on 0x4c00_0023).
 
-Not done yet: the series at the boat save, the films, and the runs for the eye at the sea shore and at the
-interview. The switch stays on only if no fps is lost and the picture shows no difference on skin and water.
+Series ff (3 rounds by turns at the boat save, filmed, ray tracing on, runs cut at 165 s, after a `--warm` of each
+side: 93,837 pipelines made each time, none without a host pipeline). **The labels are reversed**: `ffN-off` is the
+switch on, played first in each pair (the first run of a pair starts colder while other series share the card),
+`ffN-on` is `VICTORY_FAST_FP=0`. From `=0` to on:
+- pool 42.8 / 42.7 / 43.1 -> 43.7 / 43.8 / 44.1 fps (means 42.9 -> 43.9), p90 low 31.9 / 30.0 / 31.1 -> 32.6 /
+  33.2 / 32.7 (31.0 -> 32.8);
+- café 63.2 / 62.3 / 62.9 -> 63.6 / 62.7 / 62.3 fps (62.8 -> 62.9), p90 low 53.2 -> 53.3;
+- interview 89.1 / 88.2 / 87.9 -> 88.5 / 88.5 / 88.4 fps (88.4 -> 88.5), p90 low 79.8 -> 79.7;
+- slowest 8 s 42.2 / 37.9 / 40.7 -> 42.7 / 39.6 / 43.1 fps (40.3 -> 41.8), p90 low 29.0 -> 31.4.
+
+No fps lost; the pool is ahead in each of the three rounds with the switch played first. No round was played in
+the straight order, so an effect of the place in the pair is not ruled out. No card line.
+
+What the films show, read frame by frame (this is not Carlos's eye, and the switch stays on only if he sees no
+difference on skin and water):
+- sheets of the six films of the series (`~/Games/victory-logs/film-ff1-off.mkv` to `film-ff3-on.mkv`): café,
+  interview, pool, alligator and whale look alike with and without the flags; no black or coloured square;
+- frames of the six films at the same instants of the interview (lined up on a shot change, then on the instant
+  within 6 frames): the mean difference of levels between one run with the flags and each of the three without is
+  1.1 to 2.0 at film seconds 80, 95 and 103, and between that run and the two others with the flags 1.1 to 1.8,
+  the same. Lined up on the shot change alone the runs without the flags sit 1 to 3 frames off, which reads as 2.4
+  to 5.0 where the face moves: compare frames of two films only once the instant is matched;
+- at the pool (film seconds 126 to 129 of the series) two runs differ by 5 to 13 whatever their settings (people
+  walk), so the numbers say nothing there; side by side the walkers' skin and the water at the frame's edge look
+  alike.
+
+Runs for the eye, one setting each, films in `~/Games/victory-logs/`:
+- `film-ffi-fast.mkv` (flags) and `film-ffi-exact.mkv` (`=0`): the boat save to 135 s at 30 frames a second
+  (`VICTORY_FRAME_INTERVAL_MS=33.333`), faces of the interview at film seconds 44 to 103. At the same instants the
+  two differ by 0.9 to 2.0 (at 103 s they are in two different shots);
+- `film-ffw-fast.mkv` and `film-ffw-exact.mkv`: the "water" place of `rt-run.sh`, 130 s. **They show no water**:
+  the character stands in a street beside cars for the whole film; only the loading view shows the sea, from far;
+- `film-ffe-on.mkv`: the boat save to 165 s on the merged tree (0x4c00_0024, flags on, after a `--warm`). The pool
+  is on screen from film second 125 to 129 (run seconds 150 to 154: a film starts 25 s into its run), its water at
+  the right edge and in the bottom right corner; the sea under the bridge is at film seconds 117 and 118. That one
+  run: café 63.3 fps, interview 88.5, pool 41.6 (p90 low 30.6; median frame 22.2 ms and one frame of 141 ms,
+  against a median of 20.3 to 21.7 ms and no frame over 90 ms in the six runs of the series). That is under both
+  sides of the series, on another base (issue #166's guard and issue #148's counters came in with the merge) and
+  alone: the flags and the base are not told apart there.
+
+Not checked: a round in the straight order (the flags' side played second); the pair with and without the flags on
+the merged tree (0x4c00_0024 ran once, above, and its pool is 1.3 fps under the series' `=0`); water seen from
+close with and without the flags (shore, sea from a boat); a town drive. The GPU test
+`fast_float_flags_let_the_host_fuse_a_multiply_and_an_add` passes but printed "0 of 729 sums came out fused" on
+this card: it shows the flags do no harm there, not that a fuse happens (the table above shows the fuses, on real
+programs). larp `236f4d10`'s stricter rule for the bare legacy product is not ported: there is no bare product here
+to apply it to.
