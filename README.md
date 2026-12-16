@@ -318,13 +318,25 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   marked with one timestamp wherever the kind of work changes, in diagnostics builds
   (`VICTORY_CARD_MARKS=1`, off; issue #148). From iceboerg00/larp-amd PR #1364 (`keep_replaced`): a
   ray-tracing structure replaced at its title address held by the list that replaces it until its reset
-  (`VICTORY_HWRT_KEEP_REPLACED`, issue #165). From iceboerg00/larp-amd PR #1386 (vodka's `FAST_FP`
-  pass, made the default on AMD cards there): f32 adds, subtracts and multiplies written with LLVM's
-  `fast` flags outside what the position, the depth and tests for no number are computed from
-  (`VICTORY_FAST_FP`, issue #67).
+  (`VICTORY_HWRT_KEEP_REPLACED`, issue #165).
+  From larp's `crates/larp-shader/src/emit/rayquery.rs` (67f33f49d, #3586, ExzoTikStyle, and
+  3c5225dc3, #4550, cjt42554-crypto): a lifted ray query's t min brought to `+0` before the
+  order of its two ends is tested, and that order read from the ends' bits
+  (`VICTORY_HWRT_TMIN_CLAMP`, on; issue #166).
+
+  From iceboerg00/larp-amd PR #1322 (a847980d7, 1b679c163, 0785aff8d; after larpcity/larp #3450,
+  pedrovl97-netizen's patch, and Andrea Chiacchia's switch and release fix): `hairtables.rs`, the
+  hair resolve's two colour tables named at its dispatches and a copy into either read when it is
+  recorded, not at the submission (`VICTORY_HAIR_TABLES`, on; issue #66).
+  From iceboerg00/larp-amd PR #1386 (vodka's `FAST_FP` pass, made the default on AMD cards there):
+  f32 adds, subtracts and multiplies written with LLVM's `fast` flags outside what the position, the
+  depth and tests for no number are computed from (`VICTORY_FAST_FP`, issue #67).
 - **[VictoryX-dev/Revive](https://github.com/VictoryX-dev/Revive)** (Szabolcs05): the port of
   larp-amd's exact mesh output counts ours follows, without larp-amd's report buffer (PR #138,
   70b5a4b).
+- **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)**: a lifted ray query's ray
+  not traced when its origin or direction is infinite or its direction goes nowhere (34c733f0;
+  `VICTORY_HWRT_RAY_FINITE`, on; issue #166).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.

@@ -150,6 +150,13 @@ fn build() -> [u8; 32] {
             if !victory_shader::emit::rq_getters() {
                 bytes.extend_from_slice(b"VICTORY_RQ_GETTERS=0\0");
             }
+            // The guard's two parts of issue #166: only when off, as the others.
+            if !victory_shader::emit::hw_rt_tmin_clamp() {
+                bytes.extend_from_slice(b"VICTORY_HWRT_TMIN_CLAMP=0\0");
+            }
+            if !victory_shader::emit::hw_rt_ray_finite() {
+                bytes.extend_from_slice(b"VICTORY_HWRT_RAY_FINITE=0\0");
+            }
             let left = victory_shader::emit::hw_rt_leave();
             if !left.is_empty() {
                 bytes.extend_from_slice(format!("VICTORY_HWRT_LEAVE={}\0", left.join(",")).as_bytes());
