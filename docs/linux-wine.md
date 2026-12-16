@@ -5546,7 +5546,7 @@ three rounds:
 Films alike at the same instants (café, interview, pool; sa3 pair frame for frame), no card line. RADV's compiler most likely merged the repeated handles already, so the card runs about the same
 code either way; on by the rule for a change that may help elsewhere and costs nothing here.
 
-### Float arithmetic written with the `fast` flags on AMD cards (`VICTORY_FAST_FP`, on; issue #67, 2026-12-16; work in progress)
+### Float arithmetic written with the `fast` flags on AMD cards (`VICTORY_FAST_FP`, on; issue #67, 2026-12-16)
 
 The translator wrote a program's float adds, subtracts, multiplies and divisions without fast-math flags. For each
 such instruction vkd3d-proton's dxil-spirv adds the `NoContraction` decoration (1,600,921 of the 1,601,209 float
@@ -5574,7 +5574,7 @@ cards, which saves a compare and a select on Windows. Under RADV the guarded for
 `-3 x 0 = -0`; larp `236f4d10`). `legacy_mul` (`emit/lower.rs`) is unchanged.
 
 What the card's compiler makes of five hot programs of the boat save (`RADV_DEBUG=shaderstats`, the SPIR-V
-vkd3d-proton made and ACO's disassembly; base linux-wine 9ddf96d2ca against the pass on it; with `=0` the DXIL given
+vkd3d-proton made and ACO's disassembly; base linux-wine ceba596298 against the pass on it; with `=0` the DXIL given
 to vkd3d-proton is the base's byte for byte):
 
 | program | `NoContraction` | fused multiply-adds | operations | RADV "Instructions" | latency |
@@ -5589,6 +5589,9 @@ to vkd3d-proton is the base's byte for byte):
 legacy multiply-add cannot be half of one, hence the two programs where it rises.) The legacy products stay legacy
 products, alone or fused (`v_fma_dx9_zero_f32`). So the change acts, by 0 to 1.5 % of these programs' instructions.
 
-Not done yet: the count over the whole archive, the new `TRANSLATOR_VERSION` (unchanged in this state, so a cache
-made by it must not be kept), the series at the boat save, the films, and the runs for the eye at the sea shore and
-at the interview. The switch stays on only if no fps is lost and the picture shows no difference on skin and water.
+Whole archive (`VICTORY_HWRT=1`, counted on 0x4c00_0026 over the base's cache): 22,399 of 25,694 translations
+change, the 195 refusals stay the same, no new one. `TRANSLATOR_VERSION` 0x4c00_0023 (the number was given out
+ahead with those of the other branches of the 2026-12-15 watch).
+
+Not done yet: the series at the boat save, the films, and the runs for the eye at the sea shore and at the
+interview. The switch stays on only if no fps is lost and the picture shows no difference on skin and water.

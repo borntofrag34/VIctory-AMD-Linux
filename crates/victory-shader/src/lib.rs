@@ -86,8 +86,17 @@ pub mod structure;
 /// when off: an immediate sampler's handle is made once in the entry block for
 /// each (slot, comparison) and reused (tyr0nsur/Darner d776246a, from Paliton's
 /// PR #438): 7,867 of 25,694 translations change, 195 refused as before (counted
-/// on 0x4c00_0016).)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_0026;
+/// on 0x4c00_0016);
+/// 0x4c00_0023 (issue #67; after 0x4c00_0026, its number was given out ahead
+/// with those of the other branches of the 2026-12-15 watch and never served
+/// before): `VICTORY_FAST_FP`, on, on an AMD RDNA host, told apart in the shader
+/// cache's key when a translation is without it: f32 adds, subtracts and
+/// multiplies carry LLVM's `fast` flags, but for what the position, the depth,
+/// the clip and cull distances and tests for no number are computed from, for
+/// divisions and for negations (iceboerg00/larp-amd PR #1386, vodka's `FAST_FP`
+/// pass): 22,399 of 25,694 translations change, 195 refused as before (counted
+/// on 0x4c00_0026).)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_0023;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
