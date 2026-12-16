@@ -86,8 +86,35 @@ pub fn stale_counts() -> (u64, u64, u64) {
 /// Not our executable: a rebuild of anything else used to translate every
 /// shader again.
 fn build() -> [u8; 32] {
-    build_for(victory_shader::emit::list_words())
+    build_for(words_translated())
 }
+
+/// `VICTORY_LIST_WORDS_SHADOW=1` (diagnostics builds; off; issue #148): the shaders are made from
+/// their translations without list words, as with `VICTORY_LIST_WORDS` off, and read their tables
+/// as without it; their translations with the words are made too, for the entries they name, and
+/// at each bind the host makes those entries' words as `VICTORY_LIST_WORDS=1` does and compares
+/// each with the slot the shader reads (`draw::index_tables`, `State::word_shadow`). Safe for the
+/// card: no shader reads a word. Not with `VICTORY_LIST_WORDS=1`.
+pub(crate) fn list_words_shadow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics")
+            && !victory_shader::emit::list_words()
+            && std::env::var("VICTORY_LIST_WORDS_SHADOW").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// Whether shaders are translated with list words: `VICTORY_LIST_WORDS=1`, or its shadow
+/// ([`list_words_shadow`]), which makes pipelines of their translations without them.
+fn words_translated() -> bool {
+    victory_shader::emit::list_words() || list_words_shadow()
+}
+
+/// In the key of translations whose table entries are read at fixed places
+/// (`VICTORY_LIST_WORDS=1`, `VICTORY_LISTS_SIGNATURE=K`): the entry of a scalar load counted
+/// once since 2026-12-16 (it was the load's offset twice: list words named the wrong views and
+/// the card hung, run pbe1-cnt). Translations made before do not come back.
+const ENTRIES_ONCE: &[u8] = b"table entries counted once\0";
 
 /// [`build`] with list words (`VICTORY_LIST_WORDS=1`, `victory_shader::emit::list_words`; off)
 /// asked for or not: `false` gives the key of the translations made without them, which a
@@ -214,6 +241,7 @@ fn build_for(words: bool) -> [u8; 32] {
         let k = victory_shader::emit::lists_consts();
         if k > 0 {
             bytes.extend_from_slice(format!("VICTORY_LISTS_SIGNATURE={k}\0").as_bytes());
+            bytes.extend_from_slice(ENTRIES_ONCE);
             // The graphics stages read them too (`VICTORY_LISTS_GRAPHICS=1`).
             if victory_shader::emit::lists_graphics() {
                 bytes.extend_from_slice(b"VICTORY_LISTS_GRAPHICS=1\0");
@@ -232,6 +260,7 @@ fn build_for(words: bool) -> [u8; 32] {
     // List words (`VICTORY_LIST_WORDS=1`; off): only when on, so the default keeps its key.
     if words {
         hash.update(b"VICTORY_LIST_WORDS=1\0");
+        hash.update(ENTRIES_ONCE);
     }
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
@@ -263,7 +292,7 @@ fn index_tables_unkeyed() -> bool {
 /// (`victory_shader::emit::SLOT_TABLES`) when `VICTORY_INDEX_TABLES` is on and
 /// it is not one of [`kept_from_lists`].
 fn translate_one(container: &[u8]) -> Result<HostShader, victory_shader::ShaderError> {
-    translate_with(container, victory_shader::emit::list_words())
+    translate_with(container, words_translated())
 }
 
 /// [`translate_one`] with list words (`VICTORY_LIST_WORDS=1`) asked for or not (`words`): never

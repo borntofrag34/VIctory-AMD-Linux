@@ -458,8 +458,12 @@ pub(crate) struct Stage {
     /// reads, as root constants (`draw::index_tables`).
     pub(crate) list_words: Option<u32>,
     /// Made from its translation without list words: the root signature could not hold them
-    /// ([`HostPipeline::new_with`]).
+    /// ([`HostPipeline::new_with`]), or their shadow is on.
     pub(crate) without_words: bool,
+    /// `VICTORY_LIST_WORDS_SHADOW=1` (`shader_cache::list_words_shadow`): made without its list
+    /// words, whose translation names some; the host makes them at each bind and compares each
+    /// with the slot the shader reads (`draw::index_tables`).
+    pub(crate) shadow_words: bool,
 }
 
 impl Stage {
@@ -515,7 +519,8 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
-        Self::new_with(shaders, g, [false; 2])
+        // The words' shadow: every stage from its translation without them.
+        Self::new_with(shaders, g, [crate::shader_cache::list_words_shadow(); 2])
     }
 
     /// [`HostPipeline::new`], stage i made from its translation without list words when
@@ -587,6 +592,9 @@ impl HostPipeline {
                 list_consts: None,
                 list_words: None,
                 without_words: without,
+                shadow_words: without
+                    && crate::shader_cache::list_words_shadow()
+                    && shader.translated().is_some_and(|w| !w.host.list_words.is_empty()),
             };
             // `VICTORY_LISTS_SIGNATURE`: the list words' parameter first among the root
             // views, where a program that reads its tables as lists has it (its first
@@ -637,22 +645,7 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
-            // `VICTORY_LIST_WORDS=1`: the slots of the views of the table entries the stage
-            // reads, as root constants, in whole rows of four as the shader declares them.
-            if !t.list_words.is_empty() {
-                stage.list_words = Some(params.len() as u32);
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        Constants: D3D12_ROOT_CONSTANTS {
-                            ShaderRegister: victory_shader::emit::LIST_CONSTS_REGISTER,
-                            RegisterSpace: USER_DATA_SPACE,
-                            Num32BitValues: victory_shader::emit::list_words_dwords(t.list_words.len()),
-                        },
-                    },
-                    ShaderVisibility: visibility,
-                });
-            }
+            stage.list_words = push_list_words(&mut params, &t.list_words, visibility);
             for (slots, kind, out) in [
                 (
                     &t.root_cbvs[..],
@@ -1206,6 +1199,33 @@ fn mesh_pipeline(
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
+}
+
+/// `VICTORY_LIST_WORDS=1`: the root parameter of a stage's list words (`HostShader::list_words`,
+/// the slots of the views of the table entries it reads) pushed on `params`, root constants at
+/// register `LIST_CONSTS_REGISTER` of `USER_DATA_SPACE` in whole rows of four, as the shader
+/// declares them; its index, which `draw::index_tables` sets them at. None: it reads none.
+fn push_list_words(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    words: &[(u8, u32)],
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> Option<u32> {
+    if words.is_empty() {
+        return None;
+    }
+    let at = params.len() as u32;
+    params.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: victory_shader::emit::LIST_CONSTS_REGISTER,
+                RegisterSpace: USER_DATA_SPACE,
+                Num32BitValues: victory_shader::emit::list_words_dwords(words.len()),
+            },
+        },
+        ShaderVisibility: visibility,
+    });
+    Some(at)
 }
 
 fn root_signature(
@@ -1768,6 +1788,45 @@ mod root_cost_tests {
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         }
+    }
+
+    /// List words (`VICTORY_LIST_WORDS=1`) are the parameter each stage names (`Stage::list_words`,
+    /// where `draw::index_tables` sets them): root constants at b1 of the user data's space, the
+    /// register and space the shader's constant buffer is bound at (`size_tests`, its `PSV0`
+    /// record), in whole rows of four, one parameter a stage, after its user data at b0; the
+    /// device takes such a signature (two stages' words at one register, each its visibility).
+    #[test]
+    fn list_words_are_the_parameter_each_stage_names() {
+        let user = |visibility| D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: USER_DATA_SPACE, Num32BitValues: 3 },
+            },
+            ShaderVisibility: visibility,
+        };
+        let mut params = vec![user(D3D12_SHADER_VISIBILITY_VERTEX)];
+        assert_eq!(push_list_words(&mut params, &[], D3D12_SHADER_VISIBILITY_VERTEX), None);
+        assert_eq!(params.len(), 1, "no parameter for a stage without words");
+        let vs = push_list_words(&mut params, &[(0, 0), (0, 2), (3, 5)], D3D12_SHADER_VISIBILITY_VERTEX);
+        params.push(user(D3D12_SHADER_VISIBILITY_PIXEL));
+        let ps = push_list_words(&mut params, &[(0, 1); 12], D3D12_SHADER_VISIBILITY_PIXEL);
+        assert_eq!((vs, ps), (Some(1), Some(3)));
+        for (at, n, visibility) in [(1usize, 3u32, D3D12_SHADER_VISIBILITY_VERTEX), (3, 12, D3D12_SHADER_VISIBILITY_PIXEL)] {
+            let p = &params[at];
+            assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+            assert_eq!(p.ShaderVisibility, visibility);
+            // SAFETY: a parameter of root constants.
+            let c = unsafe { p.Anonymous.Constants };
+            assert_eq!(
+                (c.ShaderRegister, c.RegisterSpace, c.Num32BitValues),
+                (victory_shader::emit::LIST_CONSTS_REGISTER, USER_DATA_SPACE, n.next_multiple_of(4))
+            );
+        }
+        assert_eq!(root_cost(&params), 3 + 4 + 3 + 12);
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        root_signature(&host.device, &params, &[], false).expect("the device takes the signature");
     }
 
     /// A constant costs a dword, a table 1, a root view 2: the list words as a root view

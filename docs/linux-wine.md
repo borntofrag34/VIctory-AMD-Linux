@@ -5621,3 +5621,11 @@ when on.
 The limits come from RADV's user SGPRs (16 in compute, 32 in the graphics stages): K = 8 in compute and K = 12 in the
 mesh, pixel and vertex stages stay in SGPRs (ISA of the heaviest pipelines at the pool), with no load of a push
 constant.
+
+The first run of the form hung the card (`pbe1-cnt`, 2026-12-16). A table entry's byte offset counted a scalar load's
+immediate offset twice, so the words named the views of other entries. The entry is now the load's offset from the
+table's dword counted once, and a marker in the cache's key keeps the earlier translations from coming back. Before
+the form runs again, `VICTORY_LIST_WORDS_SHADOW=1` (diagnostics builds only, refused with `VICTORY_LIST_WORDS=1`)
+makes every pipeline from the translations without words, as with the form off, so no shader reads a word. At each
+bind the host still makes the words and compares each with the slot the shader reads: the same slot, or the same
+descriptor bytes and raw twin, or a difference. It writes a line every 60 frames and logs the first 200 differences.

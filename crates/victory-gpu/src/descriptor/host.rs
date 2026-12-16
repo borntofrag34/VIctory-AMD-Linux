@@ -4737,10 +4737,20 @@ impl HostHeap {
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, kind) };
     }
 
-    #[cfg(test)]
-    pub(super) fn descriptor_bytes(&self, index: u32) -> Option<Vec<u8>> {
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) fn descriptor_bytes(&self, index: u32) -> Option<Vec<u8>> {
         let mut bytes = vec![0; self.step as usize];
         crate::host::read_into(self.cpu(index).ptr as *const u8, &mut bytes).then_some(bytes)
+    }
+
+    /// The bytes of slot `index`'s raw twin ([`raw_twins`]); None: it has none (`VICTORY_LIST_WORDS_SHADOW`).
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) fn twin_bytes(&self, index: u32) -> Option<Vec<u8>> {
+        if !self.has_twins(index) {
+            return None;
+        }
+        let mut bytes = vec![0; self.step as usize];
+        crate::host::read_into(self.cpu(self.raw + index).ptr as *const u8, &mut bytes).then_some(bytes)
     }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {

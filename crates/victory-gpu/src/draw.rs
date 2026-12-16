@@ -2385,6 +2385,7 @@ impl State {
             let made = if stage.lists.is_some()
                 || stage.list_consts.is_some()
                 || stage.list_words.is_some()
+                || stage.shadow_words
                 || crate::shader_cache::lists_sizes()
             {
                 self.index_tables(list, stage, t, compute)

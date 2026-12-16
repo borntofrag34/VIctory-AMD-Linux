@@ -2035,6 +2035,18 @@ fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
     (record.tag == tag).then_some(record)
 }
 
+/// A shader-visible view heap of `count` slots that allocates its own memory, as a title makes
+/// one, for the tests of other modules (`draw::index_tables`); released through its vtable.
+#[cfg(test)]
+pub(crate) fn test_view_heap(count: u32) -> Option<This> {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let desc = HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 1 };
+    let extended = Extended(desc, Placement { address: 0, size: 0 });
+    let mut h: This = std::ptr::null();
+    (create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut h) == crate::object::S_OK).then_some(h)
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_heap(
     _: This,

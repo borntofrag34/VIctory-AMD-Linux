@@ -41,6 +41,30 @@ pub(super) fn word(slot: u32, null: u32) -> u32 {
     if null == 0 { slot } else { slot.min(null) }
 }
 
+/// The heap slot a program translated without list words reads for entry `entry` of the table
+/// whose user-data dword is `dword`: the dword plus the entry's bytes, over 32 (the console code's
+/// `>> 5`). A list word ([`State::word_values`]) of a table read in place, or of a slot with no
+/// table (`State::user_value` gives such a table's dword as 0), is that slot.
+pub(super) fn read_index(dword: u32, entry: u32) -> u32 {
+    dword.wrapping_add(entry.wrapping_mul(32)) >> 5
+}
+
+/// How [`State::word_values`] found a list word (`VICTORY_LIST_WORDS=1`), for the shadow's
+/// counts (`VICTORY_LIST_WORDS_SHADOW=1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WordKind {
+    /// No table in the entry's slot: the slot [`read_index`] gives from dword 0.
+    Unbound,
+    /// A table outside the bound heaps: likewise.
+    Outside,
+    /// A table read in place: the title's slot.
+    InPlace,
+    /// A table made afresh, the entry's view met again in the recording: its dynamic slot.
+    Found,
+    /// A table made afresh, the entry's view made now in a dynamic slot of its own.
+    Made,
+}
+
 /// Words of a table read in place whose first slot is `first`, of a heap of `count` title
 /// slots, `n` the entries the shader names: at least [`DIRECT_WORDS`], the title's slots only,
 /// one at least.
@@ -125,6 +149,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let began = crate::shader_cache::lists_sizes().then(crate::clock::Instant::now);
         let made = self.tables(list, &t.tables, &t.host.half_views, compute);
+        #[cfg(feature = "diagnostics")]
+        if stage.shadow_words && made.iter().all(|m| m.1 != u32::MAX) {
+            self.word_shadow(list, stage, t, compute, &made);
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(began) = began {
             let ns = began.elapsed().as_nanos() as u64;
@@ -369,8 +397,31 @@ impl State {
     /// none); an entry `u32::MAX`: no dynamic slot was free, the bind is dropped.
     fn word_tables(&mut self, list: &HostList, t: &Translated, compute: bool, param: u32) -> Few<(u8, u32), 16> {
         let mut made: Few<(u8, u32), 16> = Few::default();
-        let plan = &t.tables;
-        let half = &t.host.half_views[..];
+        let mut kinds = [WordKind::Unbound; 16];
+        let Some(words) = self.word_values(list, &t.tables, &t.host.half_views, &t.host.list_words, compute, &mut kinds) else {
+            made.push((0, u32::MAX));
+            return made;
+        };
+        let n = (victory_shader::emit::list_words_dwords(t.host.list_words.len()) as usize).min(words.len());
+        self.set_root_constants(list, compute, param, &words[..n]);
+        #[cfg(feature = "diagnostics")]
+        count::add_words(count::W_BINDS, 1);
+        made
+    }
+
+    /// The words of [`State::word_tables`] for the entries `entries` ((table slot, entry) each, as
+    /// `HostShader::list_words` gives them) of a program whose tables `plan` plans (its halves
+    /// `half`, `HostShader::half_views`), and how each was found (`kinds`). None: no dynamic slot
+    /// was free.
+    pub(super) fn word_values(
+        &mut self,
+        list: &HostList,
+        plan: &TablePlan,
+        half: &[(u8, u32)],
+        entries: &[(u8, u32)],
+        compute: bool,
+        kinds: &mut [WordKind; 16],
+    ) -> Option<[u32; 16]> {
         // Which tables `State::tables` would make afresh.
         let mut fresh = [0u64; 4];
         let is_fresh = |fresh: &[u64; 4], slot: u8| fresh[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
@@ -410,31 +461,32 @@ impl State {
             self.lists.words.slots.clear();
             self.lists.words.free = (0, 0, 0);
         }
-        let mut batch = None;
+        let mut batch: Option<crate::descriptor::host::TableBatchGuard> = None;
         let mut words = [0u32; 16];
         // The fresh tables that had an entry made in this bind: their title slots are a
         // table's, as `State::tables` marks them when it makes one.
         let mut stamped: Few<u8, 8> = Few::default();
-        for (i, &(slot, entry)) in t.host.list_words.iter().enumerate() {
+        for (i, &(slot, entry)) in entries.iter().enumerate() {
             let Some(w) = words.get_mut(i) else {
                 break;
             };
-            // What the shader reads without words: the table's dword plus the entry's bytes, over 32.
+            // What the shader reads without words: the table's dword plus the entry's bytes, over
+            // 32; the dword `State::user_value` gives a slot without a table, or with one outside
+            // the bound heaps, is 0.
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-                *w = entry;
+                (*w, kinds[i]) = (read_index(0, entry), WordKind::Unbound);
                 continue;
             };
             let Some(heap) = self.heap_of(table) else {
-                *w = entry;
+                (*w, kinds[i]) = (read_index(0, entry), WordKind::Outside);
                 continue;
             };
             let dword = (table - heap.start) as u32;
-            let in_place = dword.wrapping_add(entry.wrapping_mul(32)) >> 5;
             let handle = table + u64::from(entry) * 32;
             let host = match heap.host() {
                 Some(host) if is_fresh(&fresh, slot) && !heap.samplers() && dword.is_multiple_of(32) && heap.index(handle).is_some() => host,
                 _ => {
-                    *w = in_place;
+                    (*w, kinds[i]) = (read_index(dword, entry), WordKind::InPlace);
                     continue;
                 }
             };
@@ -456,13 +508,15 @@ impl State {
                 if let Some(kind) = kind {
                     self.word_walked(list, record, kind);
                 }
-                *w = index;
+                (*w, kinds[i]) = (index, WordKind::Found);
                 continue;
             }
             let Some(index) = self.word_slot(heap, host) else {
                 once!("no free dynamic slot for a list word: the bind is dropped");
-                made.push((0, u32::MAX));
-                return made;
+                if let Some(batch) = batch {
+                    batch.finish_into(&mut self.kept_dynamic);
+                }
+                return None;
             };
             // The title's slot of the entry, when its whole table lies in the title's slots.
             let n = group.map_or(0, |g| g.max_dword / 8).max(half.iter().filter(|h| h.0 == slot).map(|h| h.1 / 8).max().unwrap_or(0)) + 1;
@@ -491,16 +545,70 @@ impl State {
             if keep {
                 self.lists.words.slots.insert(key, (index, part));
             }
-            *w = index;
+            (*w, kinds[i]) = (index, WordKind::Made);
         }
         if let Some(batch) = batch {
             batch.finish_into(&mut self.kept_dynamic);
         }
-        let n = (victory_shader::emit::list_words_dwords(t.host.list_words.len()) as usize).min(words.len());
-        self.set_root_constants(list, compute, param, &words[..n]);
-        #[cfg(feature = "diagnostics")]
-        count::add_words(count::W_BINDS, 1);
-        made
+        Some(words)
+    }
+
+    /// `VICTORY_LIST_WORDS_SHADOW=1` (`crate::shader_cache::list_words_shadow`): the words
+    /// [`State::word_values`] makes for the entries the stage's translation with list words names,
+    /// each compared with the slot the shader reads now, its table's dword (`made`'s for a table
+    /// [`State::tables`] made afresh, else `State::user_value`'s) plus the entry's bytes, over 32:
+    /// the same slot, or the same descriptor bytes there (and in the raw twins), or a difference,
+    /// counted by how the word was found and logged (`count::shadow`). The shader reads no word.
+    #[cfg(feature = "diagnostics")]
+    fn word_shadow(&mut self, list: &HostList, stage: &Stage, t: &Translated, compute: bool, made: &Few<(u8, u32), 16>) {
+        let Some(worded) = stage.shader.translated() else {
+            return;
+        };
+        let entries = &worded.host.list_words[..worded.host.list_words.len().min(16)];
+        let mut kinds = [WordKind::Unbound; 16];
+        let Some(words) = self.word_values(list, &t.tables, &t.host.half_views, entries, compute, &mut kinds) else {
+            count::shadow_dropped();
+            return;
+        };
+        // The view heap the shader reads its slots in.
+        let host = match self.heaps[0] {
+            0 => None,
+            h => crate::descriptor::heap(h as This).host(),
+        };
+        for (i, &(slot, entry)) in entries.iter().enumerate() {
+            let fresh = made.iter().find(|m| m.0 == slot).map(|m| m.1);
+            let dword = fresh.unwrap_or_else(|| self.user_value(compute, slot, RootType::Table, 0));
+            let read = read_index(dword, entry);
+            let word = words[i];
+            let seen = if word == read {
+                count::Seen::Slot
+            } else {
+                match host {
+                    Some(host) => {
+                        let view = host.descriptor_bytes(word);
+                        let twin = host.twin_bytes(word) == host.twin_bytes(read);
+                        match (view.is_some() && view == host.descriptor_bytes(read), twin) {
+                            (true, true) => count::Seen::Bytes,
+                            (true, false) => count::Seen::Twin,
+                            (false, _) => count::Seen::Differs,
+                        }
+                    }
+                    None => count::Seen::Differs,
+                }
+            };
+            count::shadow(kinds[i], compute, seen, !dword.is_multiple_of(32));
+            if seen != count::Seen::Slot && seen != count::Seen::Bytes {
+                count::shadow_differs(|| {
+                    format!(
+                        "{} stage {:?} slot {slot} entry {entry}: word {word} ({:?}), the shader reads {read} (dword {dword}{}), {seen:?}",
+                        stage.shader.hash,
+                        t.host.stage,
+                        kinds[i],
+                        if fresh.is_some() { ", a table made afresh" } else { "" },
+                    )
+                });
+            }
+        }
     }
 
     /// A dynamic slot for a list word's view ([`State::word_tables`]): of the ones taken
@@ -869,6 +977,85 @@ mod count {
         );
     }
 
+    /// `VICTORY_LIST_WORDS_SHADOW=1` (`State::word_shadow`): how a word compares with the slot
+    /// the shader reads.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Seen {
+        /// The same slot.
+        Slot,
+        /// Another slot with the same descriptor bytes, and the same raw twin.
+        Bytes,
+        /// The same descriptor bytes, another raw twin.
+        Twin,
+        /// Other descriptor bytes.
+        Differs,
+    }
+
+    /// Words by how they were found (5), compute or graphics (2), and seen (4); then words of a
+    /// table whose dword is off 32 bytes, binds dropped (no dynamic slot), differences logged.
+    static S: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
+    static S_OFF: AtomicU64 = AtomicU64::new(0);
+    static S_DROPPED: AtomicU64 = AtomicU64::new(0);
+    static S_LOGGED: AtomicU64 = AtomicU64::new(0);
+    static S_FROM: AtomicU64 = AtomicU64::new(0);
+    static S_ALL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    /// See [`Seen`]: a line every [`FRAMES`] frames (whatever `VICTORY_CALL_KINDS`), and the
+    /// whole run's sums in it.
+    pub(super) fn shadow(kind: super::WordKind, compute: bool, seen: Seen, off: bool) {
+        let at = (kind as usize * 2 + usize::from(compute)) * 4 + seen as usize;
+        S[at].fetch_add(1, Relaxed);
+        S_ALL[seen as usize].fetch_add(1, Relaxed);
+        if off {
+            S_OFF.fetch_add(1, Relaxed);
+        }
+        let now = crate::frame::current();
+        let from = S_FROM.load(Relaxed);
+        if from == 0 {
+            let _ = S_FROM.compare_exchange(0, now.max(1), Relaxed, Relaxed);
+            return;
+        }
+        if now < from + FRAMES || S_FROM.compare_exchange(from, now, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let v: Vec<u64> = S.iter().map(|n| n.swap(0, Relaxed)).collect();
+        let names = ["unbound", "outside", "in place", "found", "made"];
+        let mut parts = Vec::new();
+        for (k, name) in names.iter().enumerate() {
+            for (d, domain) in ["graphics", "compute"].iter().enumerate() {
+                let c = &v[(k * 2 + d) * 4..][..4];
+                if c.iter().any(|&n| n > 0) {
+                    parts.push(format!("{name} {domain} {}/{}/{}/{}", c[0], c[1], c[2], c[3]));
+                }
+            }
+        }
+        let all = [0, 1, 2, 3].map(|i| S_ALL[i].load(Relaxed));
+        tracing::info!(
+            "list words' shadow (VICTORY_LIST_WORDS_SHADOW), {} frames (how found, domain: same slot/same bytes/twin differs/differs): {}; \
+             off 32 bytes {}, binds dropped {}; whole run: {} same slot, {} same bytes, {} twin differs, {} DIFFER",
+            now - from,
+            parts.join(", "),
+            S_OFF.swap(0, Relaxed),
+            S_DROPPED.swap(0, Relaxed),
+            all[0],
+            all[1],
+            all[2],
+            all[3],
+        );
+    }
+
+    /// See [`shadow`]: a bind whose words found no dynamic slot.
+    pub(super) fn shadow_dropped() {
+        S_DROPPED.fetch_add(1, Relaxed);
+    }
+
+    /// See [`shadow`]: the first 200 words that are not the slot or the bytes the shader reads.
+    pub(super) fn shadow_differs(what: impl FnOnce() -> String) {
+        if S_LOGGED.fetch_add(1, Relaxed) < 200 {
+            tracing::warn!("list words' shadow: a word differs: {}", what());
+        }
+    }
+
     /// A bind's lists written from `began` on: so many tables, or none could be (dropped).
     pub(super) fn bound(began: crate::clock::Instant, tables: Option<usize>) {
         if !on() {
@@ -994,5 +1181,131 @@ mod tests {
         // One at least, even at the end.
         assert_eq!(direct_len(3, 1000, 1000), 1);
         assert_eq!(direct_len(3, 2000, 1000), 1);
+    }
+}
+
+/// List words (`VICTORY_LIST_WORDS=1`, [`State::word_values`]) against the slots a shader reads
+/// without them (issue #148, after run pbe1-cnt hung the card).
+#[cfg(all(test, windows))]
+mod word_tests {
+    use super::*;
+    use victory_shader::{ResourceType, RootType, UsedResource};
+
+    fn entry(kind: ResourceType, offset: u32) -> UsedResource {
+        UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: offset,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 1,
+        }
+    }
+
+    fn release(h: This) {
+        crate::object::slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+    }
+
+    /// A slot with no table, or with one outside the bound heaps: the word is the slot a shader
+    /// without words reads, from the dword 0 `State::user_value` gives; a table read in place:
+    /// the title's slot it reads, its dword plus the entry's bytes, over 32.
+    #[test]
+    fn a_word_of_a_table_in_place_or_of_none_is_the_slot_read_without_words() {
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let list = device.new_list().expect("a host list");
+        let h = crate::descriptor::test_view_heap(8).expect("a view heap");
+        let title = crate::descriptor::heap(h);
+        let plan = TablePlan::new(&[entry(ResourceType::Srv, 0), entry(ResourceType::Srv, 16)], &[]);
+        let entries = [(1u8, 0u32), (1, 2)];
+        let mut state = State::default();
+        state.set_heaps(&[h]);
+        let mut seen = Vec::new();
+        for table in [None, Some(0x1000), title.handle(1)] {
+            if let Some(table) = table {
+                state.set_table(true, 1, table);
+            }
+            let mut kinds = [WordKind::Made; 16];
+            let words = state.word_values(&list, &plan, &[], &entries, true, &mut kinds).expect("words");
+            let dword = state.user_value(true, 1, RootType::Table, 0);
+            assert_eq!(words[..2], [read_index(dword, 0), read_index(dword, 2)], "{table:?}");
+            seen.push((dword, [words[0], words[1]], [kinds[0], kinds[1]]));
+        }
+        drop(state);
+        release(h);
+        assert_eq!(
+            seen,
+            [
+                (0, [0, 2], [WordKind::Unbound; 2]),
+                (0, [0, 2], [WordKind::Outside; 2]),
+                (32, [1, 3], [WordKind::InPlace; 2]),
+            ]
+        );
+    }
+
+    /// A table `State::tables` makes afresh (a constant buffer in it): each entry's word is a
+    /// dynamic slot of its own whose descriptor, and raw twin, are those of the table's slot the
+    /// shader reads without words; met again in the recording, the same slots.
+    #[test]
+    fn a_fresh_tables_words_hold_its_views_and_their_raw_twins() {
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let list = device.new_list().expect("a host list");
+        let h = crate::descriptor::test_view_heap(4).expect("a view heap");
+        let title = crate::descriptor::heap(h);
+        let (s0, s1) = (title.handle(0).unwrap(), title.handle(1).unwrap());
+        // A constant buffer view in the first slot and a raw view of a placed buffer in the
+        // second, over memory the host copies.
+        let memory = [0u64; 64];
+        let address = memory.as_ptr() as u64;
+        let key = memory.as_ptr() as usize;
+        crate::shadow::register(key, address, 512);
+        crate::descriptor::create_cbv(std::ptr::null(), &[address as u32, (address >> 32) as u32, 256, 0], s0);
+        let resource = [1, 0, 0, 0, 512, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        let mut words = [0u32; 16];
+        words[..10].copy_from_slice(&[10, 1, 5768, 0, 0, 0, 64, 0, 0, 0]);
+        (words[10], words[11]) = (address as u32, (address >> 32) as u32);
+        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &words, s1);
+        let plan = TablePlan::new(&[entry(ResourceType::Cbv, 0), entry(ResourceType::Srv, 8)], &[]);
+        let entries = [(1u8, 0u32), (1, 1)];
+        let mut state = State::default();
+        state.set_heaps(&[h]);
+        state.set_table(true, 1, s0);
+        let made = state.tables(&list, &plan, &[], true);
+        let [(1, dword)] = made[..] else {
+            panic!("one fresh table for root parameter 1, not {:?}", &made[..]);
+        };
+        assert_ne!(dword, u32::MAX, "the table found no dynamic slots");
+        let host = title.host().expect("a host view heap");
+        let mut found = Vec::new();
+        for _ in 0..2 {
+            let mut kinds = [WordKind::Unbound; 16];
+            let words = state.word_values(&list, &plan, &[], &entries, true, &mut kinds).expect("words");
+            let mut each = Vec::new();
+            for (i, &(_, k)) in entries.iter().enumerate() {
+                let read = read_index(dword, k);
+                assert_ne!(words[i], read, "entry {k}: a slot of its own");
+                let view = host.descriptor_bytes(words[i]);
+                assert!(view.is_some(), "entry {k}: its bytes");
+                assert_eq!(view, host.descriptor_bytes(read), "entry {k}: the table's descriptor");
+                assert_eq!(host.twin_bytes(words[i]), host.twin_bytes(read), "entry {k}: the table's raw twin");
+                each.push((words[i], kinds[i]));
+            }
+            found.push(each);
+        }
+        drop(state);
+        release(h);
+        crate::shadow::unregister(key, address);
+        assert_eq!(found[0].iter().map(|f| f.1).collect::<Vec<_>>(), [WordKind::Made; 2]);
+        assert_eq!(found[1].iter().map(|f| f.1).collect::<Vec<_>>(), [WordKind::Found; 2]);
+        assert_eq!(
+            found[0].iter().map(|f| f.0).collect::<Vec<_>>(),
+            found[1].iter().map(|f| f.0).collect::<Vec<_>>(),
+            "met again: the same slots"
+        );
     }
 }

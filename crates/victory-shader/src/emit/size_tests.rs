@@ -431,11 +431,57 @@ fn a_programs_fixed_table_entries_are_read_through_list_words_only_when_asked() 
     entries.sort_unstable();
     assert_eq!(entries, vec![(0, 0), (0, 2)]);
     assert_ne!(plain.dxil, worded.dxil);
-    let has = |dxil: &[u8], name: &[u8]| dxil.windows(name.len()).any(|w| w == name);
-    assert!(has(&worded.dxil, b"ListConsts"), "the words' constant buffer is declared");
-    assert!(!has(&plain.dxil, b"ListConsts"));
+    // The words' constant buffer is bound at b1 of the user data's space (a `PSV0` record:
+    // CBV, space, lower and upper register, DXIL kind 13, flags), where the host's root
+    // parameter puts them (`pipeline::host`). (Its name is not in the bitcode as plain bytes.)
+    let bound = |dxil: &[u8]| {
+        use super::shader::{LIST_CONSTS_REGISTER, USER_DATA_SPACE};
+        let c = crate::dxbc::Container::parse(dxil).expect("a container");
+        let psv = c.part(crate::dxbc::FourCC::PSV0).expect("PSV0").data;
+        let record: Vec<u8> = [2, USER_DATA_SPACE, LIST_CONSTS_REGISTER, LIST_CONSTS_REGISTER, 13, 0]
+            .iter()
+            .flat_map(|w: &u32| w.to_le_bytes())
+            .collect();
+        psv.windows(record.len()).any(|w| w == record)
+    };
+    assert!(bound(&worded.dxil), "the words' constant buffer is declared");
+    assert!(!bound(&plain.dxil));
     // The setting is the translation's alone: the next one is plain again.
     assert_eq!(plain, after);
+}
+
+/// A list word's entry is the byte the load reads from the table's dword, counted once: a
+/// pointer moved 32 bytes on and loaded at offset 32 reads entry 2 (the first form added the
+/// load's offset twice and named entry 3, run pbe1-cnt hung the card on such words).
+#[test]
+fn a_list_words_entry_counts_the_loads_offset_once() {
+    use super::shader::with_list_words;
+    let words = [
+        0x8002_FF00u32, // s_add_u32 s2, s0, 32
+        32,
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xF408_0501, // s_load_dwordx4 s[20:23], s[2:3], 32: the UAV at byte 64
+        0xFA00_0020,
+        0xBE86_0300, // s_mov_b32 s6, s0
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], 0: the view at byte 0
+        0xFA00_0000,
+        0xE030_0004, // buffer_load_dword v5, off, s[8:11], 0 offset:4
+        0x8002_0500,
+        0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0x7E08_0204, // v_mov_b32 v4, s4
+        0x7E0A_0205, // v_mov_b32 v5, s5
+        0xE070_0000, // buffer_store_dword v4, off, s[20:23], 0
+        0x8005_0400,
+        0xBF81_0000, // s_endpgm
+    ];
+    super::shader::list_words_failed();
+    let worded = with_list_words(true, || build(&words, (4, 0))).expect("translates with list words");
+    assert!(!super::shader::list_words_failed(), "every entry is fixed");
+    let mut entries = worded.list_words.clone();
+    entries.sort_unstable();
+    assert_eq!(entries, vec![(0, 0), (0, 2)]);
 }
 
 /// An entry the program picks at run time (an offset in a register) fails the words: the

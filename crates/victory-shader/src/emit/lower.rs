@@ -9171,9 +9171,11 @@ impl<'a> Lower<'a> {
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let index = self.s.m.bin(c, Bin::LShr, addr, shift);
-        // The byte offset from the table's dword, when the code fixes it.
+        // The byte offset from the table's dword, when the code fixes it. The load's address
+        // (`a`, `resource::smem_address`) holds its immediate offset already: adding `offset`
+        // again read entry 4 for one at byte 64, and list words named the wrong views.
         let fixed = (a.dynamic.is_none() && matches!(soffset, Operand::Scalar { code: NULL, .. }))
-            .then(|| a.offset.wrapping_add(*offset as u32).wrapping_add(4 * u32::from(first)));
+            .then(|| a.offset.wrapping_add(4 * u32::from(first)));
         let slot = self.x.native.layout.get(a.param).map(|p| p.slot);
         Ok(self.listed(root, sampler, index, slot, fixed))
     }
