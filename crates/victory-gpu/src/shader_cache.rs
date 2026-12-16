@@ -150,6 +150,13 @@ fn build() -> [u8; 32] {
             if !victory_shader::emit::rq_getters() {
                 bytes.extend_from_slice(b"VICTORY_RQ_GETTERS=0\0");
             }
+            // The guard's two parts of issue #166: only when off, as the others.
+            if !victory_shader::emit::hw_rt_tmin_clamp() {
+                bytes.extend_from_slice(b"VICTORY_HWRT_TMIN_CLAMP=0\0");
+            }
+            if !victory_shader::emit::hw_rt_ray_finite() {
+                bytes.extend_from_slice(b"VICTORY_HWRT_RAY_FINITE=0\0");
+            }
             let left = victory_shader::emit::hw_rt_leave();
             if !left.is_empty() {
                 bytes.extend_from_slice(format!("VICTORY_HWRT_LEAVE={}\0", left.join(",")).as_bytes());
@@ -159,6 +166,11 @@ fn build() -> [u8; 32] {
         // only when off, so the translations of the default keep their key.
         if !victory_shader::emit::norm_split() {
             bytes.extend_from_slice(b"VICTORY_NORM_SPLIT=0\0");
+        }
+        // Immediate sampler handles made once in the entry block (`VICTORY_SAMPLER_ONCE`, on):
+        // only when off, so the default's translations keep their key.
+        if !victory_shader::emit::sampler_once() {
+            bytes.extend_from_slice(b"VICTORY_SAMPLER_ONCE=0\0");
         }
         // The same for a pixel program's kill as a discard (`VICTORY_KILL_CONTINUE=1`): unset
         // and `=0` are one set of translations.

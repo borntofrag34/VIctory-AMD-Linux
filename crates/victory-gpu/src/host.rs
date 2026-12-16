@@ -9546,6 +9546,26 @@ impl HostList {
         self.deferred().copies.push(Step::Fill(dst as usize, src, len, to));
     }
 
+    /// As [`HostList::defer_fill_buffer`], but done now: for title memory the
+    /// title writes again before the list is submitted (`crate::hairtables`).
+    /// False, and nothing done, if a step of this list ahead writes any of
+    /// the source, or may (title memory copies done on the CPU): that fill
+    /// must see it, at the submission.
+    pub(crate) fn fill_now(&self, dst: *mut u8, src: *const u8, len: usize) -> bool {
+        let (from, to) = (src as usize, src as usize + len);
+        let meet = |a: usize, n: usize| a < to && from < a + n;
+        let written = self.deferred().copies.iter().any(|step| match step {
+            &Step::Copy(d, _, n) | &Step::GpuWrite(_, d, n) => meet(d, n),
+            Step::Placed(p) => meet(p.dst, p.len),
+            Step::Run(_) => true,
+            _ => false,
+        });
+        if !written {
+            copy_mapped(dst, src, len, false);
+        }
+        !written
+    }
+
     /// Brings `[address, address + len)` of a buffer's host copy up to date
     /// when the list is submitted (once per range until a title copy
     /// intervenes), keeping the copy alive until the list is reset.

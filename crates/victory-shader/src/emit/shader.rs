@@ -292,6 +292,9 @@ pub(crate) struct Shader {
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
+    /// Immediate sampler handles made in the entry block, by (slot, comparison)
+    /// ([`super::sampler_once`]).
+    sampler_handles: Vec<(u32, bool, V)>,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
@@ -359,6 +362,7 @@ impl Shader {
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
+            sampler_handles: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_tlas: Vec::new(),
@@ -661,8 +665,20 @@ impl Shader {
     }
 
     /// The handle of immediate sampler `n` (a comparison sampler when its
-    /// bit in `cmp_samplers` is set).
+    /// bit in `cmp_samplers` is set): made once in the entry block and reused
+    /// ([`super::sampler_once`]; off: made anew in `block`).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+        let once = super::sampler_once();
+        let is_cmp = n < u64::BITS && self.cmp_samplers >> n & 1 != 0;
+        if once
+            && let Some(&(_, _, h)) = self
+                .sampler_handles
+                .iter()
+                .find(|&&(slot, c, _)| slot == n && c == is_cmp)
+        {
+            return h;
+        }
+        let block = if once { self.entry } else { block };
         let bind = [
             self.m.i32(n),
             self.m.i32(n),
@@ -679,12 +695,12 @@ impl Shader {
             217,
             &[bind, i, f],
         );
-        let cmp = if self.cmp_samplers >> n & 1 != 0 {
-            0x8000
-        } else {
-            0
-        };
-        self.annotate(block, h, 14 | cmp, 0)
+        let cmp = if is_cmp { 0x8000 } else { 0 };
+        let h = self.annotate(block, h, 14 | cmp, 0);
+        if once {
+            self.sampler_handles.push((n, is_cmp, h));
+        }
+        h
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
@@ -1757,5 +1773,28 @@ mod ray_query_tests {
             assert_eq!(out[8], 0, "GeometryIndex (non-opaque geom 0 must win over opaque geom 1)");
             assert_eq!(out[9], 0, "PrimitiveIndex");
         }
+    }
+}
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::*;
+
+    /// Darner d776246a's test (Paliton's PR #438): one handle per (slot, comparison), made in
+    /// the entry block whatever block asks.
+    #[test]
+    fn sampler_handle_is_cached_in_entry_block() {
+        let mut s = Shader::new(true);
+        let b1 = s.m.new_block();
+        let b2 = s.m.new_block();
+        let h1 = s.sampler_handle(b1, 2);
+        let h2 = s.sampler_handle(b2, 2);
+        assert_eq!(h1, h2);
+        assert_eq!(s.sampler_handles.len(), 1);
+        // The comparison flag tells the handles of one slot apart.
+        s.cmp_samplers = 1 << 2;
+        let h_cmp = s.sampler_handle(b1, 2);
+        assert_ne!(h_cmp, h1);
+        assert_eq!(s.sampler_handles.len(), 2);
     }
 }
