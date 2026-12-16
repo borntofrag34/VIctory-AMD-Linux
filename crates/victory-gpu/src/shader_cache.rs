@@ -86,6 +86,14 @@ pub fn stale_counts() -> (u64, u64, u64) {
 /// Not our executable: a rebuild of anything else used to translate every
 /// shader again.
 fn build() -> [u8; 32] {
+    build_for(victory_shader::emit::list_words())
+}
+
+/// [`build`] with list words (`VICTORY_LIST_WORDS=1`, `victory_shader::emit::list_words`; off)
+/// asked for or not: `false` gives the key of the translations made without them, which a
+/// pipeline whose root signature cannot hold a stage's words reads that stage from
+/// ([`host_shader_without_words`]).
+fn build_for(words: bool) -> [u8; 32] {
     // The view heap's null slot differs by host GPU: a translation cached
     // without the clamp must not be served (`host_settings` below).
     crate::descriptor::host::probe_view_limit();
@@ -221,6 +229,10 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    // List words (`VICTORY_LIST_WORDS=1`; off): only when on, so the default keeps its key.
+    if words {
+        hash.update(b"VICTORY_LIST_WORDS=1\0");
+    }
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
@@ -251,8 +263,19 @@ fn index_tables_unkeyed() -> bool {
 /// (`victory_shader::emit::SLOT_TABLES`) when `VICTORY_INDEX_TABLES` is on and
 /// it is not one of [`kept_from_lists`].
 fn translate_one(container: &[u8]) -> Result<HostShader, victory_shader::ShaderError> {
+    translate_with(container, victory_shader::emit::list_words())
+}
+
+/// [`translate_one`] with list words (`VICTORY_LIST_WORDS=1`) asked for or not (`words`): never
+/// for the programs whose tables the host reads by heap slot itself ([`kept_from_lists`]).
+fn translate_with(container: &[u8], words: bool) -> Result<HostShader, victory_shader::ShaderError> {
     let lists = victory_shader::emit::index_tables() && !kept_from_lists(container);
-    let translate = || victory_shader::emit::with_index_lists(lists, || victory_shader::emit::translate(container));
+    let words = words && !kept_from_lists(container);
+    let translate = || {
+        victory_shader::emit::with_list_words(words, || {
+            victory_shader::emit::with_index_lists(lists, || victory_shader::emit::translate(container))
+        })
+    };
     if !lists_sizes() {
         return translate();
     }
@@ -261,7 +284,28 @@ fn translate_one(container: &[u8]) -> Result<HostShader, victory_shader::ShaderE
         let stage = out.as_ref().map_or_else(|_| "refused".to_owned(), |s| format!("{:?}", s.stage));
         log_list_reads(container, lists, &stage, &reads);
     }
+    if words && let Ok(s) = &out {
+        // The words the program reads (0: its tables as without them).
+        let hash = blake3::hash(container).to_hex()[..16].to_owned();
+        tracing::info!(
+            "list words (VICTORY_LIST_WORDS, VICTORY_LISTS_SIZES): {hash} stage={:?} words={} {:?}",
+            s.stage,
+            s.list_words.len(),
+            s.list_words
+        );
+    }
     out
+}
+
+/// The translation of `container` without list words, from the cache when there is one (under
+/// the key of a build without them): for a stage whose words do not fit its pipeline's root
+/// signature (`pipeline::host`).
+pub(crate) fn host_shader_without_words(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| translate_with(c, false).map_err(|e| e.to_string());
+    match CACHE.get() {
+        Some(cache) => cached(cache, &build_for(false), container, translate, refresh_in_runs()),
+        None => translate(container),
+    }
 }
 
 /// `VICTORY_LISTS_SIZES=1` (diagnostics; off; issue #148): a line for each compute program
@@ -598,8 +642,22 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, dword);
         }
     }
+    // Only with list words (`VICTORY_LIST_WORDS=1`), after a tag no count of the part before
+    // can be: an entry without is as it was before them.
+    if !s.list_words.is_empty() {
+        word(&mut out, LIST_WORDS_TAG);
+        word(&mut out, s.list_words.len() as u32);
+        for &(slot, entry) in &s.list_words {
+            word(&mut out, u32::from(slot));
+            word(&mut out, entry);
+        }
+    }
     out
 }
+
+/// What starts the list words' part of an entry ([`encode`]): more structure views than any
+/// program has.
+const LIST_WORDS_TAG: u32 = 0x5744_4c4c;
 
 /// The shader and the build of the translator that made it.
 fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
@@ -674,13 +732,27 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
     let mut tlas_srvs = Vec::new();
-    if !r.0.is_empty() {
+    let tag_next = |r: &Reader| r.0.get(..4).is_some_and(|w| w == LIST_WORDS_TAG.to_le_bytes());
+    if !r.0.is_empty() && !tag_next(&r) {
         let n = r.word()? as usize;
         if n == 0 {
             return None;
         }
         for _ in 0..n {
             tlas_srvs.push((u8::try_from(r.word()?).ok()?, u8::try_from(r.word()?).ok()?, r.word()?));
+        }
+    }
+    let mut list_words = Vec::new();
+    if !r.0.is_empty() {
+        if r.word()? != LIST_WORDS_TAG {
+            return None;
+        }
+        let n = r.word()? as usize;
+        if n == 0 || n > 64 {
+            return None;
+        }
+        for _ in 0..n {
+            list_words.push((u8::try_from(r.word()?).ok()?, r.word()?));
         }
     }
     r.0.is_empty().then_some((
@@ -696,6 +768,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_indexed_views,
         half_views,
         tlas_srvs,
+        list_words,
         },
         made_by,
     ))
@@ -734,6 +807,7 @@ mod tests {
             }],
             half_views: vec![(0, 8), (4, 0)],
             tlas_srvs: vec![(240, 1, 16)],
+            list_words: Vec::new(),
         }
     }
 
@@ -768,6 +842,29 @@ mod tests {
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail, false).is_err());
+    }
+
+    /// List words (`VICTORY_LIST_WORDS=1`) come back, with structure views before them or
+    /// without, and an entry without either reads as before.
+    #[test]
+    fn list_words_come_back_with_or_without_structure_views() {
+        let mut both = shader();
+        both.list_words = vec![(1, 0), (1, 3), (4, 11)];
+        let mut words_only = both.clone();
+        words_only.tlas_srvs.clear();
+        let mut neither = shader();
+        neither.tlas_srvs.clear();
+        for s in [shader(), both, words_only, neither] {
+            let bytes = encode(&s, SOURCE);
+            let (back, made_by) = decode(&bytes).expect("decoded");
+            assert_eq!(back, s);
+            assert_eq!(made_by, SOURCE.as_bytes());
+        }
+        // An entry cut inside its words is a miss.
+        let mut cut = shader();
+        cut.list_words = vec![(1, 0), (1, 3)];
+        let bytes = encode(&cut, SOURCE);
+        assert!(decode(&bytes[..bytes.len() - 4]).is_none());
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {

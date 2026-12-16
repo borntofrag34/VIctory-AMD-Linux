@@ -453,13 +453,23 @@ pub(crate) struct Stage {
     /// The root parameter of `VICTORY_LISTS_SIGNATURE=K`'s K root constants
     /// ([`victory_shader::emit::lists_consts`]), bound at 0 (`draw::index_tables`).
     pub(crate) list_consts: Option<u32>,
+    /// The root parameter of its list words (`VICTORY_LIST_WORDS=1`,
+    /// `victory_shader::emit::list_words`): the slots of the views of the table entries it
+    /// reads, as root constants (`draw::index_tables`).
+    pub(crate) list_words: Option<u32>,
+    /// Made from its translation without list words: the root signature could not hold them
+    /// ([`HostPipeline::new_with`]).
+    pub(crate) without_words: bool,
 }
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        self.shader
-            .translated()
-            .expect("host pipelines are made from translated shaders")
+        let t = if self.without_words {
+            self.shader.translated_without_words()
+        } else {
+            self.shader.translated()
+        };
+        t.expect("host pipelines are made from translated shaders")
     }
 }
 
@@ -505,6 +515,13 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        Self::new_with(shaders, g, [false; 2])
+    }
+
+    /// [`HostPipeline::new`], stage i made from its translation without list words when
+    /// `without_words[i]` (`VICTORY_LIST_WORDS=1`): a root signature past 64 dwords is made again
+    /// with the stage that reads the most words without them, until it fits or none reads any.
+    fn new_with(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, without_words: [bool; 2]) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -556,8 +573,9 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility) in &stages {
-            let t = &shader.translated()?.host;
+        for (i, &(shader, visibility)) in stages.iter().enumerate() {
+            let without = without_words.get(i).copied().unwrap_or(false);
+            let t = &if without { shader.translated_without_words()? } else { shader.translated()? }.host;
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -567,6 +585,8 @@ impl HostPipeline {
                 lists: None,
                 lists_unread: false,
                 list_consts: None,
+                list_words: None,
+                without_words: without,
             };
             // `VICTORY_LISTS_SIGNATURE`: the list words' parameter first among the root
             // views, where a program that reads its tables as lists has it (its first
@@ -601,6 +621,7 @@ impl HostPipeline {
             let k = victory_shader::emit::lists_consts();
             if (compute.is_some() || victory_shader::emit::lists_graphics())
                 && k > 0
+                && t.list_words.is_empty()
                 && t.user_data.iter().any(|u| u.root == victory_shader::RootType::Table)
             {
                 stage.list_consts = Some(params.len() as u32);
@@ -611,6 +632,22 @@ impl HostPipeline {
                             ShaderRegister: victory_shader::emit::LIST_CONSTS_REGISTER,
                             RegisterSpace: USER_DATA_SPACE,
                             Num32BitValues: k,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
+            // `VICTORY_LIST_WORDS=1`: the slots of the views of the table entries the stage
+            // reads, as root constants, in whole rows of four as the shader declares them.
+            if !t.list_words.is_empty() {
+                stage.list_words = Some(params.len() as u32);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: victory_shader::emit::LIST_CONSTS_REGISTER,
+                            RegisterSpace: USER_DATA_SPACE,
+                            Num32BitValues: victory_shader::emit::list_words_dwords(t.list_words.len()),
                         },
                     },
                     ShaderVisibility: visibility,
@@ -734,6 +771,16 @@ impl HostPipeline {
         }
         let cost = root_cost(&params);
         if cost > 64 {
+            // `VICTORY_LIST_WORDS=1`: the stage that reads the most words, without them.
+            let most = (0..bound.len())
+                .filter(|&i| !bound[i].without_words && bound[i].list_words.is_some())
+                .max_by_key(|&i| bound[i].translated().host.list_words.len());
+            if let Some(i) = most {
+                let mut without = without_words;
+                without[i] = true;
+                tracing::info!(cost, ?shaders, stage = i, "host root signature past 64 dwords: a stage without its list words");
+                return Self::new_with(shaders, g, without);
+            }
             tracing::warn!(cost, ?shaders, "host root signature past 64 dwords");
         }
         #[cfg(feature = "diagnostics")]
@@ -750,9 +797,7 @@ impl HostPipeline {
                 return None;
             }
         };
-        let dxil = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice())
-        };
+        let dxil = |i: usize| bound.get(i).map(|s| s.translated().host.dxil.as_slice());
         let bytes_for_name = |i| dxil(i).unwrap_or_default();
         let code = |i| {
             dxil(i).map_or(D3D12_SHADER_BYTECODE::default(), |bytes| D3D12_SHADER_BYTECODE {
@@ -860,8 +905,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
+            let ps = bound.get(1).map(Stage::translated);
+            let vs = &bound.first()?.translated().host.dxil;
             match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),

@@ -76,6 +76,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
         tlas_srvs: Vec::new(),
+        list_words: lowered.list_words,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -403,6 +404,59 @@ fn a_compute_programs_tables_are_read_as_lists_only_when_asked() {
         // The user data is the same dword: the host gives it another value.
         assert_eq!(plain.user_data, listed.user_data, "twins {twins}");
     }
+}
+
+/// List words (`VICTORY_LIST_WORDS=1`, form (b) of issue #148): a program whose table entries
+/// are all fixed reads each one's slot from a root constant of its own, word i for the i-th
+/// entry it reads, in the list words' constant buffer; without them, as before.
+#[test]
+fn a_programs_fixed_table_entries_are_read_through_list_words_only_when_asked() {
+    use super::shader::with_list_words;
+    let load = [
+        0xF408_0201u32, // s_load_dwordx4 s[8:11], s[2:3], 0
+        0xFA00_0000,
+        0xE030_0004, // buffer_load_dword v5, off, s[8:11], 0 offset:4
+        0x8002_0500,
+        0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+        0xBE84_0380, // s_mov_b32 s4, 0
+    ];
+    let words = [TABLE, &load, STORE].concat();
+    let plain = build(&words, (4, 0)).expect("translates");
+    let worded = with_list_words(true, || build(&words, (4, 0))).expect("translates with list words");
+    assert!(!super::shader::list_words_failed(), "every entry is fixed");
+    let after = build(&words, (4, 0)).expect("translates");
+    assert!(plain.list_words.is_empty());
+    // The UAV at byte 64 (entry 2) and the view at byte 0 (entry 0) of the table in s0.
+    let mut entries = worded.list_words.clone();
+    entries.sort_unstable();
+    assert_eq!(entries, vec![(0, 0), (0, 2)]);
+    assert_ne!(plain.dxil, worded.dxil);
+    let has = |dxil: &[u8], name: &[u8]| dxil.windows(name.len()).any(|w| w == name);
+    assert!(has(&worded.dxil, b"ListConsts"), "the words' constant buffer is declared");
+    assert!(!has(&plain.dxil, b"ListConsts"));
+    // The setting is the translation's alone: the next one is plain again.
+    assert_eq!(plain, after);
+}
+
+/// An entry the program picks at run time (an offset in a register) fails the words: the
+/// program is translated again without them (`emit::translate`).
+#[test]
+fn an_entry_picked_at_run_time_fails_the_list_words() {
+    use super::shader::with_list_words;
+    let load = [
+        0xBE8C_03FFu32, // s_mov_b32 s12, 32
+        32,
+        0xF408_0201, // s_load_dwordx4 s[8:11], s[2:3], s12
+        0x1800_0000,
+        0xE030_0004, // buffer_load_dword v5, off, s[8:11], 0 offset:4
+        0x8002_0500,
+        0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+        0xBE84_0380, // s_mov_b32 s4, 0
+    ];
+    let words = [TABLE, &load, STORE].concat();
+    super::shader::list_words_failed();
+    let _ = with_list_words(true, || build(&words, (8, 0)));
+    assert!(super::shader::list_words_failed(), "a read at an offset in a register");
 }
 
 /// Every read of the lists is at a word place clamped to the chunk they lie in

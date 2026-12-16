@@ -36,6 +36,7 @@ fn probe() {
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
             tlas_srvs: Vec::new(),
+            list_words: Vec::new(),
         };
         let (root, pso) = match host.compute_pipeline(&shader) {
             Ok(made) => made,

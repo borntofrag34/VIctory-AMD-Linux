@@ -126,7 +126,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     LIST_WORDS, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    LIST_CONSTS_REGISTER, constants_raw, index_tables, lists_consts, lists_fixed, lists_graphics, lists_probe, lists_probe_mode, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit, with_index_lists, with_list_reads, ListRead,
+    LIST_CONSTS_REGISTER, constants_raw, index_tables, list_words, list_words_dwords, list_words_limit, lists_consts, lists_fixed, lists_graphics, lists_probe, lists_probe_mode, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit, with_index_lists, with_list_reads, with_list_words, ListRead,
 };
 
 /// The loop limit without an override: 2^20.
@@ -490,6 +490,12 @@ pub struct HostShader {
     /// [`HostShader::root_srvs`] too; the host binds there the top level it
     /// built at the title address that the table's entry names.
     pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// `VICTORY_LIST_WORDS=1` ([`list_words`]): the table entries the shader reads through list
+    /// words, word i the i-th, as (root parameter of the table, entry: its byte offset over 32).
+    /// The host passes in word i the slot of that entry's view, as root constants (register
+    /// [`LIST_CONSTS_REGISTER`] of [`USER_DATA_SPACE`], [`list_words_dwords`] of them). Empty: the
+    /// shader reads its tables as without the words.
+    pub list_words: Vec<(u8, u32)>,
 }
 
 impl HostShader {
@@ -534,8 +540,26 @@ pub struct UserData {
 /// numbers they compute (`lower::with_mask_ops_on_numbers`), and only such
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
+///
+/// With list words asked for (`shader::with_list_words`, [`list_words`]), a program that cannot
+/// take them (an entry picked at run time, too many entries, descriptors picked by root
+/// constants, or refused with them) is translated once more without them, as with them off.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _program = leads::program(container);
+    if !shader::list_words_on() {
+        return translate_tried(container);
+    }
+    shader::list_words_failed();
+    let out = translate_tried(container);
+    let failed = shader::list_words_failed();
+    match out {
+        Ok(s) if !failed && (s.list_words.is_empty() || s.root_indexed_views.is_empty()) => Ok(s),
+        _ => shader::with_list_words(false, || translate_tried(container)),
+    }
+}
+
+/// [`translate`] without its list words' second try.
+fn translate_tried(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -1128,6 +1152,7 @@ fn emit_program(
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
         tlas_srvs: l.tlas_srvs,
+        list_words: l.list_words,
     };
     Ok((shader, wave_size))
 }
@@ -2022,6 +2047,7 @@ mod tests {
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
         tlas_srvs: Vec::new(),
+        list_words: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2036,6 +2062,7 @@ mod tests {
                 root_indexed_views: Vec::new(),
                 half_views: Vec::new(),
         tlas_srvs: Vec::new(),
+        list_words: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2922,6 +2949,7 @@ mod tests {
             root_indexed_views: Vec::new(),
             half_views: l.half_views,
         tlas_srvs: l.tlas_srvs,
+        list_words: l.list_words,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3060,6 +3088,7 @@ mod tests {
                 root_indexed_views: Vec::new(),
                 half_views: l.half_views,
         tlas_srvs: l.tlas_srvs,
+        list_words: l.list_words,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -3210,6 +3239,7 @@ mod tests {
                 root_indexed_views: Vec::new(),
                 half_views: l.half_views,
         tlas_srvs: l.tlas_srvs,
+        list_words: l.list_words,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3669,6 +3699,7 @@ mod barycentric_tests {
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
         tlas_srvs: Vec::new(),
+        list_words: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

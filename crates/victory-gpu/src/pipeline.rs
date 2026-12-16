@@ -77,6 +77,10 @@ pub(crate) struct Shader {
     pub(crate) skin: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// Its translation without list words (`VICTORY_LIST_WORDS=1`), made when a pipeline's root
+    /// signature cannot hold its words ([`Shader::translated_without_words`]).
+    #[cfg(windows)]
+    without_words: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -144,6 +148,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 skin: stage != "compute" && crate::ambient::skin_named(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                without_words: OnceLock::new(),
             })
         })
         .clone()
@@ -212,6 +218,36 @@ impl Shader {
             })
             .as_ref()
     }
+
+    /// Its translation without list words (`VICTORY_LIST_WORDS=1`): for a pipeline whose root
+    /// signature cannot hold this stage's words (`pipeline::host`). The translation itself when it
+    /// reads none.
+    pub(crate) fn translated_without_words(&self) -> Option<&Translated> {
+        let t = self.translated()?;
+        if t.host.list_words.is_empty() {
+            return Some(t);
+        }
+        self.without_words
+            .get_or_init(|| {
+                let done = crate::shader_cache::host_shader_without_words(&self.container)
+                    .and_then(|host| translated_from(&self.container, host));
+                match &done {
+                    Ok(_) => tracing::info!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        "shader translated without its list words, which its pipeline's root signature cannot hold"
+                    ),
+                    Err(e) => tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader does not translate without its list words; its pipeline is not made"
+                    ),
+                }
+                done.ok()
+            })
+            .as_ref()
+    }
 }
 
 #[cfg(windows)]
@@ -227,7 +263,7 @@ impl Shader {
 
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
-    use victory_shader::{Container, FourCC, HwStage};
+    use victory_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
@@ -236,6 +272,28 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         None => Vec::new(),
     };
     let host = crate::shader_cache::host_shader(container)?;
+    translated_from_programs(programs, host)
+}
+
+/// [`translate`] with the translation `host` of `container` given.
+#[cfg(windows)]
+fn translated_from(container: &[u8], host: victory_shader::emit::HostShader) -> Result<Translated, String> {
+    use victory_shader::{Container, FourCC};
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+        Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    translated_from_programs(programs, host)
+}
+
+/// [`translate`] with the container's programs and its translation given.
+#[cfg(windows)]
+fn translated_from_programs(
+    programs: Vec<victory_shader::NativeProgram>,
+    host: victory_shader::emit::HostShader,
+) -> Result<Translated, String> {
+    use victory_shader::HwStage;
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),

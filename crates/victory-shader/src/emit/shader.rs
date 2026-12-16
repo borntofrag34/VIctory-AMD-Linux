@@ -379,6 +379,67 @@ pub fn lists_graphics() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_LISTS_GRAPHICS").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `VICTORY_LIST_WORDS=1` (off; issue #148, form (b) step 1): a program whose every read of a table
+/// of views names an entry the code fixes, and that reads few enough of them ([`list_words_limit`]),
+/// reads each entry's view at the slot a root constant gives (register [`LIST_CONSTS_REGISTER`] of
+/// [`USER_DATA_SPACE`], word i for the i-th entry it reads, `HostShader::list_words`), not at the
+/// slot its table's dword plus the entry's offset gives: the host passes the slots of the entries'
+/// views as root constants and makes no table for the program (`draw::index_tables`). Any other
+/// program is translated as without it. Part of the translation: the shader cache keys on it when on.
+pub fn list_words() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LIST_WORDS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The most list words ([`list_words`]) a program of `stage` reads: what the driver keeps in user
+/// SGPRs beside the stage's own (RADV 26: 16 user SGPRs in compute, 32 in the graphics stages;
+/// K = 8 compute and K = 12 graphics measured there, issue #148).
+pub fn list_words_limit(stage: crate::native::HwStage) -> u32 {
+    if stage == crate::native::HwStage::Cs { 8 } else { 12 }
+}
+
+/// The root constants a program's `n` list words take: whole rows of four (the constant buffer
+/// they are read from is declared so).
+pub fn list_words_dwords(n: usize) -> u32 {
+    (n as u32).next_multiple_of(4)
+}
+
+/// The size [`Shader::list_word`]'s handle is annotated with until `finish` knows the words
+/// (no other handle has it).
+const LIST_WORDS_PLACEHOLDER: u32 = u32::MAX - 1;
+
+thread_local! {
+    /// The translation on this thread reads list words ([`with_list_words`]).
+    static LIST_WORDS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A read of a table of views the words cannot take (an entry picked at run time, past
+    /// [`list_words_limit`]): the program is translated again without them.
+    static LIST_WORDS_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a translation) with list words ([`list_words`]) when `on`: the host asks for it per
+/// container, [`list_words`] on and not a program whose tables it reads by heap slot itself.
+pub fn with_list_words<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let before = LIST_WORDS_ON.with(|l| l.replace(on));
+    let out = f();
+    LIST_WORDS_ON.with(|l| l.set(before));
+    out
+}
+
+/// See [`with_list_words`].
+pub(crate) fn list_words_on() -> bool {
+    LIST_WORDS_ON.with(std::cell::Cell::get)
+}
+
+/// See [`LIST_WORDS_FAILED`].
+pub(crate) fn list_words_fail() {
+    LIST_WORDS_FAILED.with(|f| f.set(true));
+}
+
+/// Whether a read failed the words since the last call ([`LIST_WORDS_FAILED`]), cleared.
+pub(crate) fn list_words_failed() -> bool {
+    LIST_WORDS_FAILED.with(|f| f.replace(false))
+}
+
 /// A read of a table of views ([`with_list_reads`]): its root parameter, the byte offset from the
 /// table's dword when the code fixes it, and the DXIL resource kind of the handle made from it
 /// with the UAV bit (`0x1000`; 0: not a handle, a view's address or stride).
@@ -458,6 +519,11 @@ pub(crate) struct Shader {
     pub list_consts: u32,
     list_consts_handle: Option<V>,
     pub list_consts_all: bool,
+    /// [`list_words`]: the entries read through list words, word i the i-th (root parameter,
+    /// entry), and each word's value and their handle, made in the entry block.
+    pub list_words: Vec<(u8, u32)>,
+    list_word_values: Vec<Option<V>>,
+    list_words_handle: Option<V>,
     /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
@@ -530,6 +596,9 @@ impl Shader {
             list_consts: 0,
             list_consts_handle: None,
             list_consts_all: false,
+            list_words: Vec::new(),
+            list_word_values: Vec::new(),
+            list_words_handle: None,
             samplers: 0,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
@@ -632,6 +701,44 @@ impl Shader {
         let h = self.annotate(block, h, 13, (k * 4).next_multiple_of(16));
         self.list_consts_handle = Some(h);
         h
+    }
+
+    /// List word `n` ([`list_words`]): row `n / 4` of the list words' constant buffer (register
+    /// [`LIST_CONSTS_REGISTER`] of [`USER_DATA_SPACE`], declared in `finish` with as many rows as
+    /// the words take), read once in the entry block.
+    pub fn list_word(&mut self, n: u32) -> V {
+        let n = n as usize;
+        if let Some(Some(v)) = self.list_word_values.get(n) {
+            return *v;
+        }
+        let h = match self.list_words_handle {
+            Some(h) => h,
+            None => {
+                let bind = [
+                    self.m.i32(LIST_CONSTS_REGISTER),
+                    self.m.i32(LIST_CONSTS_REGISTER),
+                    self.m.i32(USER_DATA_SPACE),
+                    self.m.i8(2), // CBV
+                ];
+                let bind = self.m.aggregate(self.t.bind, &bind);
+                let block = self.entry;
+                let (i, f) = (self.m.i32(LIST_CONSTS_REGISTER), self.m.bool(false));
+                let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, i, f]);
+                // The size is known in `finish`, which fixes this placeholder.
+                let h = self.annotate(block, h, 13, LIST_WORDS_PLACEHOLDER);
+                self.list_words_handle = Some(h);
+                h
+            }
+        };
+        let block = self.entry;
+        let row = self.m.i32((n / 4) as u32);
+        let r = self.op(block, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.t.cbuf_ret, 59, &[h, row]);
+        let v = self.m.extract(block, r, (n % 4) as u32);
+        if self.list_word_values.len() <= n {
+            self.list_word_values.resize(n + 1, None);
+        }
+        self.list_word_values[n] = Some(v);
+        v
     }
 
     /// The handle of the root CBV of root parameter `slot`, made in the
@@ -993,6 +1100,16 @@ impl Shader {
         }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        if !self.list_words.is_empty() {
+            // `list_words`: declared as `lists_consts`' root constants are, as many rows as the
+            // words take.
+            self.list_consts = list_words_dwords(self.list_words.len());
+            let old = [self.m.i32(13), self.m.i32(LIST_WORDS_PLACEHOLDER)];
+            let old = self.m.aggregate(self.t.props, &old);
+            let new = [self.m.i32(13), self.m.i32(self.list_consts * 4)];
+            let new = self.m.aggregate(self.t.props, &new);
+            self.m.replace_const(old, new);
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).

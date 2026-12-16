@@ -109,6 +109,7 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
         root_indexed_views: res.root_indexed_views,
         half_views: Vec::new(),
         tlas_srvs: Vec::new(),
+        list_words: Vec::new(),
     };
     match validator::Validator::load(validator::Validator::default_path().as_deref()) {
         Ok(mut v) => {

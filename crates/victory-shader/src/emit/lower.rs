@@ -78,6 +78,8 @@ pub(crate) struct Lowered {
     pub half_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::tlas_srvs`].
     pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// See [`super::HostShader::list_words`].
+    pub list_words: Vec<(u8, u32)>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -3080,6 +3082,7 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
+        let list_words = self.s.list_words.clone();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         let mesh_shape = self.mesh_shape_now();
@@ -3091,6 +3094,7 @@ impl<'a> Lower<'a> {
             root_uavs,
             half_views,
             tlas_srvs,
+            list_words,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -9192,14 +9196,18 @@ impl<'a> Lower<'a> {
     /// when the code fixes it, for `VICTORY_LISTS_SIZES` (`super::shader::with_list_reads`)
     /// and `VICTORY_LISTS_SIGNATURE=K` (`super::shader::lists_consts`).
     fn listed(&mut self, root: RootType, sampler: bool, index: V, slot: Option<u8>, fixed: Option<u32>) -> V {
+        let words = super::shader::list_words_on();
         if sampler
             || root != RootType::Table
-            || self.x.native.stage != HwStage::Cs && !super::shader::lists_graphics()
+            || self.x.native.stage != HwStage::Cs && !super::shader::lists_graphics() && !words
         {
             return index;
         }
         if let Some(slot) = slot {
             super::shader::note_list_read(slot, fixed);
+        }
+        if words && !self.lists_tables() {
+            return self.list_word(index, slot, fixed);
         }
         let k = super::shader::lists_consts();
         if k > 0 && !self.lists_tables() {
@@ -9235,6 +9243,31 @@ impl<'a> Lower<'a> {
         let byte = self.s.m.bin(c, Bin::Shl, index, two);
         let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
         self.raw_dwords(h, byte, 1)[0]
+    }
+
+    /// `VICTORY_LIST_WORDS=1` (`super::shader::list_words`): the slot of entry `fixed / 32` of the
+    /// table in root parameter `slot`, which the host passes as list word i, the i-th entry the
+    /// program reads, in place of `index` (that table's dword plus the entry's offset, over 32).
+    /// A read the words cannot take (an entry picked at run time, one past the stage's
+    /// `list_words_limit`) fails them: the program is translated again without them.
+    fn list_word(&mut self, index: V, slot: Option<u8>, fixed: Option<u32>) -> V {
+        let (Some(slot), Some(fixed)) = (slot, fixed) else {
+            super::shader::list_words_fail();
+            return index;
+        };
+        let entry = fixed / 32;
+        let at = match self.s.list_words.iter().position(|&w| w == (slot, entry)) {
+            Some(at) => at,
+            None if self.s.list_words.len() < super::shader::list_words_limit(self.x.native.stage) as usize => {
+                self.s.list_words.push((slot, entry));
+                self.s.list_words.len() - 1
+            }
+            None => {
+                super::shader::list_words_fail();
+                return index;
+            }
+        };
+        self.s.list_word(at as u32)
     }
 
     /// `VICTORY_LISTS_SIGNATURE=K` (`super::shader::lists_consts`): `index` plus root

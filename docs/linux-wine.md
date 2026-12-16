@@ -5598,3 +5598,26 @@ against 10.40 and 10.42 ms): eight root constants read from SGPRs cost the card 
 binds (`pbc1-cnt`, lists on, 1,839 compute binds a frame), the programs whose tables need 8 fixed entries at most take
 55 % of the binds, 51 % of the table reads and 30 % of the tables made afresh (4: 37, 36 and 18 %; 12: 60, 57 and
 34 %). None of the 2,675 programs picks an entry at run time.
+
+### List words: table entries' slots as root constants (VICTORY_LIST_WORDS=1, off; issue #148, 2026-12-16)
+
+Form (b), step 1: the tables a program reads are no longer made for it. Off by default, and in the shader cache's key
+when on.
+
+- The translator: a program whose every read of a table of views names an entry the code fixes, and that reads at most
+  8 entries (compute) or 12 (vertex, mesh, pixel), reads each entry's slot from a root constant of its own (register 1
+  of the user data's space, word i for the i-th entry it reads), in place of the table's dword plus the entry's
+  offset. Any other program (an entry picked at run time, more entries, descriptors picked by root constants, or one
+  refused with the words) is translated as with the switch off. The ambient and light-probe stand-ins keep their
+  tables.
+- The host (`index_tables.rs`): a table it would read in place gets its entries brought up to date as before, and a
+  word is the slot the shader would have read. A table it would make afresh (a constant buffer in it, past the title's
+  slots, halves) is not made: each entry's view is made once a recording in a dynamic slot of its own, as a table's
+  entry is made, and named again by later binds of the recording; an entry met again is gone through as a walk of a
+  known table goes through it.
+- A root signature with the words past 64 dwords is made again with the stage that reads the most words translated
+  without them.
+
+The limits come from RADV's user SGPRs (16 in compute, 32 in the graphics stages): K = 8 in compute and K = 12 in the
+mesh, pixel and vertex stages stay in SGPRs (ISA of the heaviest pipelines at the pool), with no load of a push
+constant.
