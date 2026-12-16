@@ -5425,3 +5425,15 @@ save, ray tracing on, per frame on all heaps (counting runs tq0-count with `=0`,
   0.106 -> 0, order 0.012 -> 0.009).
 
 The index's upkeep at each slot write is not timed on its own.
+
+Two series by turns (boat save, filmed, ray tracing on, 3 rounds each, runs cut at 165 s). In `tq` the walk (`=0`)
+played first in each pair, and the first run of a pair often started on cold caches that evening (several trees
+sharing the card), so its pool fell to 37-40 fps; `tqb` played the index first:
+- `tq`: pool walk 37.4 / 38.0 / 43.5, index 43.2 / 43.6 / 42.1 fps; café 63.2 / 63.7 / 64.1 against 63.6 / 63.2 / 62.9;
+  interview 88.6 / 88.8 / 89.2 against 89.3 / 88.8 / 88.8;
+- `tqb`: pool 42.8 -> 42.8 fps (p90 low 32.0 -> 32.1), café 63.6 -> 63.6, interview 88.6 -> 88.5, slowest 8 s 41.9
+  -> 41.9 (walk -> index).
+
+No fps lost, no card line, the films alike at the same moments of the café, the interview and the pool. The pool is
+held by the card, so the thread time removed (about 1 ms a frame there) does not show as fps; on by the rule. In town
+the queue reaches 7,700 slots on average and 31,000 at most: not driven yet.
