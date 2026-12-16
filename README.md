@@ -318,7 +318,10 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   marked with one timestamp wherever the kind of work changes, in diagnostics builds
   (`VICTORY_CARD_MARKS=1`, off; issue #148). From iceboerg00/larp-amd PR #1364 (`keep_replaced`): a
   ray-tracing structure replaced at its title address held by the list that replaces it until its reset
-  (`VICTORY_HWRT_KEEP_REPLACED`, issue #165).
+  (`VICTORY_HWRT_KEEP_REPLACED`, issue #165). From iceboerg00/larp-amd PR #1386 (vodka's `FAST_FP`
+  pass, made the default on AMD cards there): f32 adds, subtracts and multiplies written with LLVM's
+  `fast` flags outside what the position, the depth and tests for no number are computed from
+  (`VICTORY_FAST_FP`, issue #67).
 - **[VictoryX-dev/Revive](https://github.com/VictoryX-dev/Revive)** (Szabolcs05): the port of
   larp-amd's exact mesh output counts ours follows, without larp-amd's report buffer (PR #138,
   70b5a4b).

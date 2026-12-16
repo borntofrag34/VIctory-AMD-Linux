@@ -810,6 +810,15 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
+        // `VICTORY_FAST_FP`: float arithmetic is written with the `fast` flags, but for what
+        // the position, the layer and viewport indices, the clip and cull distances and the
+        // depth are computed from (larp-amd's set, and the distances).
+        if super::fast_fp() {
+            self.m.set_fast_fp(true);
+            let exact = |e: &SigElement| matches!(e.kind, 3..=7 | 17 | 18 | 19);
+            let ids = self.outputs.iter().enumerate().filter(|(_, e)| exact(e)).map(|(id, _)| id as u32);
+            self.m.set_strict_outputs(ids.collect());
+        }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);

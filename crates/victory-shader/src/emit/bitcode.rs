@@ -230,6 +230,10 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// See [`Module::set_fast_fp`].
+    fast_fp: bool,
+    /// See [`Module::set_strict_outputs`].
+    strict_outputs: Vec<u32>,
 }
 
 impl Module {
@@ -328,6 +332,166 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// The value of an f32 constant; `None` for anything else.
+    fn f32_value(&self, v: V) -> Option<f32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(f32::from_bits(bits)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `VICTORY_FAST_FP` ([`super::fast_fp`]): f32 adds, subtracts and multiplies are written
+    /// with LLVM's `fast` flags, except the ones [`Self::strict_fp_insts`] names and the
+    /// negations (`-0.0 - x`). The module's instructions are the same either way: only the
+    /// flags of their records differ.
+    ///
+    /// Without flags, dxil-spirv gives every float operation `NoContraction`, Mesa reads that
+    /// as exact, and ACO then fuses no multiply with the add or subtract that follows it; with
+    /// them the decoration goes and the driver may fuse, reorder and simplify. Not exact by
+    /// construction. The pass is vodka's `FAST_FP`, by way of iceboerg00/larp-amd PR #1386,
+    /// which made it the default on AMD cards.
+    pub fn set_fast_fp(&mut self, on: bool) {
+        self.fast_fp = on;
+    }
+
+    /// The output elements (their ids in the output signature) whose values are computed
+    /// exactly whatever [`Self::set_fast_fp`] says: the position, the depth, the clip and
+    /// cull distances. Two programs that compute one position must give the same bits (a
+    /// depth pass and the pass that tests against it).
+    pub fn set_strict_outputs(&mut self, ids: Vec<u32>) {
+        self.strict_outputs = ids;
+    }
+
+    /// Whether `v` may be an infinity or no number by what made it: a float division (a
+    /// reciprocal), an exponential, a logarithm, a reciprocal square root or such a constant,
+    /// seen through at most `depth` selects, phis, bitcasts, negations and absolute values.
+    fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
+        let V::Inst(i) = v else {
+            return self.f32_value(v).is_some_and(|x| !x.is_finite());
+        };
+        let inst = &self.insts[i as usize];
+        let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
+        match &inst.op {
+            Op::Bin(Bin::SDiv, ..) => float,
+            Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.unary.f32" => {
+                match args.first().and_then(|&op| self.int_value(op)) {
+                    // Exp, Log, Rsqrt.
+                    Some(21 | 23 | 25) => true,
+                    // FAbs.
+                    Some(6) if depth > 0 => args.get(1).is_some_and(|&x| self.may_be_non_finite(x, depth - 1)),
+                    _ => false,
+                }
+            }
+            Op::Bin(Bin::Sub, a, b) if depth > 0 && float && self.f32_value(*a) == Some(0.0) => {
+                self.may_be_non_finite(*b, depth - 1)
+            }
+            Op::Select(_, t, f) if depth > 0 => {
+                self.may_be_non_finite(*t, depth - 1) || self.may_be_non_finite(*f, depth - 1)
+            }
+            Op::Phi(arms) if depth > 0 => arms.iter().any(|&(x, _)| self.may_be_non_finite(x, depth - 1)),
+            Op::Cast(Cast::Bitcast, x) if depth > 0 => self.may_be_non_finite(*x, depth - 1),
+            _ => false,
+        }
+    }
+
+    /// The instructions whose float arithmetic stays exact under [`Self::set_fast_fp`] (by
+    /// instruction; larp-amd's `strict_fp_insts`):
+    /// - everything a value stored to one of [`Self::set_strict_outputs`]'s elements is
+    ///   computed from (`storeOutput`, a mesh program's `storeVertexOutput`), through
+    ///   thread-group memory too: once a value of that kind is loaded, every stored value
+    ///   counts;
+    /// - everything an ordered or unordered compare (a test for no number) reads, and what
+    ///   `isSpecialFloat` reads;
+    /// - every float division, and an add, subtract or multiply of a value that may be an
+    ///   infinity or no number ([`Self::may_be_non_finite`]): `1 / 0` and what is made of it
+    ///   are values the title counts on.
+    fn strict_fp_insts(&self) -> Vec<bool> {
+        let mut strict = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(i) = v
+                && !strict[i as usize]
+            {
+                strict[i as usize] = true;
+                work.push(i);
+            }
+        };
+        let mut stores = false;
+        for &i in self.blocks.iter().flat_map(|b| &b.body) {
+            let inst = &self.insts[i as usize];
+            let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
+            match &inst.op {
+                Op::Store(..) => stores = true,
+                Op::Bin(Bin::SDiv, ..) if float => strict[i as usize] = true,
+                Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
+                    if float && (self.may_be_non_finite(*a, 2) || self.may_be_non_finite(*b, 2)) =>
+                {
+                    strict[i as usize] = true;
+                }
+                Op::Cmp(pred::ORD | pred::UNO, a, b) => {
+                    mark(*a, &mut strict, &mut work);
+                    mark(*b, &mut strict, &mut work);
+                }
+                Op::Call(f, args) => {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    // (opcode, output id, row, column, value)
+                    let output = name.starts_with("dx.op.storeOutput.") || name.starts_with("dx.op.storeVertexOutput.");
+                    if output
+                        && let Some(id) = args.get(1).and_then(|&id| self.int_value(id))
+                        && u32::try_from(id).is_ok_and(|id| self.strict_outputs.contains(&id))
+                        && let Some(&value) = args.get(4)
+                    {
+                        mark(value, &mut strict, &mut work);
+                    } else if name.starts_with("dx.op.isSpecialFloat.")
+                        && let Some(&value) = args.get(1)
+                    {
+                        mark(value, &mut strict, &mut work);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut memory = false;
+        while let Some(i) = work.pop() {
+            if stores && !memory && matches!(self.insts[i as usize].op, Op::Load(..)) {
+                memory = true;
+                for &s in self.blocks.iter().flat_map(|b| &b.body) {
+                    if let Op::Store(_, value) = self.insts[s as usize].op {
+                        mark(value, &mut strict, &mut work);
+                    }
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| mark(v, &mut strict, &mut work));
+        }
+        strict
+    }
+
+    /// The instructions [`Self::write`] gives the `fast` flags to: none unless
+    /// [`Self::set_fast_fp`] is on.
+    fn fast_fp_insts(&self) -> Vec<bool> {
+        if !self.fast_fp {
+            return vec![false; self.insts.len()];
+        }
+        let strict = self.strict_fp_insts();
+        self.insts
+            .iter()
+            .zip(strict)
+            .map(|(inst, strict)| {
+                !strict
+                    && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                    && match inst.op {
+                        // `-0.0 - x` (or `0.0 - x`) is the negation: left as it is.
+                        Op::Bin(Bin::Sub, a, _) => self.f32_value(a) != Some(0.0),
+                        Op::Bin(Bin::Add | Bin::Mul, ..) => true,
+                        _ => false,
+                    }
+            })
+            .collect()
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
@@ -918,6 +1082,9 @@ impl Module {
         }
         w.exit();
 
+        // `VICTORY_FAST_FP`: which float instructions carry the `fast` flags.
+        let fast = self.fast_fp_insts();
+
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -932,6 +1099,9 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
+                    // LLVM 3.7's `fast` (unsafe algebra, no NaNs, no infinities, no signed
+                    // zeros, reciprocals allowed), as DXC writes it.
+                    Op::Bin(op, a, b) if fast[i as usize] => w.record(2, &[rel(*a), rel(*b), *op as u64, FAST]),
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
@@ -989,6 +1159,9 @@ impl Module {
         w.finish()
     }
 }
+
+/// A binary operation's fast-math flags, all five of LLVM 3.7 (`fast`).
+const FAST: u64 = 0x1f;
 
 const MODULE_BLOCK: u64 = 8;
 const PARAMATTR_BLOCK: u64 = 9;
@@ -1407,6 +1580,132 @@ mod tests {
             let bytes = synthetic(regs, stages, read).write();
             assert_eq!((bytes.len(), fnv(&bytes)), (len, hash), "{regs}x{stages}");
         }
+    }
+
+    /// One block of float arithmetic over three inputs `x`, `y` and `z`, for the fast-flag
+    /// tests. Output 0 gets `x * y + z`; output 1 gets `-(x * z - y)`, and `x` or
+    /// `1 / x * y + z` by a test of `y * z` for no number. The instructions, in order: the
+    /// two of output 0, the product, the difference and the negation of output 1, the
+    /// reciprocal, its product, that product's sum, the tested product, and an integer add.
+    fn float_program() -> (Module, [V; 10]) {
+        let mut m = Module::default();
+        let (f32t, i32t, i8t, void) = (m.float(), m.int(32), m.int(8), m.void());
+        let load_ty = m.func_ty(f32t, vec![i32t, i32t]);
+        let load = m.function("dx.op.loadInput.f32", load_ty, Some(Attr::ReadNone), false);
+        let store_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+        let store = m.function("dx.op.storeOutput.f32", store_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let input = |m: &mut Module, n: u32| {
+            let args = vec![m.i32(4), m.i32(n)];
+            m.call(b, load, args)
+        };
+        let (x, y, z) = (input(&mut m, 0), input(&mut m, 1), input(&mut m, 2));
+        let pos_mul = m.bin(b, Bin::Mul, x, y);
+        let pos_add = m.bin(b, Bin::Add, pos_mul, z);
+        let mul = m.bin(b, Bin::Mul, x, z);
+        let sub = m.bin(b, Bin::Sub, mul, y);
+        let minus_zero = m.f32(0x8000_0000);
+        let neg = m.bin(b, Bin::Sub, minus_zero, sub);
+        let one = m.f32(1.0f32.to_bits());
+        let rcp = m.bin(b, Bin::SDiv, one, x);
+        let of_rcp = m.bin(b, Bin::Mul, rcp, y);
+        let further = m.bin(b, Bin::Add, of_rcp, z);
+        let tested = m.bin(b, Bin::Mul, y, z);
+        let nan = m.cmp(b, pred::UNO, tested, tested);
+        let picked = m.select(b, nan, x, further);
+        let (i1, i2) = (m.i32(1), m.i32(2));
+        let int = m.bin(b, Bin::Add, i1, i2);
+        for (id, col, value) in [(0, 0, pos_add), (1, 0, neg), (1, 1, picked)] {
+            let args = vec![m.i32(5), m.i32(id), m.i32(0), m.i8(col), value];
+            m.call(b, store, args);
+        }
+        m.terminate(b, Term::Ret);
+        (m, [pos_mul, pos_add, mul, sub, neg, rcp, of_rcp, further, tested, int])
+    }
+
+    /// `VICTORY_FAST_FP`: the `fast` flags go on float adds, subtracts and multiplies, but
+    /// not on what an exact output is computed from, a negation, a division, the arithmetic
+    /// on a division's result, what a test for no number reads, or integers. Off, and with
+    /// every float instruction exact, the bytes are the ones written without the pass.
+    #[test]
+    fn fast_flags_go_on_float_arithmetic_outside_the_exact_cone() {
+        let (mut m, named) = float_program();
+        let [_, _, mul, sub, _, _, _, further, _, _] = named;
+        let at = |v: V| match v {
+            V::Inst(i) => i as usize,
+            _ => unreachable!(),
+        };
+        assert!(m.fast_fp_insts().iter().all(|&f| !f), "off: no flags");
+        let plain = m.write();
+
+        m.set_fast_fp(true);
+        m.set_strict_outputs(vec![0]);
+        let fast = m.fast_fp_insts();
+        let flagged: Vec<V> = named.into_iter().filter(|&v| fast[at(v)]).collect();
+        assert_eq!(flagged, [mul, sub, further]);
+        assert_eq!(fast.iter().filter(|&&f| f).count(), 3, "and nothing else");
+        // One more operand (a 6-bit field) in each of the three records.
+        let written = m.write();
+        assert_ne!(written, plain);
+        assert!(written.len() >= plain.len());
+
+        // Output 1 exact too: its product, difference and negation, and through the select
+        // the sum, the product and the reciprocal behind it.
+        m.set_strict_outputs(vec![0, 1]);
+        assert!(m.fast_fp_insts().iter().all(|&f| !f));
+        assert_eq!(m.write(), plain, "flags are the only difference");
+
+        // No exact output: the position's product and sum are as any other.
+        m.set_strict_outputs(Vec::new());
+        let fast = m.fast_fp_insts();
+        let flagged: Vec<V> = named.into_iter().filter(|&v| fast[at(v)]).collect();
+        assert_eq!(flagged, [named[0], named[1], mul, sub, further]);
+    }
+
+    /// An exact value read from thread-group memory makes every stored value exact: which
+    /// store a load reads is not traced.
+    #[test]
+    fn an_exact_value_read_from_memory_makes_stored_values_exact() {
+        let build = |exact_output: bool| {
+            let mut m = Module::default();
+            let (f32t, i32t, i8t, void) = (m.float(), m.int(32), m.int(8), m.void());
+            let load_ty = m.func_ty(f32t, vec![i32t, i32t]);
+            let load = m.function("dx.op.loadInput.f32", load_ty, Some(Attr::ReadNone), false);
+            let store_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+            let store = m.function("dx.op.storeOutput.f32", store_ty, Some(Attr::NoUnwind), false);
+            let main_ty = m.func_ty(void, vec![]);
+            m.function("main", main_ty, None, true);
+            let cells = m.array(4, f32t);
+            let shared = m.global("shared", cells, 3);
+            let b = m.new_block();
+            let x = {
+                let args = vec![m.i32(4), m.i32(0)];
+                m.call(b, load, args)
+            };
+            let kept = m.bin(b, Bin::Mul, x, x);
+            let zero = m.i32(0);
+            let cell = m.element(b, shared, zero);
+            m.store(b, cell, kept);
+            let other = m.bin(b, Bin::Add, x, x);
+            let read = m.load(b, cell);
+            let sum = m.bin(b, Bin::Add, read, other);
+            let args = vec![m.i32(5), m.i32(0), m.i32(0), m.i8(0), sum];
+            m.call(b, store, args);
+            m.terminate(b, Term::Ret);
+            m.set_fast_fp(true);
+            if exact_output {
+                m.set_strict_outputs(vec![0]);
+            }
+            let fast = m.fast_fp_insts();
+            [kept, other, sum].map(|v| match v {
+                V::Inst(i) => fast[i as usize],
+                _ => unreachable!(),
+            })
+        };
+        assert_eq!(build(false), [true, true, true]);
+        assert_eq!(build(true), [false, false, false]);
     }
 
     #[test]

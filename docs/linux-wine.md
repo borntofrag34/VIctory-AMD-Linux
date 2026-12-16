@@ -5545,3 +5545,50 @@ three rounds:
 
 Films alike at the same instants (café, interview, pool; sa3 pair frame for frame), no card line. RADV's compiler most likely merged the repeated handles already, so the card runs about the same
 code either way; on by the rule for a change that may help elsewhere and costs nothing here.
+
+### Float arithmetic written with the `fast` flags on AMD cards (`VICTORY_FAST_FP`, on; issue #67, 2026-12-16; work in progress)
+
+The translator wrote a program's float adds, subtracts, multiplies and divisions without fast-math flags. For each
+such instruction vkd3d-proton's dxil-spirv adds the `NoContraction` decoration (1,600,921 of the 1,601,209 float
+binary operations of the 1,423 SPIR-V modules a real run dumped; the rest are dxil-spirv's own `1/w`), Mesa reads the
+decoration as exact, and ACO then fuses no multiply with the add or subtract after it, and NIR reorders and
+simplifies nothing.
+
+With `VICTORY_FAST_FP` (on, on a host whose shaders run on AMD RDNA hardware; `0`: no flags, as before, told apart
+in the shader cache's key) f32 adds, subtracts and multiplies are written with LLVM's `fast` flags, as DXC writes
+them. Port of vodka's `FAST_FP` pass by way of iceboerg00/larp-amd PR #1386, which made it the default on AMD cards
+(`Module::strict_fp_insts` and `Module::fast_fp_insts` in `emit/bitcode.rs`, set in `Shader::finish`). Left exact:
+- everything the position, the layer and viewport indices, the depth and (ours only) the clip and cull distances
+  are computed from, through thread-group memory too;
+- everything a test for no number reads (`fcmp ord`/`uno`, `isSpecialFloat`);
+- every division, and the add, subtract or multiply of what may be an infinity or no number (a division's result, an
+  exponential, a logarithm, a reciprocal square root, such a constant);
+- negations (`-0.0 - x`).
+
+**The picture is not exact by construction**: the last bit of a sum can differ from the console's, and Mesa may
+simplify what it could not before.
+
+The other half of PR #1386 is not taken: it writes the legacy product (`0 x anything = 0`) as a bare multiply on AMD
+cards, which saves a compare and a select on Windows. Under RADV the guarded form is one instruction already
+(`v_mul_dx9_zero_f32`), so a bare product would save nothing and would lose the `+0` of a zero factor (`0 x inf`, and
+`-3 x 0 = -0`; larp `236f4d10`). `legacy_mul` (`emit/lower.rs`) is unchanged.
+
+What the card's compiler makes of five hot programs of the boat save (`RADV_DEBUG=shaderstats`, the SPIR-V
+vkd3d-proton made and ACO's disassembly; base linux-wine 9ddf96d2ca against the pass on it; with `=0` the DXIL given
+to vkd3d-proton is the base's byte for byte):
+
+| program | `NoContraction` | fused multiply-adds | operations | RADV "Instructions" | latency |
+| --- | --- | --- | --- | --- | --- |
+| `8bbcbda6` compute, scattering gather | 941 -> 179 | 411 -> 445 | 4,572 -> 4,547 | 4,136 -> 4,140 | 60,474 -> 60,261 |
+| `43e24028` pixel, deferred textured | 261 -> 62 | 41 -> 45 | 805 -> 793 | 805 -> 793 | 2,306 -> 2,300 |
+| `2dc364df` compute, final gather | 473 -> 155 | 451 -> 455 | 3,763 -> 3,752 | 3,398 -> 3,395 | 10,322 -> 10,235 |
+| `456f02b5` pixel, composite | 110 -> 19 | 35 -> 35 | 387 -> 387 | 387 -> 387 | 1,012 -> 1,011 |
+| `92b4790e` compute, shallow water | 66 -> 20 | 10 -> 28 | 389 -> 386 | 370 -> 378 | 4,152 -> 4,152 |
+
+("Operations" counts both halves of a dual instruction; RADV's "Instructions" counts a dual one once, and a fused
+legacy multiply-add cannot be half of one, hence the two programs where it rises.) The legacy products stay legacy
+products, alone or fused (`v_fma_dx9_zero_f32`). So the change acts, by 0 to 1.5 % of these programs' instructions.
+
+Not done yet: the count over the whole archive, the new `TRANSLATOR_VERSION` (unchanged in this state, so a cache
+made by it must not be kept), the series at the boat save, the films, and the runs for the eye at the sea shore and
+at the interview. The switch stays on only if no fps is lost and the picture shows no difference on skin and water.
