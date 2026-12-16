@@ -5569,3 +5569,25 @@ submission. Every other copy is as before. Two differences from larp:
 `VICTORY_HAIR_TABLES=0` reads them at the submission as before (A/B-able with `VICTORY_AB` in diagnostics builds).
 The log says when the first resolve names the tables, then at each power of two how many copies were read when
 recorded and how many were left to the submission. No shader change, no new setting in the cache key.
+
+Counted (boat save, ray tracing on): about 2 copies into the tables a frame, all read when recorded (16,384 by
+165 s; none left to the submission), and 8 resolves a frame noting them.
+
+Eye runs, the interview at a 30 fps cap (`VICTORY_FRAME_INTERVAL_MS=33.333`), filmed, one setting per run: ht0,
+ht0b and ht0d, each on and `=0`. Read frame by frame (one-frame colour flashes counted by `hair-flash.py`, then the
+worst looked at): 34 candidates on and 37 with `=0`, at the same cuts and motions, and no hair colour that jumps on
+either side; the one-frame flicker of larp's #3450 did not show here. One fault did: in ht0 with `=0` the social
+worker's face is white in every shot of the interview, the whole scene through; on in ht0, and in the five other
+runs (ht0b and ht0d with `=0`, the three on), her skin is right, as in the six runs of the series. Seen once in six
+runs with `=0` and never on: not enough to say the switch fixes it, worth watching.
+
+Series ht (3 rounds by turns, filmed, ray tracing on), played in reverse because the series of other branches shared
+the card and the first run of each pair started cold: `htN-off` is the switch on, played first, `htN-on` is
+`VICTORY_HAIR_TABLES=0`. From `=0` to on, means of the three rounds:
+- pool 41.6 -> 40.5 fps, p90 low 30.4 -> 28.4 (by round 40.2 -> 42.5, 42.2 -> 36.9, 42.5 -> 42.2: the median is
+  42.2 on both sides, and the 36.9 is ht2-off, the first and cold run of its pair);
+- café 63.9 -> 63.9 fps, p90 low 54.6 -> 54.8; interview 88.7 -> 88.9 fps, p90 low 80.2 -> 80.5;
+- slowest 8 s 39.5 -> 39.4 fps.
+
+No card line in these runs. Two small reads a frame cost nothing measurable; on by the rule for a change
+that acts (the counter moves) and costs nothing here.
