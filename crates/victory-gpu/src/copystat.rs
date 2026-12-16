@@ -1915,7 +1915,22 @@ pub(crate) mod atoms {
     pub(crate) const RANGE_SCAN_HIT: u8 = 32;
     pub(crate) const RANGE_SCAN_MISS: u8 = 33;
     pub(crate) const RANGE_PUT: u8 = 34;
-    pub(crate) const COUNT: usize = 35;
+    /// `BUFFERS_CHANGED` moved by a site that took the map for writing (or
+    /// let loose windows go), as `shadow::gen_diag` tells: `MOVED_AT + site *
+    /// 3` every move, `+ 1` the moves that put a copy on an entry without
+    /// one, `+ 2` those after which the buffers changed (a key came or went,
+    /// an end changed, a copy was taken out, a loose window let go).
+    pub(crate) const MOVED_AT: u8 = 35;
+    /// A making's stale miss, by what a move on change alone would do:
+    /// caught (`STALE_CATCH + site` of the first move since it was kept; 6:
+    /// another site), caught only if a copy put is no change, not caught.
+    pub(crate) const STALE_CATCH: u8 = 53;
+    pub(crate) const STALE_CATCH_IF_PUT: u8 = 60;
+    pub(crate) const STALE_KEPT: u8 = 61;
+    /// The map path of those caught misses, from the miss to the find's end.
+    pub(crate) const CATCH_MAP: u8 = 62;
+    pub(crate) const CATCH_MAP_IF_PUT: u8 = 63;
+    pub(crate) const COUNT: usize = 64;
     pub(super) const NAMES: [&str; COUNT] = [
         "timer alone",
         "own atomic add (reference)",
@@ -1952,6 +1967,35 @@ pub(crate) mod atoms {
         "range scan, found",
         "range scan, not found",
         "range kept after the map (any ask)",
+        "BUFFERS_CHANGED moved at register",
+        "BUFFERS_CHANGED moved at register, a copy put",
+        "BUFFERS_CHANGED moved at register, the buffers changed",
+        "BUFFERS_CHANGED moved at unregister",
+        "BUFFERS_CHANGED moved at unregister, a copy put",
+        "BUFFERS_CHANGED moved at unregister, the buffers changed",
+        "BUFFERS_CHANGED moved at retire (in place let go)",
+        "BUFFERS_CHANGED moved at retire (in place let go), a copy put",
+        "BUFFERS_CHANGED moved at retire (in place let go), the buffers changed",
+        "BUFFERS_CHANGED moved at the lookup's write path",
+        "BUFFERS_CHANGED moved at the lookup's write path, a copy put",
+        "BUFFERS_CHANGED moved at the lookup's write path, the buffers changed",
+        "BUFFERS_CHANGED moved at copy made with the table let go",
+        "BUFFERS_CHANGED moved at copy made with the table let go, a copy put",
+        "BUFFERS_CHANGED moved at copy made with the table let go, the buffers changed",
+        "BUFFERS_CHANGED moved at loose windows let go",
+        "BUFFERS_CHANGED moved at loose windows let go, a copy put",
+        "BUFFERS_CHANGED moved at loose windows let go, the buffers changed",
+        "stale miss caught by a move on change alone, first move at register",
+        "stale miss caught by a move on change alone, first move at unregister",
+        "stale miss caught by a move on change alone, first move at retire (in place let go)",
+        "stale miss caught by a move on change alone, first move at the lookup's write path",
+        "stale miss caught by a move on change alone, first move at copy made with the table let go",
+        "stale miss caught by a move on change alone, first move at loose windows let go",
+        "stale miss caught by a move on change alone, first move at another site",
+        "stale miss caught only if a copy put is no change",
+        "stale miss not caught (the buffers changed since)",
+        "map path of a caught stale miss (miss to end)",
+        "map path of a miss caught only if a copy put is no change",
     ];
     /// Bucket bounds in cycles: under 100, 100-399, 400-1599, 1600 and over.
     pub(super) const BOUNDS: [u64; 3] = [100, 400, 1600];

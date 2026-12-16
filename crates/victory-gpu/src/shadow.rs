@@ -3655,15 +3655,20 @@ pub(crate) fn let_go_idle() {
                 .collect();
             window_victims(&entries, keep)
         };
+        #[cfg(feature = "diagnostics")]
+        let mut loose_moved = 0u64;
         if !victims.is_empty() {
             // Invalidate TLS `FOUND_RANGES` / `FOUND` caches holding `Weak<Shadow>`
             // for loose windows before checking `strong_count == 1` and removing.
-            BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+            let _moved = BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst) + 1;
             #[cfg(feature = "diagnostics")]
-            crate::copystat::atom(crate::copystat::atoms::CHANGED_LOOSE, 1, 0);
+            {
+                loose_moved = _moved;
+                crate::copystat::atom(crate::copystat::atoms::CHANGED_LOOSE, 1, 0);
+            }
             std::sync::atomic::fence(Ordering::SeqCst);
         }
-        victims
+        let out: Vec<Arc<Shadow>> = victims
             .into_iter()
             .filter_map(|i| {
                 let key = eligible[i].1;
@@ -3673,7 +3678,12 @@ pub(crate) fn let_go_idle() {
                     None
                 }
             })
-            .collect()
+            .collect();
+        #[cfg(feature = "diagnostics")]
+        if loose_moved != 0 {
+            gen_diag::done_at(loose_moved, gen_diag::LOOSE, if out.is_empty() { gen_diag::NOTHING } else { gen_diag::REAL });
+        }
+        out
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -5964,7 +5974,9 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
     let started = crate::copystat::atoms_on().then(crate::copystat::tsc);
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // What threads remember of it ([`FOUND`]) is of before.
-    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    let _moved = BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst) + 1;
+    #[cfg(feature = "diagnostics")]
+    gen_diag::bumped(_moved);
     #[cfg(feature = "diagnostics")]
     if let Some(started) = started {
         crate::copystat::atom(crate::copystat::atoms::CHANGED_WRITE, 1, crate::copystat::tsc().wrapping_sub(started));
@@ -6073,7 +6085,7 @@ impl FoundRangesCache {
             }
             #[cfg(feature = "diagnostics")]
             for r in &self.keys[keep..] {
-                find_diag::gone(r.start, r.limit, r.end, false);
+                find_diag::gone(r.start, r.limit, r.end, false, r.changed_loose & !FOUND_RANGE_LOOSE_BIT);
             }
             self.keys.truncate(keep);
             self.vals.truncate(keep);
@@ -6113,7 +6125,7 @@ impl FoundRangesCache {
             let _gone = self.keys.pop();
             #[cfg(feature = "diagnostics")]
             if let Some(r) = _gone {
-                find_diag::gone(r.start, r.limit, r.end, true);
+                find_diag::gone(r.start, r.limit, r.end, true, r.changed_loose & !FOUND_RANGE_LOOSE_BIT);
             }
             self.vals.pop();
         }
@@ -6212,6 +6224,7 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
                 if (*a, *n) == (address, len) {
                     if *at != changed {
                         find_diag::LAST.set(find_diag::STALE);
+                        find_diag::STALE_AT.set(*at);
                     } else if shadow.strong_count() == 0 {
                         find_diag::LAST.set(find_diag::WEAK);
                     }
@@ -6334,18 +6347,25 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     LONGEST_BUFFER.fetch_max(len, Ordering::Release);
-    buffers().insert(
+    let _old = buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
         },
     );
+    #[cfg(feature = "diagnostics")]
+    gen_diag::done(
+        gen_diag::REGISTER,
+        if _old.as_ref().is_some_and(|o| o.end == start + len && o.shadow.is_none()) { gen_diag::NOTHING } else { gen_diag::REAL },
+    );
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let _old = buffers().remove(&(start, resource));
+    #[cfg(feature = "diagnostics")]
+    gen_diag::done(gen_diag::UNREGISTER, if _old.is_some() { gen_diag::REAL } else { gen_diag::NOTHING });
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -6411,11 +6431,15 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     {
         // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
+        #[cfg(feature = "diagnostics")]
+        let before = gone.len();
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
                 gone.extend(entry.shadow.take());
             }
         }
+        #[cfg(feature = "diagnostics")]
+        gen_diag::done(gen_diag::RETIRE, if gone.len() > before { gen_diag::REAL } else { gen_diag::NOTHING });
     }
     let n = gone.len() as u64;
     for shadow in gone {
@@ -6512,7 +6536,9 @@ mod find_diag {
         pub(super) static LAST: Cell<u8> = const { Cell::new(NONE) };
         /// Ranges this thread's cache let go (start, limit, end, pushed out
         /// rather than pruned), the last [`GONE_MOST`], and the next place.
-        static GONE: RefCell<(Vec<(u64, u64, u64, bool)>, usize)> = const { RefCell::new((Vec::new(), 0)) };
+        static GONE: RefCell<(Vec<(u64, u64, u64, bool, u64)>, usize)> = const { RefCell::new((Vec::new(), 0)) };
+        /// The count a stale [`super::FOUND`] answer was kept at.
+        pub(super) static STALE_AT: Cell<u64> = const { Cell::new(0) };
         /// When a making's lookup took the write path (TSC; 0: not).
         pub(super) static WRITE_AT: Cell<u64> = const { Cell::new(0) };
     }
@@ -6521,17 +6547,17 @@ mod find_diag {
         VIEW.get() && crate::copystat::atoms_on()
     }
 
-    pub(super) fn gone(start: u64, limit: u64, end: u64, pushed: bool) {
+    pub(super) fn gone(start: u64, limit: u64, end: u64, pushed: bool, changed: u64) {
         if !crate::copystat::atoms_on() {
             return;
         }
         GONE.with(|g| {
             let mut g = g.borrow_mut();
             if g.0.len() < GONE_MOST {
-                g.0.push((start, limit, end, pushed));
+                g.0.push((start, limit, end, pushed, changed));
             } else {
                 let at = g.1;
-                g.0[at] = (start, limit, end, pushed);
+                g.0[at] = (start, limit, end, pushed, changed);
                 g.1 = (at + 1) % GONE_MOST;
             }
         });
@@ -6541,25 +6567,162 @@ mod find_diag {
     pub(super) fn missed(address: u64, end: u64, cycles: u64) {
         use crate::copystat::atoms as a;
         let last = LAST.replace(NONE);
+        let mut stale_at = None;
         let op = match last {
             RECHECK => a::MISS_RECHECK,
             WEAK => a::MISS_WEAK,
-            STALE => a::MISS_STALE,
+            STALE => {
+                stale_at = Some(STALE_AT.get());
+                a::MISS_STALE
+            }
             _ => {
                 let gone = GONE.with(|g| {
                     let g = g.borrow();
                     let n = g.0.len();
-                    (0..n).map(|k| g.0[(g.1 + n - 1 - k) % n]).find(|r| address >= r.0 && address < r.1 && end <= r.2).map(|r| r.3)
+                    (0..n).map(|k| g.0[(g.1 + n - 1 - k) % n]).find(|r| address >= r.0 && address < r.1 && end <= r.2).map(|r| (r.3, r.4))
                 });
                 match gone {
-                    Some(true) => a::MISS_EVICTED,
-                    Some(false) => a::MISS_STALE,
+                    Some((true, _)) => a::MISS_EVICTED,
+                    Some((false, changed)) => {
+                        stale_at = Some(changed);
+                        a::MISS_STALE
+                    }
                     None if last == SLOT => a::MISS_SLOT,
                     None => a::MISS_NEVER,
                 }
             }
         };
         crate::copystat::atom(op, 1, cycles);
+        if let Some(changed) = stale_at {
+            super::gen_diag::stale(changed, super::BUFFERS_CHANGED.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
+}
+
+/// Diagnostics (issue #148, `VICTORY_CALL_KINDS=1`): what each move of
+/// [`BUFFERS_CHANGED`] changed, by the site that moved it, and a ghost count
+/// that moves only when the buffers changed (a key came or went, an end
+/// changed, a copy was taken out, a loose window let go; a copy put on an
+/// entry without one apart), to tell which stale misses a move on change
+/// alone would catch, and what their way through the map costs now.
+#[cfg(feature = "diagnostics")]
+mod gen_diag {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+    pub(super) const REGISTER: u8 = 0;
+    pub(super) const UNREGISTER: u8 = 1;
+    pub(super) const RETIRE: u8 = 2;
+    pub(super) const LOOKUP_WRITE: u8 = 3;
+    pub(super) const COPY_MADE: u8 = 4;
+    pub(super) const LOOSE: u8 = 5;
+    const OTHER: u8 = 6;
+    pub(super) const NOTHING: u8 = 0;
+    pub(super) const PUT: u8 = 1;
+    pub(super) const REAL: u8 = 2;
+    const RING: u64 = 4096;
+    /// Per move (by the count it moved to, modulo [`RING`]): site * 3 + kind
+    /// once told; [`OTHER`] before (a site that changes nothing).
+    static HISTORY: [AtomicU8; RING as usize] = [const { AtomicU8::new(OTHER * 3) }; RING as usize];
+    /// The last move after which the buffers changed, and the same with a
+    /// copy put taken as a change.
+    static LAST_REAL: AtomicU64 = AtomicU64::new(0);
+    static LAST_REAL_OR_PUT: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        /// The count this thread's last `buffers()` moved to.
+        static BUMP: Cell<u64> = const { Cell::new(0) };
+        /// A caught stale miss: its TSC, and whether only with a copy put as
+        /// no change.
+        static CATCH_AT: Cell<(u64, bool)> = const { Cell::new((0, false)) };
+    }
+
+    /// `buffers()` moved the count to `value`.
+    pub(super) fn bumped(value: u64) {
+        BUMP.set(value);
+        HISTORY[(value % RING) as usize].store(OTHER * 3, Ordering::Relaxed);
+    }
+
+    /// The map this thread took last for writing, at `site`, changed `kind`.
+    pub(super) fn done(site: u8, kind: u8) {
+        done_at(BUMP.get(), site, kind);
+    }
+
+    /// The move to `value`, at `site`, changed `kind`.
+    pub(super) fn done_at(value: u64, site: u8, kind: u8) {
+        if value == 0 {
+            return;
+        }
+        HISTORY[(value % RING) as usize].store(site * 3 + kind, Ordering::Relaxed);
+        if kind == REAL {
+            LAST_REAL.fetch_max(value, Ordering::SeqCst);
+        }
+        if kind >= PUT {
+            LAST_REAL_OR_PUT.fetch_max(value, Ordering::SeqCst);
+        }
+        if crate::copystat::atoms_on() {
+            use crate::copystat::{atom, atoms as a};
+            atom(a::MOVED_AT + site * 3, 1, 0);
+            if kind != NOTHING {
+                atom(a::MOVED_AT + site * 3 + kind, 1, 0);
+            }
+        }
+    }
+
+    /// A making's stale miss of a range kept while the count was `changed`
+    /// (`now` at the miss): counted by what a move on change alone would do,
+    /// and if caught, its way through the map timed to the find's end.
+    pub(super) fn stale(changed: u64, now: u64) {
+        use crate::copystat::{atom, atoms as a};
+        if LAST_REAL.load(Ordering::SeqCst) > changed {
+            atom(a::STALE_KEPT, 1, 0);
+            return;
+        }
+        let put_only = LAST_REAL_OR_PUT.load(Ordering::SeqCst) > changed;
+        if put_only {
+            atom(a::STALE_CATCH_IF_PUT, 1, 0);
+        } else {
+            let site = if now.wrapping_sub(changed) < RING {
+                HISTORY[((changed + 1) % RING) as usize].load(Ordering::Relaxed) / 3
+            } else {
+                OTHER
+            };
+            atom(a::STALE_CATCH + site, 1, 0);
+        }
+        CATCH_AT.set((crate::copystat::tsc(), put_only));
+    }
+
+    /// The last move after which the buffers changed.
+    #[cfg(test)]
+    pub(super) fn last_real() -> u64 {
+        LAST_REAL.load(Ordering::SeqCst)
+    }
+
+    /// A making's find ended.
+    pub(super) fn ended() {
+        let (at, put_only) = CATCH_AT.replace((0, false));
+        if at != 0 {
+            let op = if put_only { crate::copystat::atoms::CATCH_MAP_IF_PUT } else { crate::copystat::atoms::CATCH_MAP };
+            crate::copystat::atom(op, 1, crate::copystat::tsc().wrapping_sub(at));
+        }
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod gen_diag_tests {
+    /// The ghost count follows a change of the buffers, not a mere taking of
+    /// the map for writing; `BUFFERS_CHANGED` moves either way.
+    #[test]
+    fn only_real_changes_move_the_ghost_count() {
+        let (resource, start) = (0x5eed_0001usize, 0x7f00_dead_0000u64);
+        super::register(resource, start, 4096);
+        let real = super::gen_diag::last_real();
+        assert_eq!(real, super::buffers_changed());
+        super::register(resource, start, 4096);
+        assert_eq!(super::gen_diag::last_real(), real, "the same entry again is no change");
+        assert!(super::buffers_changed() > real);
+        super::unregister(resource, start);
+        assert_eq!(super::gen_diag::last_real(), super::buffers_changed());
+        super::unregister(resource, start);
+        assert!(super::gen_diag::last_real() < super::buffers_changed(), "taking out what is not there is no change");
     }
 }
 
@@ -6700,6 +6863,7 @@ pub(crate) fn view_find(on: bool) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn view_find_ended() {
     find_diag::VIEW.set(false);
+    gen_diag::ended();
     let at = find_diag::WRITE_AT.replace(0);
     if at != 0 {
         crate::copystat::atom(crate::copystat::atoms::MAP_WRITE, 1, crate::copystat::tsc().wrapping_sub(at));
@@ -6876,11 +7040,17 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
         .find(|(_, e)| e.end >= end)
         .map(|(k, _)| *k);
     let Some(key) = key else {
+        #[cfg(feature = "diagnostics")]
+        gen_diag::done(gen_diag::LOOKUP_WRITE, gen_diag::NOTHING);
         drop(map);
         return loose(address, end, len <= 1, any, reach);
     };
     let len_asked = len;
     let entry = map.get_mut(&key)?;
+    #[cfg(feature = "diagnostics")]
+    if entry.shadow.is_some() {
+        gen_diag::done(gen_diag::LOOKUP_WRITE, gen_diag::NOTHING);
+    }
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
@@ -6895,10 +7065,14 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            #[cfg(feature = "diagnostics")]
+            gen_diag::done(gen_diag::LOOKUP_WRITE, gen_diag::PUT);
             return entry.shadow.clone();
         }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            #[cfg(feature = "diagnostics")]
+            gen_diag::done(gen_diag::LOOKUP_WRITE, gen_diag::PUT);
             return entry.shadow.clone();
         }
         // A copy, then. Made with the table let go (`VICTORY_BUFFER_MAKE_FREE`,
@@ -6909,6 +7083,8 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
         // and for that long every thread whose ask was not remembered stood
         // at the table. In place stays under the lock above.
         if crate::toggled!("VICTORY_BUFFER_MAKE_FREE") {
+            #[cfg(feature = "diagnostics")]
+            gen_diag::done(gen_diag::LOOKUP_WRITE, gen_diag::NOTHING);
             drop(map);
             // One thread makes a buffer's copy; those that want the same one
             // wait for it at its key, and find it in the table.
@@ -6934,10 +7110,14 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
                         carded(&made);
                     }
                     entry.shadow = Some(made);
+                    #[cfg(feature = "diagnostics")]
+                    gen_diag::done(gen_diag::COPY_MADE, gen_diag::PUT);
                     entry.shadow.clone()
                 }
                 // In place meanwhile: that is the buffer's, this copy goes.
                 Some(entry) if entry.end == key.0 + len => {
+                    #[cfg(feature = "diagnostics")]
+                    gen_diag::done(gen_diag::COPY_MADE, gen_diag::NOTHING);
                     BUFFER_MADE_FREE[2].fetch_add(1, Ordering::Relaxed);
                     let there = entry.shadow.clone();
                     drop(map);
@@ -6946,6 +7126,8 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
                 }
                 // The buffer went, or another one came at its place: asked anew.
                 _ => {
+                    #[cfg(feature = "diagnostics")]
+                    gen_diag::done(gen_diag::COPY_MADE, gen_diag::NOTHING);
                     BUFFER_MADE_FREE[2].fetch_add(1, Ordering::Relaxed);
                     drop(map);
                     drop(made);
@@ -6959,6 +7141,8 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
             carded(&shadow);
         }
         entry.shadow = Some(shadow);
+        #[cfg(feature = "diagnostics")]
+        gen_diag::done(gen_diag::LOOKUP_WRITE, gen_diag::PUT);
     }
     entry.shadow.clone()
 }
