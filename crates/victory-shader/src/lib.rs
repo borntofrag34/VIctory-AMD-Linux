@@ -111,8 +111,13 @@ pub mod structure;
 /// 0x4c00_0024: issue #67's flags (0x4c00_0023 on its branch) with issue #166's
 /// guard and issue #68's handles (0x4c00_0021), all on: against 0x4c00_0021 the
 /// same 22,399 of 25,694 translations change, 195 refused as before (counted on
-/// 0x4c00_0021).)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_0024;
+/// 0x4c00_0021);
+/// 0x4c00_0028 (issue #115; 0x4c00_0025 to 0x4c00_0027 were given to other
+/// branches): `VICTORY_MESH_RECORD_AT_SOURCE`, on, in the shader cache's key
+/// when set: the terrain tessellation's CalcChunkOffsets writes its mesh
+/// records (x, 1, 1) (`emit::by_code`, after gamingwithhomie/larp), that one
+/// program changed.)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_0028;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

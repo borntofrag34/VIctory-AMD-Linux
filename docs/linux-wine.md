@@ -5889,3 +5889,37 @@ of 1, so the record is `(x, 1, 1)` with or without a clamp (`crates/larp-shader/
 in their initial import `85b5b41a9`). Our translator has no rewrite of a title program's
 instruction words by its hash yet. With such a rewrite, `VICTORY_UNCLAMPED=1` could come back
 with the sand drawn. It needs one more walk to the bank to check it.
+
+### The tessellated terrain's mesh records written (x, 1, 1) by their own program (`VICTORY_MESH_RECORD_AT_SOURCE`, on; `VICTORY_UNCLAMPED=1` back in `scripts/play-1080p.sh`; issue #115, 2026-12-16)
+
+The section above fixed the black sand by clamping again, which costs the clamp passes. This one
+fixes the record where it is written, after gamingwithhomie/larp (their `by_hash::CODE`, in
+their initial import 85b5b41a9), so the records can be read unclamped again.
+
+**Mechanism.** `victory_shader::emit::by_code` (new): stretches of single programs' console code
+replaced before they are decoded, keyed by the code's length and FNV-1a (the bytes as stored).
+`NativeProgram::patched_code`, which every translation path builds its program from, applies
+the rules; what follows treats the program like any other. Each rule has its switch (`=0`: the
+code as the title has it), in the shader cache's key. `victory shader-info --disasm` now lists
+each program's code length and FNV-1a, the key of a rule. TRANSLATOR_VERSION 0x4c00_0028
+(0x4c00_0025 to 0x4c00_0027 were given to other branches).
+
+**The one rule.** `meshlet_tessellation:CS_CalcChunkOffsets_bef0f0d3` (792af18f4ca4c474, 768
+bytes, FNV-1a 0x89a2528db86659d0 in our dump, the key larp gives): its store at 0x24c writes
+v[4:7] = (the groups of the three chunk sizes summed, 0, 0, 0), the record of the tessellated
+terrain's mesh draws. The two moves of 0 into v5 and v6 at 0x1c4 and 0x1c8 become moves of 1,
+so the record is (x, 1, 1). The listing (`listings-i115/792af18f4ca4c474.txt`) shows the same
+words at the same offsets as larp's reading, and no read of v5 or v6 between them and the store
+(the stores at 0x230-0x240 take v[14:17], v[0:3] and v[10:13]).
+
+**Run 1507** (2026-12-16, v115u diag build with the rule, `VICTORY_UNCLAMPED=1`, the road save
+of run 1487, Carlos walking to the bank by hand): the log has the program's code replaced, and
+230 waits a frame in place of clamp passes, no pass. Carlos on the beach: "tout est ok"; the
+frame at 8192 (`cap-run1507-i115-atsource/frame-8192.png`) shows the bank's sand drawn. No card
+fault. (In that run the log line said "code replaced" for 16 programs translated at the same
+time on other threads: it read a counter they shared. Only 792af18f4ca4c474 has a rule. The line
+now asks the rule of the translated program itself.)
+
+**Default.** `scripts/play-1080p.sh` sets `VICTORY_UNCLAMPED=1` again: what issue #111 measured
+for it (car park 53.3 -> 55.0 fps, run 944) comes back with the sand drawn. Not measured again
+today; the first launch translates the title's programs again.

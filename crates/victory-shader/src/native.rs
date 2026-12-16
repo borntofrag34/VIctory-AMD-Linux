@@ -183,9 +183,12 @@ pub struct NativeProgram {
 impl NativeProgram {
     /// The code with each render target's export patched for its full
     /// 32-bit format, so exports carry the shader's values unconverted (as
-    /// the console does at pipeline creation for that format).
+    /// the console does at pipeline creation for that format). A program
+    /// with a rule of its own that replaces code gets that code here too
+    /// ([`crate::emit::by_code`]).
     pub fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
+        crate::emit::by_code::replace_code(&mut code);
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;

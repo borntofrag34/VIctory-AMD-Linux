@@ -103,6 +103,11 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                             *t.native_stages.entry(n.stage).or_default() += 1;
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
                             if disasm {
+                                listing.push(format!(
+                                    "    code {} B, FNV-1a {:#018x} (the key of a code rule, victory_shader::emit::by_code)",
+                                    n.code.len(),
+                                    victory_shader::emit::by_code::code_key(&n.code)
+                                ));
                                 listing.push(format!("    {:?} stage I/O: {:?}", n.stage, n.io));
                                 listing.extend(n.layout.iter().map(|p| format!("    {p:?}")));
                                 listing.extend(n.used.iter().map(|u| format!("    {u:?}")));

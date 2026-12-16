@@ -153,6 +153,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// A rule of `victory_shader::emit::by_code` replaced some of its code (issue #115).
+    pub(crate) code_replaced: bool,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -178,6 +180,17 @@ impl Shader {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
                     translate(&self.container)
                 };
+                // A rule of `victory_shader::emit::by_code` replaced some of its code.
+                if let Ok(t) = &done
+                    && t.code_replaced
+                {
+                    tracing::info!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        "the program's code replaced before its translation (issue #115: CalcChunkOffsets \
+                         writes its mesh records (x, 1, 1); VICTORY_MESH_RECORD_AT_SOURCE=0: as the title has it)"
+                    );
+                }
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -236,6 +249,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         None => Vec::new(),
     };
     let host = crate::shader_cache::host_shader(container)?;
+    let code_replaced = programs.iter().any(|p| victory_shader::emit::by_code::has_rule(&p.code));
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -255,6 +269,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     Ok(Translated {
         host,
+        code_replaced,
         threads,
         used,
         tables,
