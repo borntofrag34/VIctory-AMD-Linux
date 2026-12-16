@@ -4797,6 +4797,8 @@ impl State {
                     if (k as usize) < cached_words.len() {
                         cached_words[k as usize] = words;
                     }
+                    #[cfg(feature = "diagnostics")]
+                    self.lists.note_read(slot, k, words);
                     h.add(words);
                     // (Another table than the same slots made for a shader
                     // that reads them in the title's formats.)
@@ -4817,6 +4819,8 @@ impl State {
                 self.fresh_tables.get_mut(&key).filter(|known| known.part == part || !made_before_a_cut(crate::toggled!("VICTORY_CUT_TABLES")))
             {
                 let first = known.first;
+                #[cfg(feature = "diagnostics")]
+                self.lists.note_reused(slot);
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
@@ -5011,6 +5015,8 @@ impl State {
                     // SAFETY: a descriptor slot in title memory.
                     unsafe { (handle as *const [u32; 3]).read_unaligned() }
                 };
+                #[cfg(feature = "diagnostics")]
+                self.lists.note_read(slot, k, words);
                 if words[0] != crate::descriptor::VIEW_TAG {
                     host.make_null(index);
                     if used.is_some() {

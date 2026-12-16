@@ -95,6 +95,65 @@ pub(super) struct Lists {
     views: Vec<(usize, u32)>,
     /// `VICTORY_LIST_WORDS=1` ([`State::word_tables`]).
     words: Words,
+    /// `VICTORY_LIST_WORDS_SHADOW=1` ([`State::word_shadow`]).
+    #[cfg(feature = "diagnostics")]
+    shadow: ShadowReads,
+}
+
+/// `VICTORY_LIST_WORDS_SHADOW=1` ([`State::word_shadow`]), while a bind is compared: the title's
+/// record of each entry the words name as [`State::tables`] read it ([`Lists::note_read`]) and as
+/// [`State::word_values`] reads it again, and the root parameters whose table `State::tables`
+/// found made already ([`Lists::note_reused`]).
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct ShadowReads {
+    on: bool,
+    want: [(u8, u32); 16],
+    wanted: usize,
+    read: [Option<[u32; 3]>; 16],
+    reread: [Option<[u32; 3]>; 16],
+    reused: [u64; 4],
+}
+
+#[cfg(feature = "diagnostics")]
+impl Lists {
+    /// See [`ShadowReads`]: the record `State::tables` read for the entry `k` of the table at
+    /// root parameter `slot`.
+    pub(super) fn note_read(&mut self, slot: u8, k: u32, record: [u32; 3]) {
+        let s = &mut self.shadow;
+        if s.on {
+            for i in 0..s.wanted {
+                if s.want[i] == (slot, k) {
+                    s.read[i] = Some(record);
+                }
+            }
+        }
+    }
+
+    /// See [`ShadowReads`]: the table at root parameter `slot` was made before, `State::tables`
+    /// binds it again.
+    pub(super) fn note_reused(&mut self, slot: u8) {
+        if self.shadow.on {
+            self.shadow.reused[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+        }
+    }
+
+    /// See [`ShadowReads`]: from now on, note the records of these entries.
+    fn shadow_begin(&mut self, entries: &[(u8, u32)]) {
+        let wanted = entries.len().min(16);
+        self.shadow = ShadowReads { on: true, wanted, ..ShadowReads::default() };
+        self.shadow.want[..wanted].copy_from_slice(&entries[..wanted]);
+    }
+}
+
+/// See [`ShadowReads`]: a word that is not what the shader reads, by its record's two reads.
+#[cfg(feature = "diagnostics")]
+fn shadow_reads(read: Option<[u32; 3]>, reread: Option<[u32; 3]>) -> count::Reads {
+    match (read, reread) {
+        (Some(a), Some(b)) if a == b => count::Reads::Same,
+        (Some(_), Some(_)) => count::Reads::Changed,
+        _ => count::Reads::Unseen,
+    }
 }
 
 /// Dynamic slots [`State::word_slot`] takes at a time.
@@ -148,10 +207,19 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let began = crate::shader_cache::lists_sizes().then(crate::clock::Instant::now);
+        #[cfg(feature = "diagnostics")]
+        if stage.shadow_words
+            && let Some(worded) = stage.shader.translated()
+        {
+            self.lists.shadow_begin(&worded.host.list_words);
+        }
         let made = self.tables(list, &t.tables, &t.host.half_views, compute);
         #[cfg(feature = "diagnostics")]
-        if stage.shadow_words && made.iter().all(|m| m.1 != u32::MAX) {
-            self.word_shadow(list, stage, t, compute, &made);
+        if stage.shadow_words {
+            if made.iter().all(|m| m.1 != u32::MAX) {
+                self.word_shadow(list, stage, t, compute, &made);
+            }
+            self.lists.shadow.on = false;
         }
         #[cfg(feature = "diagnostics")]
         if let Some(began) = began {
@@ -497,6 +565,10 @@ impl State {
             let halved = half.contains(&(slot, entry * 8));
             // SAFETY: a descriptor slot of a heap in title memory.
             let record = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            #[cfg(feature = "diagnostics")]
+            if self.lists.shadow.on {
+                self.lists.shadow.reread[i] = Some(record);
+            }
             let key: WordKey = (handle, record, halved);
             let part = self.part;
             if record[0] == crate::descriptor::VIEW_TAG
@@ -576,6 +648,21 @@ impl State {
             h => crate::descriptor::heap(h as This).host(),
         };
         for (i, &(slot, entry)) in entries.iter().enumerate() {
+            // The entry against the title's own list of what the program reads (`TablePlan`,
+            // from the program's metadata, apart from the translator's reading of its loads).
+            let group = t.tables.groups.iter().find(|g| g.slot == slot);
+            if !group.is_some_and(|g| g.entry(entry).is_some()) {
+                let past = group.is_none_or(|g| entry > g.max_dword / 8);
+                count::shadow_unnamed(past, (&stage.shader.hash, slot, entry), || {
+                    format!(
+                        "{} stage {:?} slot {slot} entry {entry}: {}; the title's list names {:?}",
+                        stage.shader.hash,
+                        t.host.stage,
+                        if past { "PAST the table's span" } else { "inside the table's span" },
+                        group.map(|g| g.by_descriptor.iter().map(|d| d.0).collect::<Vec<_>>()),
+                    )
+                });
+            }
             let fresh = made.iter().find(|m| m.0 == slot).map(|m| m.1);
             let dword = fresh.unwrap_or_else(|| self.user_value(compute, slot, RootType::Table, 0));
             let read = read_index(dword, entry);
@@ -598,13 +685,31 @@ impl State {
             };
             count::shadow(kinds[i], compute, seen, !dword.is_multiple_of(32));
             if seen != count::Seen::Slot && seen != count::Seen::Bytes {
+                // Whether the title's record changed between `State::tables`' read and this one,
+                // and what each slot holds.
+                let (was, now) = (self.lists.shadow.read[i], self.lists.shadow.reread[i]);
+                let reads = shadow_reads(was, now);
+                count::shadow_reads(seen, reads);
+                let reused = self.lists.shadow.reused[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+                let recording = self.recording;
+                let hex = |b: Option<Vec<u8>>| {
+                    b.map_or_else(|| "none".to_string(), |b| b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+                };
                 count::shadow_differs(|| {
                     format!(
-                        "{} stage {:?} slot {slot} entry {entry}: word {word} ({:?}), the shader reads {read} (dword {dword}{}), {seen:?}",
+                        "{} stage {:?} slot {slot} entry {entry}: word {word} ({:?}), the shader reads {read} (dword {dword}{}{}), {seen:?}, {reads:?}; \
+                         recording {recording} frame {}; record as tables read it {was:08x?}, read again {now:08x?}; \
+                         word's descriptor {} twin {}; read slot's descriptor {} twin {}",
                         stage.shader.hash,
                         t.host.stage,
                         kinds[i],
                         if fresh.is_some() { ", a table made afresh" } else { "" },
+                        if reused { ", made before and bound again" } else { "" },
+                        crate::frame::current(),
+                        hex(host.and_then(|h| h.descriptor_bytes(word))),
+                        hex(host.and_then(|h| h.twin_bytes(word))),
+                        hex(host.and_then(|h| h.descriptor_bytes(read))),
+                        hex(host.and_then(|h| h.twin_bytes(read))),
                     )
                 });
             }
@@ -991,6 +1096,43 @@ mod count {
         Differs,
     }
 
+    /// A word [`Seen::Twin`] or [`Seen::Differs`], by the title's record of its entry
+    /// (`super::ShadowReads`): changed between `State::tables`' read and `State::word_values`'
+    /// (a race of the two reads, which the shadow alone makes), the same in both (the views made
+    /// from it differ: a defect), or not read by both.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Reads {
+        Changed,
+        Same,
+        Unseen,
+    }
+
+    /// Words whose entry the title's list does not name (`State::word_shadow`): inside the
+    /// table's span, past it; the ones logged (program, slot, entry).
+    static S_UNNAMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static S_UNNAMED_LOGGED: std::sync::Mutex<Vec<(String, u8, u32)>> = std::sync::Mutex::new(Vec::new());
+
+    /// See [`S_UNNAMED`]: the first 64 entries (program, slot, entry) logged once each.
+    pub(super) fn shadow_unnamed(past: bool, which: (&str, u8, u32), what: impl FnOnce() -> String) {
+        S_UNNAMED[usize::from(past)].fetch_add(1, Relaxed);
+        let Ok(mut logged) = S_UNNAMED_LOGGED.lock() else {
+            return;
+        };
+        if logged.len() < 64 && !logged.iter().any(|w| (w.0.as_str(), w.1, w.2) == which) {
+            logged.push((which.0.to_string(), which.1, which.2));
+            tracing::warn!("list words' shadow: an entry the title's list does not name: {}", what());
+        }
+    }
+
+    /// See [`Reads`]: (twin differs, differs) by changed, same, unseen.
+    static S_READS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+    /// See [`Reads`].
+    pub(super) fn shadow_reads(seen: Seen, reads: Reads) {
+        let at = usize::from(seen == Seen::Differs) * 3 + reads as usize;
+        S_READS[at].fetch_add(1, Relaxed);
+    }
+
     /// Words by how they were found (5), compute or graphics (2), and seen (4); then words of a
     /// table whose dword is off 32 bytes, binds dropped (no dynamic slot), differences logged.
     static S: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
@@ -1030,9 +1172,12 @@ mod count {
             }
         }
         let all = [0, 1, 2, 3].map(|i| S_ALL[i].load(Relaxed));
+        let r = [0, 1, 2, 3, 4, 5].map(|i| S_READS[i].load(Relaxed));
         tracing::info!(
             "list words' shadow (VICTORY_LIST_WORDS_SHADOW), {} frames (how found, domain: same slot/same bytes/twin differs/differs): {}; \
-             off 32 bytes {}, binds dropped {}; whole run: {} same slot, {} same bytes, {} twin differs, {} DIFFER",
+             off 32 bytes {}, binds dropped {}; whole run: {} same slot, {} same bytes, {} twin differs, {} DIFFER; \
+             by the record's two reads (changed/same/unseen): twin differs {}/{}/{}, differs {}/{}/{}; \
+             entries the title's list does not name: {} inside the table's span, {} past it",
             now - from,
             parts.join(", "),
             S_OFF.swap(0, Relaxed),
@@ -1041,6 +1186,14 @@ mod count {
             all[1],
             all[2],
             all[3],
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+            r[4],
+            r[5],
+            S_UNNAMED[0].load(Relaxed),
+            S_UNNAMED[1].load(Relaxed),
         );
     }
 
@@ -1307,5 +1460,69 @@ mod word_tests {
             found[1].iter().map(|f| f.0).collect::<Vec<_>>(),
             "met again: the same slots"
         );
+    }
+
+    /// The shadow's two reads of a record (`ShadowReads`): the title rewrites an entry between
+    /// `State::tables` and `State::word_values`, and that entry's word holds other bytes than
+    /// the table's slot, its reads `Changed`; the entry left alone, the same bytes, its reads
+    /// `Same`.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_shadow_tells_a_record_rewritten_between_its_two_reads() {
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let list = device.new_list().expect("a host list");
+        let h = crate::descriptor::test_view_heap(4).expect("a view heap");
+        let title = crate::descriptor::heap(h);
+        let (s0, s1) = (title.handle(0).unwrap(), title.handle(1).unwrap());
+        let memory = [0u64; 64];
+        let address = memory.as_ptr() as u64;
+        let key = memory.as_ptr() as usize;
+        crate::shadow::register(key, address, 512);
+        let resource = [1, 0, 0, 0, 512, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        let placed = |elements: u32, at: u64| {
+            let mut words = [0u32; 16];
+            words[..10].copy_from_slice(&[10, 1, 5768, 0, 0, 0, elements, 0, 0, 0]);
+            (words[10], words[11]) = (address as u32, (address >> 32) as u32);
+            crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &words, at);
+        };
+        // A constant buffer view (the table is made afresh) and a raw view of a placed buffer.
+        crate::descriptor::create_cbv(std::ptr::null(), &[address as u32, (address >> 32) as u32, 256, 0], s0);
+        placed(64, s1);
+        let plan = TablePlan::new(&[entry(ResourceType::Cbv, 0), entry(ResourceType::Srv, 8)], &[]);
+        let entries = [(1u8, 0u32), (1, 1)];
+        let mut state = State::default();
+        state.set_heaps(&[h]);
+        state.set_table(true, 1, s0);
+        state.lists.shadow_begin(&entries);
+        let made = state.tables(&list, &plan, &[], true);
+        let [(1, dword)] = made[..] else {
+            panic!("one fresh table for root parameter 1, not {:?}", &made[..]);
+        };
+        assert_ne!(dword, u32::MAX, "the table found no dynamic slots");
+        let read = state.lists.shadow.read;
+        assert!(read[0].is_some() && read[1].is_some(), "tables' reads noted: {read:?}");
+        // The title writes the second entry again, another size.
+        placed(16, s1);
+        let mut kinds = [WordKind::Unbound; 16];
+        let words = state.word_values(&list, &plan, &[], &entries, true, &mut kinds).expect("words");
+        let reread = state.lists.shadow.reread;
+        let host = title.host().expect("a host view heap");
+        let seen: Vec<_> = (0..2)
+            .map(|i| {
+                let k = entries[i].1;
+                let same = host.descriptor_bytes(words[i]) == host.descriptor_bytes(read_index(dword, k));
+                (kinds[i], same, shadow_reads(read[i], reread[i]))
+            })
+            .collect();
+        drop(state);
+        release(h);
+        crate::shadow::unregister(key, address);
+        assert_eq!(
+            seen,
+            [(WordKind::Made, true, count::Reads::Same), (WordKind::Made, false, count::Reads::Changed)]
+        );
+        assert_eq!(shadow_reads(None, reread[0]), count::Reads::Unseen);
     }
 }

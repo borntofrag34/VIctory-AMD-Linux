@@ -5629,3 +5629,8 @@ the form runs again, `VICTORY_LIST_WORDS_SHADOW=1` (diagnostics builds only, ref
 makes every pipeline from the translations without words, as with the form off, so no shader reads a word. At each
 bind the host still makes the words and compares each with the slot the shader reads: the same slot, or the same
 descriptor bytes and raw twin, or a difference. It writes a line every 60 frames and logs the first 200 differences.
+Each difference is logged with the title's record of the entry as `State::tables` read it and as the words read it
+again, both slots' descriptor and raw twin bytes, the recording and the frame. It is then counted as a record changed
+between the two reads (a race only the shadow has, since the form reads once), the same record (a defect), or a record
+not read by both. Words whose entry the title's own list for the program does not name are counted apart, inside or
+past the table's span: that list comes from the program's metadata, not from the translator's reading of its loads.
