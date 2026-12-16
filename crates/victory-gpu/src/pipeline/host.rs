@@ -150,7 +150,22 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+/// A graphics pipeline's blend and sample mask on the host: the title's
+/// ([`GraphicsState::output`]), or its quad mask variant's (in
+/// `HostPipeline::make`).
+#[derive(Clone, Copy)]
+struct Output {
+    blend: D3D12_BLEND_DESC,
+    sample_mask: u32,
+}
+
 impl GraphicsState {
+    /// The title's blend (as the host takes it) and sample mask.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn output(&self) -> Output {
+        Output { blend: host_blend(&self.blend, &self.targets), sample_mask: self.sample_mask }
+    }
+
     /// Whether the draws are a pass over the screen: no vertex input, no
     /// depth or stencil, a target. Such passes fill tables once; their shaders
     /// are few. (After Belobug/VIctory-Belobug-AMD 18e57db8.)
@@ -381,14 +396,19 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
+    pub(crate) quad: bool,
 }
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        self.shader
-            .translated()
-            .expect("host pipelines are made from translated shaders")
+        translation(&self.shader, self.quad).expect("host pipelines are made from translated shaders")
     }
+}
+
+/// `s`'s translation, or with `quad` its quad mask variant's.
+fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
+    if quad { s.quad_translated() } else { s.translated() }
 }
 
 pub(crate) struct HostPipeline {
@@ -416,6 +436,11 @@ pub(crate) struct HostPipeline {
     /// Its draws can write the depth target ([`GraphicsState::writes_depth`];
     /// true for compute, which binds none).
     pub(crate) writes_depth: bool,
+    /// The title's sample count and sample mask for it (1 and all enabled for
+    /// compute): what the quad sample mask is compared with
+    /// (`crate::draw::quad_mask::class`).
+    pub(crate) samples: u32,
+    pub(crate) sample_mask: u32,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -431,8 +456,22 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
-    /// state `g`, or for one compute shader.
-    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+    /// state `g`, or for one compute shader. With `quad`, the quad mask
+    /// variant of the graphics one (`super::quad_pipeline`): the pixel
+    /// program's variant, or a pixel stage made for a pipeline without one,
+    /// and the sample mask all enabled.
+    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        let mut made = Self::make(shaders, g, quad);
+        if quad {
+            crate::draw::quad_mask::made(made.is_some(), shaders.iter().all(|s| s.stage != "pixel"));
+            if let Some(p) = &mut made {
+                p.name.push_str(" quad mask");
+            }
+        }
+        made
+    }
+
+    fn make(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -452,16 +491,26 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
+        if quad && compute.is_some() {
+            return refuse("a quad mask variant of a compute pipeline", shaders);
+        }
+        // The variant's pixel stage where the pipeline has none.
+        let made_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
+            (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
+            _ => None,
+        };
+        // Each stage, and whether it runs its program's quad mask variant.
         let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
+            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
         } else {
             let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX),
+                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
+                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
+            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
+            stages.extend(made_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
@@ -469,8 +518,8 @@ impl HostPipeline {
         }
         {
             let _shaders = crate::timeline::span("pipeline: get translated shaders");
-            for (s, _) in &stages {
-                s.translated()?;
+            for &(s, _, quad) in &stages {
+                translation(s, quad)?;
             }
         }
         let host = host()?;
@@ -484,14 +533,15 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility) in &stages {
-            let t = &shader.translated()?.host;
+        for &(shader, visibility, quad) in &stages {
+            let t = &translation(shader, quad)?.host;
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                quad,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -610,7 +660,7 @@ impl HostPipeline {
             }
         };
         let dxil = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice())
+            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map(|t| t.host.dxil.as_slice())
         };
         let bytes_for_name = |i| dxil(i).unwrap_or_default();
         let code = |i| {
@@ -656,6 +706,8 @@ impl HostPipeline {
                 rects: false,
                 state: String::new(),
                 writes_depth: true,
+                samples: 1,
+                sample_mask: u32::MAX,
             });
         }
         let Some(g) = g else {
@@ -676,7 +728,24 @@ impl HostPipeline {
         } else {
             false
         };
-        let state = g.describe();
+        // The variant's sample mask: all enabled, the quad mask in its place.
+        // A pixel stage made for it writes no colour, as none wrote before:
+        // the targets keep theirs (no write where the stage leaves its
+        // outputs unset).
+        let output = Output {
+            blend: {
+                let mut blend = host_blend(&g.blend, &g.targets);
+                if made_stage.is_some() {
+                    blend.IndependentBlendEnable = true.into();
+                    for t in &mut blend.RenderTarget {
+                        t.RenderTargetWriteMask = 0;
+                    }
+                }
+                blend
+            },
+            sample_mask: if quad { u32::MAX } else { g.sample_mask },
+        };
+        let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
@@ -688,7 +757,7 @@ impl HostPipeline {
                 &[bytes_for_name(0), bytes_for_name(1)],
                 &state,
             );
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, output, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
@@ -710,6 +779,8 @@ impl HostPipeline {
                 rects: false,
                 state: String::new(),
                 writes_depth: g.writes_depth(),
+                samples: g.samples.Count.max(1),
+                sample_mask: g.sample_mask,
             });
         }
 
@@ -719,7 +790,7 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
+            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
             let vs = &stages[0].0.translated()?.host.dxil;
             match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
@@ -737,8 +808,8 @@ impl HostPipeline {
                     BytecodeLength: gs.len(),
                 }
             }),
-            BlendState: host_blend(&g.blend, &g.targets),
-            SampleMask: g.sample_mask,
+            BlendState: output.blend,
+            SampleMask: output.sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
             InputLayout: D3D12_INPUT_LAYOUT_DESC {
@@ -826,6 +897,8 @@ impl HostPipeline {
             inputs: g.elements(),
             rects: rect_gs.is_some(),
             writes_depth: g.writes_depth(),
+            samples: g.samples.Count.max(1),
+            sample_mask: g.sample_mask,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -956,12 +1029,14 @@ fn graphics_depth_bounds_pipeline(
 /// "already exists"). The translation makes triangle mesh shaders only
 /// (`mesh_prologue` refuses others), and the debug layer wants the two to
 /// agree (1323).
+#[allow(clippy::too_many_arguments)]
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
+    output: Output,
     depth_bounds: bool,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
@@ -985,8 +1060,8 @@ fn mesh_pipeline(
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
-            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, output.blend),
+            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, output.sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
@@ -1004,8 +1079,8 @@ fn mesh_pipeline(
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
-            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, output.blend),
+            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, output.sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
@@ -1146,9 +1221,9 @@ mod tests {
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         let name = super::super::library::name("mesh test", &root_blob, &[&ms, &ps], &g.describe());
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made");
+        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, g.output(), false, &name).expect("made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made again");
+        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, g.output(), false, &name).expect("made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"

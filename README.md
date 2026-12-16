@@ -328,6 +328,13 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   3c5225dc3, #4550, cjt42554-crypto): a lifted ray query's t min brought to `+0` before the
   order of its two ends is tested, and that order read from the ends' bits
   (`VICTORY_HWRT_TMIN_CLAMP`, on; issue #166).
+  From larp's quad sample mask (`crates/larp-gpu/src/draw.rs`, `pipeline.rs`, `pipeline/make.rs`,
+  `crates/larp-shader/src/emit/lower.rs` and `mod.rs` of iceboerg00/larp-amd, from its initial
+  import 85b5b41a9; the skip of draws that enable no pixel, #1642, Bruno Maeda; a variant that never
+  holds the frame, #1640, hederbrian): the title's mask kept until its next pipeline, a draw that
+  leaves out pixels of the quad drawn with a variant of its pipeline whose pixel stage kills them by a
+  dword of ours (a pixel stage made for a pipeline without one), whole until that variant is made,
+  and a draw that enables none and stores nothing not recorded (`VICTORY_QUAD_MASK`, on; issue #148).
 
   From iceboerg00/larp-amd PR #1322 (a847980d7, 1b679c163, 0785aff8d; after larpcity/larp #3450,
   pedrovl97-netizen's patch, and Andrea Chiacchia's switch and release fix): `hairtables.rs`, the

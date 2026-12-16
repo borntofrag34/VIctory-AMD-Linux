@@ -1272,12 +1272,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         i += 1;
     }
     if newer {
-        // (Written down only in diagnostics builds, where it is counted:
-        // elsewhere the list's own, which does nothing.)
-        #[cfg(feature = "diagnostics")]
-        {
-            f[142] = quad_mask as *const ();
-        }
+        f[142] = quad_mask as *const ();
         f[146] = barrier_groups as *const ();
         f[148] = allocate_upload as *const ();
     }

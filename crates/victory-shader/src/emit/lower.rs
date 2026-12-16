@@ -1693,6 +1693,29 @@ thread_local! {
     static FIRST_HALF_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Runs `translate` with pixel programs lowered as their quad mask variant
+/// ([`super::translate_quad_masked`]): the program begins by killing the
+/// pixel whose bit of the [`super::USER_QUAD_MASK`] dword is clear, reads
+/// `SV_Position` for it (declared if the program does not), and is not
+/// depth-tested before it runs (a killed pixel must not write depth or
+/// stencil). Every other translation is as before. (larp-shader's
+/// `lower::with_quad_mask`.)
+pub(super) fn with_quad_mask<R>(translate: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            QUAD_MASK.set(self.0);
+        }
+    }
+    let _back = Back(QUAD_MASK.replace(true));
+    translate()
+}
+
+thread_local! {
+    /// Whether pixel programs are lowered as their quad mask variant ([`with_quad_mask`]).
+    static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Runs `translate` with first halves of interpolations evaluated as the
 /// pair they start: the translation of a program refused with
 /// [`FIRST_HALF`] (`VICTORY_FIRST_HALF=0`: refused again, as before).
@@ -1945,11 +1968,29 @@ impl<'a> Lower<'a> {
             }
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
-        if x.early_depth {
+        let quad_mask = s.pixel && QUAD_MASK.get();
+        // (The quad mask variant is depth-tested after it runs: it kills.)
+        if x.early_depth && !quad_mask {
             s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
+            // (in a row of its own after the program's)
+            let row = s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+            s.inputs.push(SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(row),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                half: false,
+            });
+        }
         let rq = rayquery::analyze(x);
         let rq_ref = &rq;
         // (Without the traversal loops that become host ray queries.)
@@ -3010,6 +3051,12 @@ impl<'a> Lower<'a> {
         self.find_sections();
         self.plan_interp_modes();
         self.inputs()?;
+        if self.s.pixel && QUAD_MASK.get() {
+            let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
+            let mask = self.host_word(RootType::Other(super::shader::USER_QUAD_MASK), 0, 0);
+            let entry = self.s.entry;
+            self.s.kill_by_quad_mask(entry, position, mask);
+        }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
