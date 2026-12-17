@@ -283,6 +283,140 @@ fn cull_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CULL_TEXTURES").is_none_or(|v| v != "0"))
 }
 
+/// Whether [`State::cull_textures`] reads the title's records with one copy
+/// each that fails instead of faulting (`crate::host::read_into`), and stops
+/// at the sixteenth view (`VICTORY_CULL_SCAN_READ=0`: each record asked of
+/// the kernel first with `crate::texture::committed`, every record walked,
+/// as before; read once).
+///
+/// Why (issue #148): the scan read up to 4,096 records of the culling
+/// list, each after a `QueryWorkingSetEx` for its 8 bytes, and two more for
+/// each view it found, even past the sixteen views it keeps. At the pool's
+/// shot cuts the threads that translate lists spent 2.7-3.0 ms a frame in
+/// it against 0.25-0.4 after them, nearly all of that in the kernel's
+/// answer (profiles tx2-pa and tx2-pb, all eight threads), in the burst
+/// in which all eight are busy and the title waits for them (its upscaler
+/// pass and its present). A copy that fails where a page is not there gives
+/// the same answer with no system call.
+fn cull_scan_read() -> bool {
+    crate::toggled!("VICTORY_CULL_SCAN_READ")
+}
+
+/// Since the last frame-rate line ([`cull_scan_line`]): culling dispatches
+/// whose records were scanned, the records read by a copy, and those asked
+/// of the kernel first ([`cull_scan_read`] off).
+static CULL_SCAN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Most views the scan keeps ([`State::cull_textures`]).
+const CULL_VIEWS: usize = 16;
+
+/// Most records of the culling list the scan looks at.
+const CULL_RECORDS: u64 = 4096;
+
+/// The texture slots the culling views name ([`State::cull_textures`]): the
+/// list at `list_at` (`list_len` bytes) holds 4-byte offsets into the ring
+/// at `ring`, each to a record whose two words are views' offsets into the
+/// ring; a view holds two heap indices at +924. Read by copies that fail
+/// where title memory is not there ([`cull_scan_read`]): the list's words in
+/// one (none found if it fails, as the old scan refused a list not all
+/// there), then each record and view; the scan stops at [`CULL_VIEWS`]
+/// views, after which nothing more was taken before either. Also how many
+/// records were read.
+fn cull_slots_read(list_at: u64, list_len: u64, ring: u64) -> (Vec<u32>, u64) {
+    cull_slots_with(list_at, list_len, ring, |at, out| crate::host::read_into(at as *const u8, out))
+}
+
+/// [`cull_slots_read`] as before: each record asked of the kernel first
+/// (`crate::texture::committed`), and every record walked; the caller asked
+/// for the whole list.
+fn cull_slots_asked(list_at: u64, list_len: u64, ring: u64) -> (Vec<u32>, u64) {
+    let mut views: Vec<u32> = Vec::new();
+    let mut slots: Vec<u32> = Vec::new();
+    let mut asked = 0u64;
+    for n in 0..(list_len / 4).min(CULL_RECORDS) {
+        // SAFETY: committed title memory (the caller asked).
+        let off = u64::from(unsafe { ((list_at + n * 4) as *const u32).read_unaligned() });
+        asked += 1;
+        if !crate::texture::committed((ring + off) as *const u8, 8) {
+            continue;
+        }
+        // SAFETY: 8 committed bytes of title memory.
+        let pair = unsafe { ((ring + off) as *const [u32; 2]).read_unaligned() };
+        for v in pair {
+            if views.contains(&v) || views.len() >= CULL_VIEWS {
+                continue;
+            }
+            views.push(v);
+            if !crate::texture::committed((ring + u64::from(v) + 924) as *const u8, 8) {
+                continue;
+            }
+            // SAFETY: 8 committed bytes of title memory.
+            let named = unsafe { ((ring + u64::from(v) + 924) as *const [u32; 2]).read_unaligned() };
+            for idx in named {
+                let idx = idx & 0x1f_ffff;
+                if idx != 0 && !slots.contains(&idx) {
+                    slots.push(idx);
+                }
+            }
+        }
+    }
+    (slots, asked)
+}
+
+/// [`cull_slots_read`] with `read(at, bytes)`: whether all of `bytes.len()`
+/// bytes at `at` could be read into `bytes`.
+fn cull_slots_with(list_at: u64, list_len: u64, ring: u64, read: impl Fn(u64, &mut [u8]) -> bool) -> (Vec<u32>, u64) {
+    let word = |at: u64| -> Option<[u32; 2]> {
+        let mut b = [0u8; 8];
+        read(at, &mut b).then(|| [u32::from_le_bytes([b[0], b[1], b[2], b[3]]), u32::from_le_bytes([b[4], b[5], b[6], b[7]])])
+    };
+    let mut list = vec![0u8; (list_len / 4).min(CULL_RECORDS) as usize * 4];
+    if !read(list_at, &mut list) {
+        return (Vec::new(), 0);
+    }
+    let mut views: Vec<u32> = Vec::new();
+    let mut slots: Vec<u32> = Vec::new();
+    let mut asked = 0u64;
+    for b in list.chunks_exact(4) {
+        if views.len() >= CULL_VIEWS {
+            break;
+        }
+        asked += 1;
+        let off = u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let Some(pair) = word(ring + off) else {
+            continue;
+        };
+        for v in pair {
+            if views.contains(&v) || views.len() >= CULL_VIEWS {
+                continue;
+            }
+            views.push(v);
+            let Some(named) = word(ring + u64::from(v) + 924) else {
+                continue;
+            };
+            for idx in named {
+                let idx = idx & 0x1f_ffff;
+                if idx != 0 && !slots.contains(&idx) {
+                    slots.push(idx);
+                }
+            }
+        }
+    }
+    (slots, asked)
+}
+
+/// The frame-rate report's line of the culling scan ([`cull_scan_read`]).
+pub(crate) fn cull_scan_line(frames: f64) {
+    let [scans, read, asked] = CULL_SCAN.each_ref().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    if scans == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "culling dispatches per frame whose views' textures were looked for: {scans:.1}, records read by a copy {read:.0}, records asked of the kernel first {asked:.0} (VICTORY_CULL_SCAN_READ={}; issue #148)",
+        u8::from(cull_scan_read())
+    );
+}
+
 /// Whether a texture found changed with nothing to tell of it is looked at
 /// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
 /// before).
@@ -3716,37 +3850,28 @@ impl State {
         let (Some(heap), true) = (heap, ring != 0 && list_len >= 4) else {
             return;
         };
-        if !crate::texture::committed(list_at as *const u8, list_len as usize) {
-            return;
-        }
-        let mut views: Vec<u32> = Vec::new();
-        let mut slots: Vec<u32> = Vec::new();
-        for n in 0..(list_len / 4).min(4096) {
-            // SAFETY: committed title memory (checked above).
-            let off = u64::from(unsafe { ((list_at + n * 4) as *const u32).read_unaligned() });
-            if !crate::texture::committed((ring + off) as *const u8, 8) {
-                continue;
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            if cull_scan_read() {
+                tracing::info!("culling: its records are read by copies that fail where memory is not there, up to its sixteenth view (VICTORY_CULL_SCAN_READ=1; =0: each asked of the kernel first, all walked)");
+            } else {
+                tracing::info!("culling: each of its records is asked of the kernel first and all are walked, as before (VICTORY_CULL_SCAN_READ=0)");
             }
-            // SAFETY: 8 committed bytes of title memory.
-            let pair = unsafe { ((ring + off) as *const [u32; 2]).read_unaligned() };
-            for v in pair {
-                if views.contains(&v) || views.len() >= 16 {
-                    continue;
-                }
-                views.push(v);
-                if !crate::texture::committed((ring + u64::from(v) + 924) as *const u8, 8) {
-                    continue;
-                }
-                // SAFETY: 8 committed bytes of title memory.
-                let named = unsafe { ((ring + u64::from(v) + 924) as *const [u32; 2]).read_unaligned() };
-                for idx in named {
-                    let idx = idx & 0x1f_ffff;
-                    if idx != 0 && !slots.contains(&idx) {
-                        slots.push(idx);
-                    }
-                }
+        });
+        let slots = if cull_scan_read() {
+            let (slots, asked) = cull_slots_read(list_at, list_len, ring);
+            CULL_SCAN[0].fetch_add(1, Ordering::Relaxed);
+            CULL_SCAN[1].fetch_add(asked, Ordering::Relaxed);
+            slots
+        } else {
+            if !crate::texture::committed(list_at as *const u8, list_len as usize) {
+                return;
             }
-        }
+            let (slots, asked) = cull_slots_asked(list_at, list_len, ring);
+            CULL_SCAN[0].fetch_add(1, Ordering::Relaxed);
+            CULL_SCAN[2].fetch_add(asked, Ordering::Relaxed);
+            slots
+        };
         let mut read = 0u64;
         for idx in slots {
             let Some(view) = heap.handle(idx).and_then(crate::descriptor::view) else {
@@ -7031,6 +7156,163 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
         Some(budget) if budget >= 20 * GIB => 384 * MIB,
         Some(budget) if budget > 12 * GIB => 256 * MIB,
         _ => 192 * MIB,
+    }
+}
+
+/// The culling scan read by copies (`VICTORY_CULL_SCAN_READ`) against the
+/// scan that asked the kernel first, over a list, ring and views laid out in
+/// memory of our own as the title lays them (offsets into the ring, two view
+/// offsets a record, two heap indices at +924 of a view), with a page of the
+/// ring that is not there.
+#[cfg(all(test, windows))]
+mod cull_scan_tests {
+    use super::{CULL_VIEWS, cull_slots_asked, cull_slots_read};
+    use windows_sys::Win32::System::Memory::*;
+
+    const PAGE: usize = 4096;
+    /// The ring: 64 pages, the 40th never committed.
+    const RING_PAGES: usize = 64;
+    const HOLE: u32 = 40;
+    /// Records in the list.
+    const RECORDS: u32 = 24;
+
+    struct Title {
+        base: *mut u8,
+        list: u64,
+        ring: u64,
+    }
+
+    impl Drop for Title {
+        fn drop(&mut self) {
+            // SAFETY: our own reservation, released once.
+            unsafe { VirtualFree(self.base.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    impl Title {
+        /// A list page, then the ring (its page `HOLE` reserved only).
+        fn new() -> Title {
+            // SAFETY: a private reservation; only committed pages are written.
+            unsafe {
+                let base = VirtualAlloc(std::ptr::null(), (1 + RING_PAGES) * PAGE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+                assert!(!base.is_null());
+                for page in (0..=RING_PAGES).filter(|&p| p != 1 + HOLE as usize) {
+                    let at = base.add(page * PAGE);
+                    assert_eq!(VirtualAlloc(at.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE), at.cast());
+                }
+                Title { base, list: base as u64, ring: base.add(PAGE) as u64 }
+            }
+        }
+
+        fn put(&self, at: u64, words: &[u32]) {
+            // SAFETY: committed pages of our own (the tests write only those).
+            unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), at as *mut u32, words.len()) };
+        }
+
+        /// Takes page `page` of the ring away.
+        fn take_away(&self, page: u32) {
+            // SAFETY: a committed page of our own reservation.
+            let at = unsafe { (self.ring as *mut u8).add(page as usize * PAGE) };
+            assert_ne!(unsafe { VirtualFree(at.cast(), PAGE, MEM_DECOMMIT) }, 0);
+        }
+    }
+
+    /// Ring offset of record `r`'s views: two on page `2 + 2r`.
+    fn views_of(r: u32) -> [u32; 2] {
+        let a = (2 + 2 * r) * PAGE as u32;
+        // Record 2's second view lies in the hole, and record 5 names a view
+        // of record 1 again.
+        match r {
+            2 => [a, HOLE * PAGE as u32 + 0x100],
+            5 => [a, views_of(1)[0]],
+            _ => [a, a + 0x800],
+        }
+    }
+
+    /// The slots view `v` names: two, or one (the other 0).
+    fn slots_of(v: u32) -> [u32; 2] {
+        let i = 1000 + v / 0x400;
+        [i, if v.is_multiple_of(0x1000) { 0 } else { 5000 + v / 0x400 }]
+    }
+
+    /// The list of [`RECORDS`] records; record 3 lies in the hole.
+    fn laid_out() -> (Title, u64) {
+        let t = Title::new();
+        for r in 0..RECORDS {
+            let record = if r == 3 { HOLE * PAGE as u32 + 0x40 } else { 0x100 + r * 16 };
+            t.put(t.list + u64::from(r) * 4, &[record]);
+            if r == 3 {
+                continue;
+            }
+            let views = views_of(r);
+            t.put(t.ring + u64::from(record), &views);
+            for v in views.into_iter().filter(|&v| v / PAGE as u32 != HOLE) {
+                // (A high bit above the index's 21, which the scan leaves out.)
+                let [i, j] = slots_of(v);
+                t.put(t.ring + u64::from(v) + 924, &[i | 0x8000_0000, j]);
+            }
+        }
+        (t, u64::from(RECORDS) * 4)
+    }
+
+    #[test]
+    fn the_read_scan_finds_the_slots_the_asking_scan_finds_with_fewer_records() {
+        let (t, len) = laid_out();
+        let (asked_slots, asked) = cull_slots_asked(t.list, len, t.ring);
+        let (read_slots, read) = cull_slots_read(t.list, len, t.ring);
+        // What the layout says: the views of records 0-9 but 3 (in the hole)
+        // and the second of record 2 (in the hole too, but kept as a view),
+        // record 5's second naming record 1's first again, until sixteen.
+        let mut want: Vec<u32> = Vec::new();
+        let mut views: Vec<u32> = Vec::new();
+        for r in (0..RECORDS).filter(|&r| r != 3) {
+            for v in views_of(r) {
+                if views.contains(&v) || views.len() >= CULL_VIEWS {
+                    continue;
+                }
+                views.push(v);
+                if v / PAGE as u32 == HOLE {
+                    continue;
+                }
+                for s in slots_of(v).into_iter().filter(|&s| s != 0) {
+                    if !want.contains(&s) {
+                        want.push(s);
+                    }
+                }
+            }
+        }
+        assert_eq!(asked_slots, want, "the old scan");
+        assert_eq!(read_slots, want, "the new one: the same slots, in the same order");
+        assert_eq!(asked, len / 4, "the old scan walks every record");
+        assert!(read < asked, "the new one stops at its sixteenth view: {read} records of {asked}");
+    }
+
+    #[test]
+    fn a_list_not_all_there_gives_nothing() {
+        let (t, _) = laid_out();
+        // A list that runs into the ring's hole.
+        let at = t.ring + u64::from(HOLE) * PAGE as u64 - 8;
+        t.put(at, &[0x100, 0x110]);
+        assert!(!crate::texture::committed(at as *const u8, 16), "the old scan's caller refuses it");
+        assert_eq!(cull_slots_read(at, 16, t.ring), (Vec::new(), 0));
+    }
+
+    /// A second scan after the title took away a page of the ring the first
+    /// read from: both scans leave out what is gone alike, and nothing of
+    /// what the first found there stays.
+    #[test]
+    fn a_page_taken_away_after_a_scan_is_left_out_of_the_next() {
+        let (t, len) = laid_out();
+        let first = cull_slots_read(t.list, len, t.ring).0;
+        let gone = views_of(0)[0];
+        assert!(first.contains(&slots_of(gone)[0]));
+        t.take_away(gone / PAGE as u32);
+        let (asked_slots, _) = cull_slots_asked(t.list, len, t.ring);
+        let (read_slots, _) = cull_slots_read(t.list, len, t.ring);
+        assert_eq!(read_slots, asked_slots);
+        assert!(!read_slots.contains(&slots_of(gone)[0]), "a view on that page is not read any more");
+        assert!(!read_slots.contains(&slots_of(views_of(0)[1])[0]));
+        assert_eq!(read_slots.len(), first.len() - 3, "record 0's two views named three slots");
     }
 }
 

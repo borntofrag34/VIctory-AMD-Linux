@@ -729,6 +729,7 @@ pub(crate) fn line(frames: f64) {
     }
     let backs = held(&BACKS).len();
     sized::line(frames, &super::idle_classes(), backs, super::cuts());
+    crate::draw::cull_scan_line(frames);
 }
 
 #[inline]
