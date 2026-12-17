@@ -6531,3 +6531,97 @@ one); whether the title's threads that helped ran on another core complex than t
 (`cores::place_list_thread`), which could make each help slower than a list thread's; a help limited to the
 FidelityFX pass alone; the picture (no change to what is drawn is expected: the same calls, translated in the same
 order on another thread; no film was read frame by frame).
+
+### The culling scan reads the title's records by copies, no kernel ask (`VICTORY_CULL_SCAN_READ`, on; issue #148, 2026-12-17)
+
+**What fills the list threads' backlog at the pool's cuts** (READ in existing timelines and profiles, before any
+code). In the five timelines hk4-tlb/tlc and hk5-tla/tlb/tlc (42 frames of 33 ms or
+more after a cut's spike against 186 under 25 ms), a slow frame begins with the eight threads that translate lists
+idle for about 10 ms (the title records nothing yet; 1 ms in a recovered frame), then all eight are busy for 15.4
+ms (11.2 in a recovered frame). They are working, not waiting on each other: on a processor 131-135 ms a frame
+against 97-111 ms (tx1-tlb/tlc procpoll), 11 ms in the run queue (5.6), lock waits between them 4.0 ms a frame
+summed over the eight (2.7). Their work in a slow frame against a recovered one, thread time:
+
+| part | slow | recovered |
+| --- | --- | --- |
+| list calls translated | 55,500 | 47,000 |
+| ms in them (all eight threads) | 153.9 | 111.9 |
+| a short call (under 50 us) | 1.90 us | 1.85 us |
+| the heap pass for textures, on one of the eight | 16.0 ms | 4.1 ms |
+| of it waiting for an upload ahead of the lists | 1.8 ms | 1.1 ms |
+| other long calls with no wait inside | +3 ms | |
+
+More calls at the same cost, and one heap pass of 15.6 ms on one thread, which ends 12.7 ms before the frame does
+and so never holds the frame's last piece. The title's draws a frame go from about 3,500 to about 9,000 over the
+cuts (log of tx2-pb). By function, all eight threads together (VICTORY_PROFILE tx2-pa and tx2-pb, cuts 143-155 s
+against the recovered pool 155.1-158.5 s, ms a frame, inclusive): descriptor tables 50 against 21-24, the in-place
+constant views under them 18 against 5-7, buffer copies looked up 10 against 3-4, and the culling scan below 2.7-3.0
+against 0.25-0.4, 99 % of its samples inside `NtQueryVirtualMemory`, the call under `QueryWorkingSetEx`
+(`texture::readable`).
+
+**What larp does instead** (read only, larp 86f734ef4f): no backlog at all. Each list call is translated at the
+call, on the title's thread, into a host list that lives as long as the title's (`larp-gpu/src/list.rs:8-9`,
+`193-216`); there are no translating threads. A draw checks no texture and copies no title memory: textures are
+uploaded at the title's own events (`texture.rs:8-11`, `texevents.rs`), buffer ranges are named at the draw and
+copied at the submission (`shadow.rs:1-11`, `host.rs:15578`). The upscaler records into the live host list
+(`fsr.rs:451-484`).
+
+**The fix.** Of what grows on the list threads at the cuts, the culling scan is the one part that is pure overhead.
+Before each dispatch of the title's culling chain (`State::cull_textures`, `VICTORY_CULL_TEXTURES`, the palm
+shadows' fix) it walked up to 4,096 records of the culling list, asked the kernel whether each record's 8 bytes were
+there (`crate::texture::committed`, one `QueryWorkingSetEx` each), one more for each new view's 8 bytes at +924, and
+went on to the last record after the sixteen views it keeps. With the switch on, the list's words are read in one
+copy that fails where a page is not there (`crate::host::read_into`, the fault-catching copy), each record and view
+by one such copy (`VICTORY_SAFE_COPY=0` makes each a `ReadProcessMemory`, a kernel call again), and the scan
+stops at its sixteenth view. The same slots come out, in the same order; a list not
+all there gives none, as before (the old caller refused it). `VICTORY_CULL_SCAN_READ=0`: asked of the kernel first,
+every record walked, as before. A line at the first culling dispatch says which, and the frame-rate report has the
+records read by a copy or asked of the kernel a frame.
+
+Tests (`draw::cull_scan_tests`, under Wine, one thread): a list, ring and views laid out in memory of our own with a
+page that is not there (one record and one view in it, a view named twice): both scans give the slots the layout
+says, in order, and the new one reads fewer records; a list that runs into the hole gives nothing; a second scan
+after a page the first read from was taken away leaves those views out, alike in both. Red, then green: without the
+stop at sixteen views, with a failed read of the list not refused, and with a failed read of a record used as zeros,
+1, 1 and 2 of the 3 tests fail; they pass with the fix put back.
+
+Why a kernel ask costs more than its time (READ in Wine's source, Proton experimental 11.0-20261112,
+`dlls/ntdll/unix/virtual.c:6479`): `NtQueryVirtualMemory(MemoryWorkingSetExInformation)` takes the process's
+`virtual_mutex` with signals blocked, walks the views, and reads `/proc/self/pagemap` with `pread`. Every thread's
+memory call (allocations, protections, the write-watch askings) takes the same lock.
+
+MEASURED (worktree diag build of this change, boat save, ray tracing on, system RADV, filmed, 165 s, by turns; 8
+runs, logs `bks1-off` to `bks4-off`; `exit 0` and no amdgpu line in each). The start line was read in every arm (135 to
+138 lines of the scan's count a run, each with the arm's value). Run `bks1-off` is set aside: pool 29.6 fps, 9 frames
+over 100 ms at 142-154 s, no other load seen; its pair was replaced by `bks4`. The three readable pairs have the order
+balanced: `bks2` on first, `bks3` off first, `bks4` on first. Pool (`cmp-scenes.py`, 146-154 s of the reference) and the
+frame log's 144-157 s:
+
+| pair | pool on | pool off | 144-157 s on | 144-157 s off | slowest 8 s on / off |
+| --- | --- | --- | --- | --- | --- |
+| bks2 (on first) | 44.3 fps, p90 low 33.9 | 43.3, 32.7 | 49.8, 35.6 | 47.3, 34.3 | 43.1 / 42.3 |
+| bks3 (off first) | 44.3, 34.3 | 43.3, 31.7 | 49.5, 35.5 | 46.2, 33.2 | 43.3 / 40.2 |
+| bks4 (on first) | 44.1, 33.4 | 43.8, 33.0 | 49.1, 35.7 | 48.2, 34.2 | 43.5 / 42.6 |
+
+On is ahead in each pair, in both orders: pool 43.5 -> 44.2 fps (p90 low 32.5 -> 33.9), 144-157 s 47.2 -> 49.5 fps
+(p90 low 33.9 -> 35.6), means of the three pairs. Frames at 144-157 s over 50 ms 5, 3, 6 on against 10, 7, 6 off; over
+30 ms 42, 46, 49 against 54, 63, 56; the longest 76, 83, 74 ms against 123, 288, 74. The cuts' tails (`tail.py`,
+frames over 33 ms after each cut's spike) 11, 12, 8 on against 13, 11, 8 off: unchanged. The café 64.0, 64.6, 64.5
+fps on against 64.7, 64.4, 65.0 off (p90 low 54.6-55.6 against 55.8-56.5) and the interview 89.1-89.7 against
+88.7-89.4: within what runs of one build differ by (the scan is run 8.5 times a frame at the café, 3.5 in the
+interview, 10 at the pool, alike in both arms).
+
+The scan's count a frame, alike in both arms: 2,930 records at the pool, 940 at the café, 90 in the interview. The
+records read by copies are as many as those asked before: the stop at sixteen views shortens next to nothing in this
+title, and the gain is the 2,900 kernel asks a pool frame. The picture: the films read at 2 frames a second over the
+café (66 frames), the interview (132) and the pool (16), the shares of pixels darker than 16, 32 and 64 of 255 and
+the mean luma at 480x270 are alike on and off (pool under 16: 11.10-11.13 % on against 11.11-11.32 % off; mean luma
+116.6-117.3 against 115.7-117.0). The palm shadows' textures are still brought up to date (the culling's own warning
+line, `textures=1` or `2` at its first dispatch, in every arm).
+
+On by the rule, and the pool gains: before -> after, pool 43.5 -> 44.2 fps (p90 low 32.5 -> 33.9).
+
+Not checked: the palm shadows of the town by eye (the films' dark-pixel shares are of the boat save only); a town
+scene; the patched RADV; the whole workspace's tests (`draw::`, `list::thin::`, `texture::`, `shadow::`,
+`descriptor::` and `timeline::` were run, with the two failures the base has); the release build; another title
+build whose culling list could reach sixteen views early.
