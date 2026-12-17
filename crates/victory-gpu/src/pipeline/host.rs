@@ -32,6 +32,9 @@ pub(crate) struct GraphicsState {
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     pub(super) depth_format: DXGI_FORMAT,
+    /// The title's depth format was one of the console's 16-bit ones
+    /// (118-120), which the host holds in 24 bits (`resource::pc_format`).
+    pub(super) depth_d16: bool,
     pub(super) samples: DXGI_SAMPLE_DESC,
 }
 
@@ -83,11 +86,113 @@ impl Default for GraphicsState {
             topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED,
             targets: D3D12_RT_FORMAT_ARRAY::default(),
             depth_format: DXGI_FORMAT_UNKNOWN,
+            depth_d16: false,
             samples: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
             },
         }
+    }
+}
+
+/// How much finer the host's depth is than the console's 16-bit depth it
+/// holds (formats 118-120 become 45-47, `resource::pc_format`): D3D12 adds
+/// `DepthBias * 2^-bits` on a depth of unsigned normalized values, 2^-16 on
+/// the console and 2^-24 here. (vkd3d-proton keeps the 24-bit step for D24
+/// on AMD, where it is held as D32F: VK_EXT_depth_bias_control's
+/// `FORCE_UNORM` representation, which RADV programs as 24 bits.)
+const D16_BIAS_SCALE: i32 = 1 << 8;
+
+/// `VICTORY_D16_BIAS` (on unless `0`): the constant depth bias of a pipeline
+/// on the console's 16-bit depth is scaled to the host's 24 bits
+/// ([`GraphicsState::host_rasterizer`]); `=0` gives the host the title's
+/// bias as given. (ka1qux/clancy-larp 87084edf, issue #180.)
+fn d16_bias() -> bool {
+    crate::toggled!("VICTORY_D16_BIAS")
+}
+
+/// Says once, in every build, whether the 16-bit depth's bias is scaled (at
+/// the host's start): what tells an arm of `VICTORY_D16_BIAS` in its log.
+pub(crate) fn say_d16_bias_once() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if d16_bias() {
+            tracing::info!("16-bit depth bias: scaled by 256 to the host's 24-bit depth (VICTORY_D16_BIAS on; =0 as the title gives it)");
+        } else {
+            tracing::info!("16-bit depth bias: as the title gives it (VICTORY_D16_BIAS=0)");
+        }
+    });
+}
+
+/// Diagnostics builds: the title's pipelines whose depth target is one of
+/// the console's 16-bit formats (118-120) with a constant depth bias (issue
+/// #180), counted where the title creates them and said once for each one
+/// the host makes.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod d16_count {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Title pipelines created: on 16-bit depth, and of those with a
+    /// non-zero `DepthBias`.
+    pub(crate) static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// Title pipelines created with a non-zero `DepthBias`, any depth.
+    static ANY_BIAS: AtomicU64 = AtomicU64::new(0);
+    /// Host pipelines made from one on 16-bit depth with a non-zero bias.
+    static MADE: AtomicU64 = AtomicU64::new(0);
+
+    /// The title created a pipeline with this state.
+    /// The running totals are said at each power of two of either.
+    pub(crate) fn created(g: &super::GraphicsState) {
+        if g.rasterizer.DepthBias != 0 {
+            // Against the zero on 16-bit depth: the bias is read at all, and
+            // on which host depth formats the title uses it.
+            let n = ANY_BIAS.fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                let r = &g.rasterizer;
+                tracing::info!(
+                    created_with_bias = n,
+                    depth_format = g.depth_format.0,
+                    d16 = g.depth_d16,
+                    depth_bias = r.DepthBias,
+                    slope_scaled = r.SlopeScaledDepthBias,
+                    clamp = r.DepthBiasClamp,
+                    "d16 depth bias: title pipelines created with a constant bias, any depth (issue #180)"
+                );
+            }
+        }
+        if !g.depth_d16 {
+            return;
+        }
+        let d16 = CREATED[0].fetch_add(1, Relaxed) + 1;
+        let biased = if g.rasterizer.DepthBias != 0 { CREATED[1].fetch_add(1, Relaxed) + 1 } else { 0 };
+        if d16.is_power_of_two() || biased.is_power_of_two() {
+            tracing::info!(
+                created_d16 = d16,
+                created_with_bias = CREATED[1].load(Relaxed),
+                "d16 depth bias: title pipelines created on the console's 16-bit depth (issue #180)"
+            );
+        }
+    }
+
+    /// The host made a pipeline for `shaders` with this state.
+    pub(crate) fn made(shaders: &[std::sync::Arc<crate::pipeline::Shader>], g: &super::GraphicsState, quad: bool) {
+        if !g.depth_d16 || g.rasterizer.DepthBias == 0 {
+            return;
+        }
+        let n = MADE.fetch_add(1, Relaxed) + 1;
+        let r = &g.rasterizer;
+        tracing::info!(
+            ?shaders,
+            depth_bias = r.DepthBias,
+            slope_scaled = r.SlopeScaledDepthBias,
+            clamp = r.DepthBiasClamp,
+            writes_depth = g.writes_depth(),
+            quad,
+            made = n,
+            created_with_bias = CREATED[1].load(Relaxed),
+            created_d16 = CREATED[0].load(Relaxed),
+            "d16 depth bias: a host pipeline on the console's 16-bit depth with a constant bias (issue #180)"
+        );
     }
 }
 
@@ -251,6 +356,7 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
+                    self.depth_d16 = matches!(f, 118..=120);
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
@@ -303,6 +409,33 @@ impl GraphicsState {
             self.depth_format.0,
             self.samples
         )
+    }
+
+    /// The title's rasterizer state as the host takes it: on the console's
+    /// 16-bit depth, which the host holds in 24 bits, the constant depth bias
+    /// is scaled by 256 (`VICTORY_D16_BIAS`; without it the title's bias
+    /// is 256 times too small on the host and its shadows mark themselves).
+    /// The slope-scaled bias and the clamp are in depth units: left as they are.
+    pub(crate) fn host_rasterizer(&self) -> D3D12_RASTERIZER_DESC {
+        self.host_rasterizer_with(d16_bias())
+    }
+
+    fn host_rasterizer_with(&self, scaled: bool) -> D3D12_RASTERIZER_DESC {
+        let bias = self.rasterizer.DepthBias;
+        let bias = if scaled && self.depth_d16 { bias.saturating_mul(D16_BIAS_SCALE) } else { bias };
+        D3D12_RASTERIZER_DESC { DepthBias: bias, ..self.rasterizer }
+    }
+
+    /// What the host's own changes to the state add to a pipeline's name in
+    /// the library ([`Self::host_rasterizer`]), so that a pipeline stored
+    /// before them is not loaded for one made with them. Not part of
+    /// [`Self::describe`]: the key a title pipeline has across runs stays.
+    pub(crate) fn host_changes(&self) -> &'static str {
+        self.host_changes_with(d16_bias())
+    }
+
+    fn host_changes_with(&self, scaled: bool) -> &'static str {
+        if self.host_rasterizer_with(scaled).DepthBias != self.rasterizer.DepthBias { " d16 bias x256" } else { "" }
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -713,6 +846,8 @@ impl HostPipeline {
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
+        #[cfg(feature = "diagnostics")]
+        d16_count::made(shaders, g, quad);
         let depth_bounds = if g.depth_bounds {
             if host.depth_bounds() {
                 true
@@ -745,7 +880,7 @@ impl HostPipeline {
             },
             sample_mask: if quad { u32::MAX } else { g.sample_mask },
         };
-        let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() } + g.host_changes();
         if mesh.is_some() {
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
@@ -810,7 +945,7 @@ impl HostPipeline {
             }),
             BlendState: output.blend,
             SampleMask: output.sample_mask,
-            RasterizerState: g.rasterizer,
+            RasterizerState: g.host_rasterizer(),
             DepthStencilState: g.depth,
             InputLayout: D3D12_INPUT_LAYOUT_DESC {
                 pInputElementDescs: g.inputs.as_ptr(),
@@ -1062,7 +1197,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, output.blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, output.sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.host_rasterizer()),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1081,7 +1216,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, output.blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, output.sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.host_rasterizer()),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1150,6 +1285,73 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    /// The console's depth format `f` as subobject 16 carries it.
+    fn on_depth(f: u32, bias: i32) -> GraphicsState {
+        let mut g = GraphicsState::default();
+        #[repr(C, align(8))]
+        struct Sub16(u32, u32);
+        let sub = Sub16(16, f);
+        // SAFETY: `sub` is a complete subobject 16.
+        unsafe { g.read(16, (&raw const sub).cast()) };
+        g.rasterizer.DepthBias = bias;
+        g.rasterizer.SlopeScaledDepthBias = 1.5;
+        g.rasterizer.DepthBiasClamp = 0.25;
+        g
+    }
+
+    #[test]
+    fn the_16_bit_depth_bias_is_scaled_to_the_hosts_24_bits() {
+        for f in [118, 119, 120] {
+            let g = on_depth(f, 4);
+            assert!(g.depth_d16, "{f}");
+            assert_eq!(g.depth_format.0 as u32, crate::resource::pc_format(f));
+            let r = g.host_rasterizer_with(true);
+            // 4 steps of 2^-16 are 1024 steps of 2^-24.
+            assert_eq!(r.DepthBias, 1024, "{f}");
+            assert_eq!(r.SlopeScaledDepthBias, 1.5);
+            assert_eq!(r.DepthBiasClamp, 0.25);
+            assert_eq!(on_depth(f, -3).host_rasterizer_with(true).DepthBias, -768);
+            // VICTORY_D16_BIAS=0: the title's bias as given.
+            assert_eq!(g.host_rasterizer_with(false).DepthBias, 4);
+            // The title's own state is not changed.
+            assert_eq!(g.rasterizer.DepthBias, 4);
+        }
+    }
+
+    #[test]
+    fn other_depths_keep_their_bias() {
+        // D24S8 (45), D32 (40), D32S8 (20), D16 (55) and none as the title gives them.
+        for f in [45, 40, 20, 55, 0] {
+            let g = on_depth(f, 4);
+            assert!(!g.depth_d16, "{f}");
+            assert_eq!(g.host_rasterizer_with(true).DepthBias, 4, "{f}");
+            assert_eq!(g.host_changes_with(true), "", "{f}");
+        }
+    }
+
+    #[test]
+    fn the_scaled_bias_saturates() {
+        assert_eq!(on_depth(118, i32::MAX).host_rasterizer_with(true).DepthBias, i32::MAX);
+        assert_eq!(on_depth(118, i32::MAX / 256 + 1).host_rasterizer_with(true).DepthBias, i32::MAX);
+        assert_eq!(on_depth(118, i32::MIN).host_rasterizer_with(true).DepthBias, i32::MIN);
+    }
+
+    #[test]
+    fn the_key_stays_and_the_library_name_changes() {
+        let g = on_depth(118, 4);
+        let before = on_depth(118, 4).describe();
+        // The key across runs (`describe`, `make::Pending`) holds the title's bias.
+        assert_eq!(g.describe(), before);
+        assert!(g.describe().contains("DepthBias: 4"));
+        assert!(!g.describe().contains("1024"));
+        // The library's name has the host's change, so that a pipeline stored
+        // with the title's bias is not loaded for it; with it off, as before.
+        assert_eq!(g.host_changes_with(true), " d16 bias x256");
+        assert_eq!(g.host_changes_with(false), "");
+        // No bias: nothing changes, the name stays.
+        assert_eq!(on_depth(118, 0).host_changes_with(true), "");
+    }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };

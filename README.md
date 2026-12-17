@@ -350,6 +350,7 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
   not traced when its origin or direction is infinite or its direction goes nowhere (34c733f0;
   `VICTORY_HWRT_RAY_FINITE`, on; issue #166).
 - **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)** (ka1qux), issue #179: a DirectStorage request that panics ends as E_FAIL and its worker goes on (424ce1bc); crash reports written in one piece (98dbb10a, #987); depth clears of no plane left out (d82cc405); samplers' border colours clamped to 0..1 (d6e5fa8b).
+- **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)** (ka1qux), issue #180: the constant depth bias of a pipeline on the console's 16-bit depth scaled by 256 to the host's 24-bit depth (87084edf, its first half; `VICTORY_D16_BIAS`, on), which clancy-larp took from **[ByBogdy/victory-bogdy](https://github.com/ByBogdy/victory-bogdy)** v2.4.0, which had it from hodenbaer's PR #1578 to VODKA.
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.
