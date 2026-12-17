@@ -6030,3 +6030,21 @@ No fps lost; the differences are within the runs' spread.
 Not checked: a scene in town; the variants on
 the system RADV over more than one run; the pipeline count on the picture while variants are made at a first launch
 on the new version.
+
+### Four small robustness fixes from clancy-larp (issue #179, 2026-12-17)
+
+Read against ours from the watch's 2026-12-16 pass and ported by hand from ka1qux/clancy-larp (no common history;
+README Credits). Their later commits on the same files (to `main`) were read: none changes the parts taken. One commit
+per point.
+
+**1. A DirectStorage read that panics ends as `E_FAIL`** (no switch: robustness only; from `424ce1bc`). Symptom
+(READ IN CODE, not seen here): `work` (`crates/victory-hle/src/modules/dstorage.rs`) called `execute` with no
+`catch_unwind`, so a panic inside a request ended its worker thread before `Lanes::finish`; the request stayed
+`running` for good, its status entry and every later one of its queue were never written, the title waited on them
+forever, and `close_lane` waited too. Now `execute_caught` runs it under `catch_unwind`: the request ends with
+`E_FAIL` (0x80004005), its lane finishes, the worker takes the next one. The first panic is logged at ERROR with its
+message (`dstorage: a request panicked`), later ones at each power of two (`panicked = n`). Only the panic part of
+`424ce1bc` is taken: its retries of reads short of resources are left out, our `read_into` already tries failed
+reads again. Test `dstorage::tests::a_request_that_panics_fails_and_the_workers_go_on`: 2 x workers + 1 requests that
+panic (a test-only tag), then a read, each batch behind a status entry: the first entry ends `E_FAIL`, the second
+`S_OK` with the right bytes. Without the fix the test fails (the status never completes).

@@ -949,7 +949,7 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let result = execute_caught(&job.request);
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -1672,7 +1672,48 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
+/// `E_FAIL`: what a request that panicked ends with.
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+
+/// Requests that panicked, since the start.
+static PANICKED: AtomicU64 = AtomicU64::new(0);
+
+/// [`execute`], a panic caught: the request ends with `E_FAIL` and the
+/// worker goes on. A worker lost to a panic left its job unfinished, so the
+/// status entries after it were never written and the title waited on them
+/// for good. The first panic is said with its message, later ones at each
+/// power of two. After ka1qux/clancy-larp `424ce1bc`.
+fn execute_caught(request: &Request) -> Result<(), HRESULT> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(request))).unwrap_or_else(|panic| {
+        let n = PANICKED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            let why = panic
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            tracing::error!(
+                why,
+                panicked = n,
+                options = format_args!("{:#x}", request.options),
+                offset = request.offset,
+                destination_size = request.destination_size,
+                "dstorage: a request panicked; it fails (E_FAIL) and the worker goes on"
+            );
+        }
+        Err(E_FAIL)
+    })
+}
+
+/// A request's tag that makes [`execute`] panic, for the tests.
+#[cfg(test)]
+const PANIC_TAG: u64 = 0x7061_6e69_6321;
+
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    #[cfg(test)]
+    if request.tag == PANIC_TAG {
+        panic!("a test's request that panics");
+    }
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -2484,6 +2525,35 @@ mod tests {
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(raw, plain[5000..6000]);
         assert_eq!(inflated, plain);
+        void(queue, 0x40);
+    }
+
+    /// A request that panics ends with `E_FAIL`, its status entry is
+    /// written, and the workers go on: after more panicking requests than
+    /// there are workers, a read still completes (a worker lost to each
+    /// panic would leave none to run it).
+    #[test]
+    fn a_request_that_panics_fails_and_the_workers_go_on() {
+        let contents = pattern(4096);
+        let (_dir, file) = file_with(&contents);
+        let (queue, array) = (new_queue(0), status_array(2));
+        let mut panicking = [0u8; 16];
+        let mut out = [0u8; 64];
+        let bad = Request {
+            tag: PANIC_TAG,
+            ..request(0, panicking.as_mut_ptr().cast(), 16, file, 0, 16)
+        };
+        for _ in 0..2 * workers() + 1 {
+            enqueue(queue, &bad);
+        }
+        enqueue_status(queue, array, 0);
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), out.len(), file, 100, out.len()));
+        enqueue_status(queue, array, 1);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), E_FAIL);
+        assert_eq!(wait(array, 1), S_OK);
+        assert_eq!(out, contents[100..164]);
+        assert!(PANICKED.load(Ordering::Relaxed) > 2 * workers() as u64);
         void(queue, 0x40);
     }
 
