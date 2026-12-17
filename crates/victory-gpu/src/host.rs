@@ -1512,6 +1512,7 @@ fn create() -> windows::core::Result<Host> {
         tracing::info!("host D3D12 device ready");
         crate::draw::quad_mask::say_once();
         crate::pipeline::host::say_d16_bias_once();
+        crate::texback::say_by_address_once();
         Ok(Host {
             device,
             queue,

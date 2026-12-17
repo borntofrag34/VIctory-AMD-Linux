@@ -32,7 +32,7 @@
 //! what the list's last write left; a title read in between sees the frame
 //! before, as it would before the console's GPU has run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
@@ -89,6 +89,14 @@ struct Ticket {
 #[derive(Default)]
 struct Tracking {
     tickets: Vec<Weak<Ticket>>,
+    /// The same tickets by the address their allocation starts at, for a
+    /// page remap to ask only those near its page ([`by_address`]). Kept
+    /// whatever the switch says: `VICTORY_AB` flips it while the title runs.
+    by_start: BTreeMap<usize, Vec<Weak<Ticket>>>,
+    /// No ticket of `by_start` holds more bytes than this: how far before a
+    /// remapped page a ticket that reaches into it can start. It only grows
+    /// while `by_start` holds a ticket.
+    longest: usize,
     landed: Landed,
     /// Reused tiling buffer so water/texture readbacks avoid allocating and
     /// zero-filling up to 512 KiB per readback on the relay thread.
@@ -134,32 +142,120 @@ fn return_readback(cap: u64, buffer: ID3D12Resource) {
     }
 }
 
+impl Tracking {
+    /// A ticket for `[at, end)`, the memory of texture `owner`.
+    fn track(&mut self, owner: usize, at: usize, end: usize) -> Arc<Ticket> {
+        let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
+        self.tickets.retain(|weak| weak.strong_count() != 0);
+        self.tickets.push(Arc::downgrade(&ticket));
+        // By address too: the dead ones out first, as above, and the reach
+        // starts anew once none is left.
+        self.by_start.retain(|_, there| {
+            there.retain(|weak| weak.strong_count() != 0);
+            !there.is_empty()
+        });
+        if self.by_start.is_empty() {
+            self.longest = 0;
+        }
+        self.longest = self.longest.max(end.saturating_sub(at));
+        self.by_start.entry(at).or_default().push(Arc::downgrade(&ticket));
+        ticket
+    }
+
+    /// Ends the tickets that `matches`, every ticket looked at; how many
+    /// were looked at, and how many of them it ended (for
+    /// `crate::remapparts`).
+    fn invalidate(&mut self, matches: impl Fn(&Ticket) -> bool) -> (u64, u64) {
+        let (mut looked, mut ended) = (0, 0);
+        self.tickets.retain(|weak| {
+            looked += 1;
+            let Some(ticket) = weak.upgrade() else { return false };
+            if matches(&ticket) {
+                ticket.valid.store(false, Ordering::Release);
+                ended += 1;
+            }
+            true
+        });
+        (looked, ended)
+    }
+
+    /// Ends the tickets whose allocation `[at, at + len)` reaches into; how
+    /// many were looked at, and how many of them it ended. `by_address`:
+    /// only those that start where such a ticket can start are looked at,
+    /// which ends the same ones as looking at all of them.
+    fn remapped(&mut self, at: usize, len: usize, by_address: bool) -> (u64, u64) {
+        let end = at.saturating_add(len);
+        let reached = |ticket: &Ticket| at < ticket.end && ticket.at < end;
+        if !by_address {
+            return self.invalidate(reached);
+        }
+        // Diagnostics: what there is to look at, and whether the page lies
+        // in the span of addresses the tickets hold (what their bounds
+        // alone would have told).
+        crate::remapparts::count(crate::remapparts::Count::TicketStarts, self.by_start.len() as u64);
+        #[cfg(feature = "diagnostics")]
+        if let (Some((&first, _)), Some((&last, _))) = (self.by_start.first_key_value(), self.by_start.last_key_value())
+            && first < end
+            && at < last.saturating_add(self.longest)
+        {
+            crate::remapparts::count(crate::remapparts::Count::TicketSpan, 1);
+        }
+        // A ticket that reaches into the range starts before its end, and
+        // ends after its start: so less than the longest ticket's bytes
+        // before it.
+        let from = at.saturating_sub(self.longest);
+        let (mut looked, mut ended) = (0, 0);
+        for weak in self.by_start.range(from..end).flat_map(|(_, there)| there) {
+            looked += 1;
+            let Some(ticket) = weak.upgrade() else { continue };
+            if reached(&ticket) {
+                ticket.valid.store(false, Ordering::Release);
+                ended += 1;
+            }
+        }
+        (looked, ended)
+    }
+}
+
+/// `VICTORY_TEXBACK_BY_ADDRESS` (on unless `0`): a page remap of the title's
+/// asks the tickets by address ([`Tracking::by_start`]) and looks only at
+/// those that start near its page; `=0`: every ticket alive is looked at for
+/// every page, as before. The same tickets end either way. (Issue #148: at
+/// the boat save's pool a slow frame remapped 270 to 550 pages and each
+/// looked at 87 to 206 tickets, 0.3 to 0.4 ms of the title's thread, and no
+/// ticket ended.)
+fn by_address() -> bool {
+    crate::toggled!("VICTORY_TEXBACK_BY_ADDRESS")
+}
+
+/// Says once, in every build, how a page remap asks the tickets (at the
+/// host's start): what tells an arm of `VICTORY_TEXBACK_BY_ADDRESS` in its
+/// log.
+pub(crate) fn say_by_address_once() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if by_address() {
+            tracing::info!("read-back tickets: asked by address at a page remap (VICTORY_TEXBACK_BY_ADDRESS on; =0: all of them looked at for each page)");
+        } else {
+            tracing::info!("read-back tickets: all of them looked at for each remapped page (VICTORY_TEXBACK_BY_ADDRESS=0)");
+        }
+    });
+}
+
+fn tracked() -> std::sync::MutexGuard<'static, Tracking> {
+    TRACKED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
-    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
-    let mut tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
-    tracked.tickets.retain(|weak| weak.strong_count() != 0);
-    tracked.tickets.push(Arc::downgrade(&ticket));
+    let ticket = tracked().track(owner, at, end);
     TRACKING.store(true, Ordering::Relaxed);
     ticket
 }
 
-/// Ends the tickets that `matches`; how many were looked at, and how many of
-/// them it ended (for `crate::remapparts`).
-fn invalidate(matches: impl Fn(&Ticket) -> bool) -> (u64, u64) {
-    if !TRACKING.load(Ordering::Relaxed) {
-        return (0, 0);
+fn invalidate(matches: impl Fn(&Ticket) -> bool) {
+    if TRACKING.load(Ordering::Relaxed) {
+        tracked().invalidate(matches);
     }
-    let (mut looked, mut ended) = (0, 0);
-    TRACKED.lock().unwrap_or_else(|e| e.into_inner()).tickets.retain(|weak| {
-        looked += 1;
-        let Some(ticket) = weak.upgrade() else { return false };
-        if matches(&ticket) {
-            ticket.valid.store(false, Ordering::Release);
-            ended += 1;
-        }
-        true
-    });
-    (looked, ended)
 }
 
 pub(crate) fn released(owner: usize) {
@@ -172,10 +268,17 @@ pub(crate) fn replaced(at: usize) {
 
 pub(crate) fn remapped(at: usize, len: usize) {
     use crate::remapparts::{Count, count};
-    let end = at.saturating_add(len);
-    let (looked, ended) = invalidate(|ticket| at < ticket.end && ticket.at < end);
+    let (looked, ended) = remapped_counted(at, len);
     count(Count::Tickets, looked);
     count(Count::TicketsEnded, ended);
+}
+
+/// [`remapped`]'s work: how many tickets it looked at, and how many it ended.
+fn remapped_counted(at: usize, len: usize) -> (u64, u64) {
+    if !TRACKING.load(Ordering::Relaxed) {
+        return (0, 0);
+    }
+    tracked().remapped(at, len, by_address())
 }
 
 pub(crate) struct Target {
@@ -439,6 +542,191 @@ pub(crate) fn land(back: &Back) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PAGE: usize = 64 << 10;
+    /// A page of the title's, somewhere in its pager's second window.
+    const P: usize = 0x7_4185_0000 + 37 * PAGE;
+
+    fn valid(ticket: &Arc<Ticket>) -> bool {
+        ticket.valid.load(Ordering::Acquire)
+    }
+
+    /// A remapped page ends the tickets that hold a byte of it and no other:
+    /// one over its start, one over its end, one inside, one that holds it
+    /// whole from far before, and none of those that end where it starts or
+    /// start where it ends. Asked by address or all looked at.
+    #[test]
+    fn a_remapped_page_ends_the_tickets_it_reaches_into_and_no_other() {
+        // Start, end, and whether `[P, P + PAGE)` holds a byte of it.
+        let cases = [
+            (P - 0x8000, P, false),
+            (P - 0x8000, P + 1, true),
+            (P - 0x4000, P + 0x4000, true),
+            (P, P + 0x1000, true),
+            (P + 0x1000, P + 0x2000, true),
+            (P + PAGE - 0x4000, P + PAGE + 0x4000, true),
+            (P + PAGE - 1, P + PAGE + 0x8000, true),
+            (P + PAGE, P + PAGE + 0x8000, false),
+            (P - 8 * PAGE, P + 8 * PAGE, true),
+            (P - 8 * PAGE, P, false),
+            (P + PAGE, P + 9 * PAGE, false),
+            (0x1_0000, 0x2_0000, false),
+            (P + (1 << 34), P + (1 << 34) + PAGE, false),
+        ];
+        for by_address in [true, false] {
+            let mut t = Tracking::default();
+            let tickets: Vec<Arc<Ticket>> =
+                cases.iter().enumerate().map(|(i, case)| t.track(100 + i, case.0, case.1)).collect();
+            let (looked, ended) = t.remapped(P, PAGE, by_address);
+            for (ticket, case) in tickets.iter().zip(cases) {
+                assert_eq!(valid(ticket), !case.2, "by address {by_address}: {:#x}..{:#x}", case.0, case.1);
+            }
+            assert_eq!(ended, 7, "by address {by_address}");
+            if by_address {
+                assert!((7..13).contains(&looked), "not all of them are looked at: {looked}");
+            } else {
+                assert_eq!(looked, 13, "all of them are looked at");
+            }
+        }
+    }
+
+    /// Two pages one after the other, the second after the first changed the
+    /// tickets: one ended by the first is ended again by the second (as when
+    /// all are looked at), a ticket made anew where the first page ended one
+    /// is left by the second page and ended by the first page's next remap.
+    #[test]
+    fn a_second_page_after_the_first_changed_the_tickets() {
+        for by_address in [true, false] {
+            let mut t = Tracking::default();
+            let first = t.track(1, P, P + PAGE);
+            let both = t.track(2, P + PAGE - 0x1000, P + PAGE + 0x1000);
+            let second = t.track(3, P + PAGE + 0x2000, P + 2 * PAGE);
+            let beyond = t.track(4, P + 2 * PAGE, P + 3 * PAGE);
+            assert_eq!(t.remapped(P, PAGE, by_address).1, 2, "by address {by_address}");
+            assert_eq!([valid(&first), valid(&both), valid(&second), valid(&beyond)], [false, false, true, true]);
+            // The list that held the first one is done, and the texture is
+            // written again: a new ticket at the same address.
+            drop(first);
+            let again = t.track(1, P, P + PAGE);
+            assert_eq!(t.remapped(P + PAGE, PAGE, by_address).1, 2, "by address {by_address}");
+            assert_eq!([valid(&again), valid(&both), valid(&second), valid(&beyond)], [true, false, false, true]);
+            assert_eq!(t.remapped(P, PAGE, by_address).1, 2, "by address {by_address}");
+            assert_eq!([valid(&again), valid(&both), valid(&second), valid(&beyond)], [false, false, false, true]);
+        }
+    }
+
+    /// A ticket made after a remap is found by the next one: in the page,
+    /// longer than any ticket before it and starting pages before the page,
+    /// and after every ticket went (when the reach begins anew).
+    #[test]
+    fn a_ticket_made_after_a_remap_is_found_by_the_next() {
+        for by_address in [true, false] {
+            let mut t = Tracking::default();
+            let small = t.track(1, P + 0x1000, P + 0x2000);
+            assert_eq!(t.remapped(P + PAGE, PAGE, by_address).1, 0, "by address {by_address}");
+            assert!(valid(&small));
+            let new = t.track(2, P + PAGE + 0x100, P + PAGE + 0x200);
+            let long = t.track(3, P - 3 * PAGE, P + PAGE + 1);
+            assert_eq!(t.remapped(P + PAGE, PAGE, by_address).1, 2, "by address {by_address}");
+            assert_eq!([valid(&small), valid(&new), valid(&long)], [true, false, false]);
+            drop((small, new, long));
+            let short = t.track(4, P + PAGE - 0x10, P + PAGE);
+            assert_eq!(t.remapped(P + PAGE, PAGE, by_address).1, 0, "by address {by_address}");
+            let over = t.track(5, P - PAGE, P + PAGE + 0x10);
+            assert_eq!(t.remapped(P + PAGE, PAGE, by_address).1, 1, "by address {by_address}");
+            assert_eq!([valid(&short), valid(&over)], [true, false]);
+        }
+    }
+
+    /// Asked by address, the same tickets end as when all are looked at:
+    /// 20,000 steps of tickets made (16 bytes to 512 KiB, some at the same
+    /// address), dropped, released, replaced and pages remapped (one to
+    /// three, and none), on both, compared after each step.
+    #[test]
+    fn asked_by_address_the_same_tickets_end_as_looked_at_one_by_one() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |below: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as usize) % below
+        };
+        let (mut by, mut all) = (Tracking::default(), Tracking::default());
+        let mut held: Vec<(Arc<Ticket>, Arc<Ticket>)> = Vec::new();
+        let (mut ended_in_all, mut remaps) = (0, 0);
+        for step in 0..20_000 {
+            match next(10) {
+                0..=3 => {
+                    let at = P + next(48) * PAGE + [0, 0, 0x1000, 0xfff0][next(4)];
+                    let len = [0x10, 0x1000, 0x8000, PAGE, 4 * PAGE, 8 * PAGE][next(6)];
+                    let owner = next(64);
+                    held.push((by.track(owner, at, at + len), all.track(owner, at, at + len)));
+                }
+                4 if !held.is_empty() => {
+                    held.swap_remove(next(held.len()));
+                }
+                5 => {
+                    let owner = next(64);
+                    by.invalidate(|ticket| ticket.owner == owner);
+                    all.invalidate(|ticket| ticket.owner == owner);
+                }
+                6 => {
+                    let at = P + next(48) * PAGE;
+                    by.invalidate(|ticket| ticket.at == at);
+                    all.invalidate(|ticket| ticket.at == at);
+                }
+                _ => {
+                    let (at, len) = (P + next(56) * PAGE, next(4) * PAGE);
+                    let (looked, ended) = by.remapped(at, len, true);
+                    let walked = all.remapped(at, len, false);
+                    assert_eq!(ended, walked.1, "step {step}: {at:#x} + {len:#x}");
+                    assert!(looked <= walked.0, "step {step}: {looked} looked at, {} alive", walked.0);
+                    ended_in_all += walked.1;
+                    remaps += 1;
+                }
+            }
+            for (a, b) in &held {
+                assert_eq!(valid(a), valid(b), "step {step}: {:#x}..{:#x}", a.at, a.end);
+            }
+            if held.len() > 96 {
+                held.drain(..48);
+            }
+        }
+        // The steps did end tickets, or nothing was compared.
+        assert!(remaps > 5_000 && ended_in_all > 5_000, "{remaps} remaps ended {ended_in_all}");
+    }
+
+    /// `VICTORY_TEXBACK_BY_ADDRESS=0`: a remapped page looks at every ticket
+    /// alive, as before; without the variable only at those near it. The
+    /// same ticket ends.
+    #[test]
+    fn the_switch_at_0_looks_at_every_ticket() {
+        const CHILD: &str = "VICTORY_TEST_TEXBACK_BY_ADDRESS";
+        let Some(arm) = std::env::var_os(CHILD) else {
+            for arm in ["0", "unset"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]).env(CHILD, arm);
+                child.env_remove("VICTORY_AB");
+                match arm {
+                    "0" => child.env("VICTORY_TEXBACK_BY_ADDRESS", "0"),
+                    _ => child.env_remove("VICTORY_TEXBACK_BY_ADDRESS"),
+                };
+                assert!(child.status().unwrap().success(), "arm {arm}");
+            }
+            return;
+        };
+        let below = track(1, 0x1_0000, 0x2_0000);
+        let there = track(2, P + 0x1000, P + 0x2000);
+        let above = track(3, P + (1 << 34), P + (1 << 34) + PAGE);
+        let (looked, ended) = remapped_counted(P, PAGE);
+        assert_eq!(ended, 1);
+        assert_eq!([valid(&below), valid(&there), valid(&above)], [true, false, true]);
+        if arm == "0" {
+            assert!(!by_address());
+            assert_eq!(looked, 3, "every ticket is looked at");
+        } else {
+            assert!(by_address());
+            assert_eq!(looked, 1, "the one in the page alone");
+        }
+    }
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {

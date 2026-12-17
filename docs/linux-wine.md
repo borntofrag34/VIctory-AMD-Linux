@@ -6243,3 +6243,66 @@ a part kept outside a call, the matching test fails each time.
 
 Not checked: the cost of the diagnostics themselves on a frame (some forty reads of the processor's counter a page
 while a timeline records or the line is on); whether the pages of one call are consecutive in the pool; a town scene.
+
+### Read-back tickets asked by address at a page remap (`VICTORY_TEXBACK_BY_ADDRESS`, on; issue #148, 2026-12-17)
+
+A texture of a kind copied back (`crate::texback`: the water's height maps and the like, 32 to 512 KiB of title
+memory) has a ticket while a list holds its read-back, and a remap of the memory it tiles into ends the ticket. Every
+page the title remapped (`watch::title_memory_unmapping`, `title_memory_remapped`) looked at every ticket alive,
+under the tickets' lock: the section above counted 87 to 206 looks a page, 48,000 to 56,000 a slow frame at the boat
+save's pool, 0.32 to 0.43 ms of the title's streaming thread, and no ticket ended in three runs.
+
+With the switch on (the default) the tickets are kept by the address they start at as well (a `BTreeMap`), with the
+length of the longest one. A ticket that holds a byte of `[at, end)` starts before `end` and less than the longest
+ticket's bytes before `at`, so a remapped page looks at the tickets that start in that stretch alone. The same
+tickets end: the same test of each ticket as before, on fewer of them. `VICTORY_TEXBACK_BY_ADDRESS=0` looks at all of
+them for each page, as before; the map is kept either way, so `VICTORY_AB` can flip the switch. A line at the host's
+start says which (`read-back tickets: asked by address at a page remap` or `all of them looked at for each remapped
+page`): the line that tells an arm.
+
+An ordered index, not the bounds of the live tickets: the bounds are right only while no remapped page lies between
+the lowest and the highest ticket, which depends on where the title's allocator puts its textures against its
+pager's windows; the index does not depend on it and costs one range lookup a page. (In run tx8-fin no page lay
+inside the tickets' span either: the bounds would have told the same there.) Nothing is ported.
+
+Tests (`texback::tests`, under Wine in the tests' prefix, one thread; six, of which
+`only_readbacks_for_changed_allocations_are_invalidated` stood before and stays green): a remapped page ends a ticket
+over its start, one over its end, those inside and one that holds it whole from eight pages before, and none of
+those that end where it starts or start where it ends, asked by address or all looked at; a second page after the
+first changed the tickets (one ended twice, a ticket made anew at an address the first page ended one at); a ticket
+made after a remap is found by the next, a longer one than any before too, and after all of them went; 20,000 steps
+of tickets made, dropped, released, replaced and pages remapped on both forms, the tickets' state compared after
+each; `=0` looks at every ticket and the default at the one in the page (two child processes). Red, then green:
+without the reach back before the page, with the last ticket's length for the longest, with one ticket an address,
+and with the switch not read, tests fail each time (4, 2, 2 and 1 of them), and pass with the fix put back. With
+`--features diagnostics` the 9 tests of `texback` and `draw::texback_test` pass, without it the 6 of `texback` (the
+draw tests are diagnostics-only).
+
+MEASURED (worktree diag of this commit, boat save, ray tracing on, system RADV, unfilmed, 165 s, a 60-frame timeline
+at 152.9 s as tx6-tlc had; run tx8-fin: `exit 0`, no amdgpu line, the start line reads `asked by address`, 146 lines
+of each second). Slow frames (30 ms or more) / the others of the timeline, a frame:
+
+| | tx6-tlc (all looked at) | tx8-fin (by address) |
+| --- | --- | --- |
+| slow / other frames in the window | 12 / 47 | 14 / 45 |
+| pages asked for | 551 / 101 | 591 / 55 |
+| read-back tickets looked at | 47,631 / 3,939 | 0 / 0 |
+| the read-back tickets' part, ms on the title's thread | 0.320 / 0.024 | 0.009 / 0.002 |
+| addresses tickets start at, summed over the pages | not counted | 12,218 / 1,437 |
+
+Over the whole run the tickets' part is 0.025 ms a frame in tx6-tlc (0.48 in its highest second) and 0.0008 in
+tx8-fin (0.007). No line of tx8-fin has a look at a ticket, and 133 of its 146 have the count of the addresses the
+tickets start at (19 a page on average): tickets were alive at every remap and none started near a remapped page.
+Read-backs landed as before: 46,336 in tx8-fin (43,776 to 50,560 in tx3-base, tx6-tlc and tx7-tlb), none skipped
+for a changed allocation in any of them. The WARN lines of tx8-fin are of the same kinds as tx3-base's (274 and 275
+lines, 14 kinds with Wine's five `fixme` lines, pipeline descriptions' addresses left out), none new, and neither
+log has an ERROR line.
+
+No fps series: 0.3 ms of a 47 ms slow frame on a thread the frame waits for only in part is under what a boat run's
+pool can show (47.6 fps, p90 low 31.2 in tx8-fin; 47.1 and 32.0 in tx6-tlc; runs of the same build differ by more).
+On by the rule for a change that acts and costs nothing. Run tx8-tlc, of the build before the count of the
+addresses was added, had the same zero looks but ran beside a Java build on the machine (pool 36.4 fps, 11 frames
+over 100 ms): it judges nothing else.
+
+Not checked: a remap that does end a ticket, in the game (none happened in five runs; the tests cover it); where
+the tickets' addresses lie (the counts say only that no page was near one); a town scene; the patched RADV.

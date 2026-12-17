@@ -157,9 +157,14 @@ pub enum Count {
     PagesKept,
     /// Entries of the reservations' cache dropped.
     Reservations,
-    /// Read-back tickets looked at, and those of them ended.
+    /// Read-back tickets looked at, and those of them ended; and, while the
+    /// tickets are asked by address: the addresses tickets start at, summed
+    /// over the pages (what there was to look at), and the pages that lie in
+    /// the span of addresses the tickets hold.
     Tickets,
     TicketsEnded,
+    TicketStarts,
+    TicketSpan,
     /// Ranges kept for the texture pass (inside what its slots span).
     PlacedRanges,
     /// Pages whose lists of in-place views were searched.
@@ -174,7 +179,7 @@ pub enum Count {
 }
 
 /// How many [`Count`]s there are.
-pub const COUNTS: usize = 18;
+pub const COUNTS: usize = 20;
 
 impl Count {
     /// All of them.
@@ -191,6 +196,8 @@ impl Count {
         Count::Reservations,
         Count::Tickets,
         Count::TicketsEnded,
+        Count::TicketStarts,
+        Count::TicketSpan,
         Count::PlacedRanges,
         Count::InPlacePages,
         Count::GuardsNone,
@@ -214,6 +221,8 @@ impl Count {
             Count::Reservations => "remap count: reservations dropped from the cache",
             Count::Tickets => "remap count: read-back tickets looked at",
             Count::TicketsEnded => "remap count: read-back tickets ended",
+            Count::TicketStarts => "remap count: addresses read-back tickets start at, for each page",
+            Count::TicketSpan => "remap count: pages inside the read-back tickets' span of addresses",
             Count::PlacedRanges => "remap count: ranges kept for the texture pass",
             Count::InPlacePages => "remap count: pages' lists of in-place views searched",
             Count::GuardsNone => "remap count: guards with nothing guarded there",
