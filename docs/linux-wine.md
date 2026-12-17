@@ -6306,3 +6306,107 @@ over 100 ms): it judges nothing else.
 
 Not checked: a remap that does end a ticket, in the game (none happened in five runs; the tests cover it); where
 the tickets' addresses lie (the counts say only that no page was near one); a town scene; the patched RADV.
+
+### Our span-less calls on the title's threads counted at the pool's cuts, and a title's thread that translates its own list instead of waiting for it (`VICTORY_WAITER_TRANSLATES`, off: tried and measured, no gain; issue #148, 2026-12-17)
+
+**The question.** At the boat save's pool, the frames of the tail after each shot cut (33 ms and more) carried 8.1 ms
+more than the recovered frames of "title threads outside our spans" on their chains (agent hk, timelines hk4/hk5).
+Profiles of the same scene (`VICTORY_PROFILE`, tx2-pa/pb) put 11-12 ms a frame of our own code without a span on the
+title's threads at cuts (4-5 after): the FidelityFX pass's wait in `list::thin::for_external`, views made
+(`descriptor::record`, `mirror`), descriptor copies, and the look at the title's copies into its view heap
+(`port_descriptors::copied`). How much of the +8.1 ms is ours, and in which part?
+
+**The spans (diagnostics builds).** `timeline::ours(kind)` times our short calls made tens of thousands of times a
+frame on a thread without a span each: calls of one kind less than 100 us apart are one run, put down as one event
+with the calls and the time inside them by kind (`Kind::Ours`); a call of 50 us or more is a span of its own
+("ours: a long ..."); a wait ends a run. Kinds: list calls written down (`Front::put`, `put_with`), views made
+(`descriptor::record`), descriptor copies (`copy_simple`), the title's copies into its view heap looked at
+(`port_descriptors::copied`). Real spans around the FidelityFX pass's wait ("ours: the FSR pass waits for the list's
+earlier calls to be translated", with a note of the pieces left) and around `Recording::caught_up` (a skinning or bake
+pipeline bound). The report shares a run's segment of a chain by the time inside each kind (the rest stays outside
+our spans, or goes to a span around it), says per frame through which title thread's waits the chain went (`via <ms>:
+<span or wait site>`), and adds a block of the short calls per frame and thread. Tests (`timeline::record`,
+`timeline::report`, three new ones: runs and a long call, a run shared on a chain, the waits a chain went through)
+fail with the code broken three ways and pass with it back.
+
+**The count** (MEASURED, runs dq1-tlb and dq1-tlc of this build, boat save, ray tracing on, system RADV, unfilmed,
+60-frame timelines at 150.0 and 152.9 s; dq1-tla at 145.3 s was abnormal, pool 45.5 fps with frames of 244 and 158
+ms, and is not read). 19 tail frames (mean 41.3 ms) against 62 recovered ones (20.1 ms):
+
+- Our span-less short calls on the chains: about +0.2 ms in all (views made 0.27 -> 0.55, the rest within 0.06).
+  They are not the +8.1 ms.
+- "Outside our spans" on title threads 10.16 -> 15.54 ms (+5.4): the leading title thread (the one that calls
+  `CopyPageMappings`) +5.1, the five recording threads -1.4, others +1.6. That is the title's own code (its leading
+  thread's title code 3.68 vs 2.98 ms a frame in tx2-pb's profile).
+- Time inside our waits on the title's threads, a frame, recovered -> tail: the FidelityFX pass's wait 3.59 -> 8.03
+  (+4.4), the binds' catch-up 3.11 -> 4.52 (+1.4); the title's `CopyPageMappings` 0.26 -> 3.58 (+3.3). These are
+  waits: a chain goes from them to whoever ended them (the list threads' translation), so they show up as
+  "recording: inside our list calls" and not as "outside our spans".
+- Each FidelityFX wait waited for one piece of under 1,024 words (the upscaler's list's last calls, handed over at
+  the call): 70 and 72 waits in 60 frames, 58 and 61 of them 2 ms or more, the longest 21.5 and 42.2 ms. Split at the
+  moment a list thread took the recording: in the queue (all eight list threads busy, none idle at the wait's start
+  in most waits) 3.48 ms a tail frame against 1.55 a recovered one, and translating 4.55 against 2.04. The binds'
+  catch-up: queue 3.31 against 1.75, translating 1.13 against 1.30.
+
+**The fix.** A title's thread about to wait for its own list's calls (`for_external`, and `Front::bind` /
+`Front::bound` for its own recording) first looks for that recording in the queue of work (`READY`): if no list thread
+has taken it, it takes it out and translates it itself (`Recording::run`, as a list thread would), and the wait
+behind returns at once. A recording a list thread already runs is left to it; one parked by `VICTORY_THIN_GATE`
+stays parked; other lists' recordings are not touched (the bake's bind still waits for them). Translation on the
+title's thread is what the calls did before `VICTORY_THIN`, and what the bake and skinning spans still do.
+Off unless `VICTORY_WAITER_TRANSLATES=1` (measured below: no gain, the lows worse). A line at the start says which
+way ("... translates them itself ..." or "... waits for a thread of ours (VICTORY_WAITER_TRANSLATES unset or 0 ...)"),
+and with it on a line beside each frame-rate line counts the recordings taken and the time. Nothing is ported.
+
+Tests (`list::thin::tests`, under Wine in the tests' prefix, one thread): a waiter takes only its own recording out
+of the queue, the others stay in their order, one a list thread holds is not taken, and nothing moves with the switch
+off; what it translates ends as a list thread leaves it (all pieces translated, not scheduled) and a piece handed over
+after that is scheduled and taken again (the second event); with the switch on, `for_external` returns the list of
+ours without a list thread running (bounded at 10 s), the list's next piece goes to the queue as before, and the
+switch reads off when nothing asks for it. Red, then green: with the help never done, with the queue's head taken in
+place of its own, with the recording dropped untranslated, with the switch on by default, and with `for_external`
+not helping, 2, 1, 2, 1 and 1 of them fail (the `for_external` test by its 10 s bound where it would wait), and all
+pass with the code back. Diagnostics build: 93 passed, 2 failed; default: 85 passed, 1 failed, of `timeline::
+port_descriptors:: list::thin:: descriptor::`; the failures
+(`descriptor::host::tests::views_are_made_beside_the_heap_and_copied_in`,
+`timeline::report::tests::real_waits_are_recorded_with_who_ended_them`) fail the same on the base commit deabb94fb0
+under Wine (run there, unchanged). Clippy `-D warnings` with and without `--all-features`: clean. Not run: the
+Windows-only test modules, the rest of the workspace.
+
+**Measured** (MEASURED, the diagnostics build of this tree with the switch on, 17:55; boat save, ray tracing on,
+filmed, 165 s, the patched RADV of `scripts/build-radv-keep-chunks.sh` (its line in each log); three pairs by turns,
+two with the switch off first and one with it on first; each arm's start line read: `=0`/unset or `=1`). The pool and its p90 low (`cmp-scenes.py`), the frames of 33 ms and more after each cut
+(`tail.py`), the slowest 8 s (`worst-window.py`), the café:
+
+| pair (order) | off: pool fps (p90 low) | on: pool fps (p90 low) | tail frames off -> on | slowest 8 s off -> on | café off -> on |
+| --- | --- | --- | --- | --- | --- |
+| dqs1 (off first) | 43.9 (32.0) | 40.8 (28.8) | 7 -> 23 | 34.9 -> 30.5 | 63.7 -> 64.0 |
+| dqs2 (on first) | 44.2 (33.2) | 44.6 (33.1) | 8 -> 12 | 43.4 -> 43.2 | 64.1 -> 64.2 |
+| dqs3 (off first) | 42.8 (33.1) | 42.9 (31.0) | 14 -> 17 | 42.3 -> 41.7 | 64.6 -> 64.5 |
+
+Both runs of pair dqs1 had frames over 100 ms at the pool (5 and 6, the longest 161 and 414 ms), as about one run in
+five does on this machine; the two other pairs had none. Without dqs1 the pool is flat (+0.4 and +0.1 fps), and the
+tail frames went up in all three pairs and the p90 low down in two. The switch acts (3.86 recordings a frame
+translated by the title's threads, 0.42 to 0.48 ms a frame, in each "on" run) and costs the frames after a cut.
+
+Why (MEASURED, timeline dq2-tlc of the same build with the switch on, system RADV as dq1, 152.9 s, normal: pool 47.6
+fps; dq2-tlb at
+150.0 s had a 622 ms frame and is not read): no FidelityFX wait is left (70 and 72 in dq1's windows), and 18 waits of
+the binds (about 290); the title's threads translated 357 recordings in 60 frames, 0.74 ms a frame, the longest 8.1
+ms. And the chain of a tail frame now goes through the present: "a present waits for the one before it to be sent"
+carries 7.89 ms of a tail frame against 1.11 of a recovered one (+6.8; in dq1, -0.2). The line of submissions sends
+a list when it is translated, so the present waits for the same backlog of the threads of ours that the FidelityFX
+pass waited for. The pass's wait was where the title's thread stood while the list threads caught up, not what held
+the frame; translating one list on the title's thread does not make the backlog shorter, and that thread's own
+recording waits meanwhile.
+
+So, of the +8.1 ms: about 0.2 ms is our short calls without a span; the growth of "outside our spans" is the title's
+own code on its leading thread; and our share of the tail is the threads of ours that translate lists, which the
+FidelityFX pass, the binds and the present all wait for at a cut. That backlog is the next lead (more translating
+threads at a cut, or less to translate per list), not the waits in front of it.
+
+Not checked: a town scene; the system RADV by turns (the series ran on the patched one, the timelines on the system
+one); whether the title's threads that helped ran on another core complex than the list threads
+(`cores::place_list_thread`), which could make each help slower than a list thread's; a help limited to the
+FidelityFX pass alone; the picture (no change to what is drawn is expected: the same calls, translated in the same
+order on another thread; no film was read frame by frame).

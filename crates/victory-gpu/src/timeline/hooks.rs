@@ -7,7 +7,7 @@ use std::ffi::{CStr, c_void};
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::record::{kernel, on, standing, stood_at, ticks, waited, woken};
+use super::record::{kernel, on, ours_done, standing, stood_at, ticks, waited, woken};
 
 type Handle = *mut c_void;
 
@@ -51,6 +51,8 @@ macro_rules! wrapped {
 /// [`GetLastError`]: windows_sys::Win32::Foundation::GetLastError
 fn wait<T>(name: &'static str, object: u64, call: impl FnOnce() -> T) -> T {
     use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    // (A run of our short calls ends where the thread waits.)
+    ours_done();
     let t0 = ticks();
     let result = {
         let _standing = standing(object);

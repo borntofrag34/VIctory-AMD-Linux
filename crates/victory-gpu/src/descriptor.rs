@@ -1704,6 +1704,9 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    // Diagnostics: a view made, timed in a timeline (made many times a frame
+    // on the title's threads, under no span of their own).
+    let _made = crate::timeline::ours(crate::timeline::OurKind::Views);
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
@@ -1946,6 +1949,8 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     let Some(step) = increment(kind).map(u64::from) else {
         return;
     };
+    // Diagnostics: timed in a timeline (see `record`).
+    let _copied = crate::timeline::ours(crate::timeline::OurKind::Copies);
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.

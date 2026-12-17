@@ -419,6 +419,9 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
         let start = MARKS.start.load(Relaxed);
         let (lo, hi) = ((to as u64).max(start), (to as u64 + n as u64).min(start + len));
         if lo < hi {
+            // Diagnostics: our look at the copy, timed in a timeline (the
+            // copy itself is the title's).
+            let _looked = crate::timeline::ours(crate::timeline::OurKind::HeapCopies);
             COPIES[0].fetch_add(1, Relaxed);
             // Each slot whose first word now lies in the copy and is a view's.
             let mut slot = (lo - start).div_ceil(32);
