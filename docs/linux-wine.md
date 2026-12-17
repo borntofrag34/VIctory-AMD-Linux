@@ -6068,3 +6068,11 @@ clear with `flags & 3 == 0` returns and adds to `EMPTY_DEPTH_CLEARS`, printed on
 clears of no plane left out: N"). The rest of `d82cc405` was already ours (self-copies, query and indirect bounds).
 Test `list::tests::an_empty_depth_clear_is_counted_and_left_out`: flags 0 and 4 are counted, 1, 2 and 3 are not
 (with no list they stop there, so no device is needed).
+
+**4. A sampler's border colour clamped to 0..1** (from `d6e5fa8b`, its one part we lacked: address modes, finite
+level bounds, the clamped bias and comparison only for comparison samplers were already ours). `Fields::host`
+(`crates/victory-gpu/src/sampler.rs`) passed the console description's border colour (words 17-20) as it came; the
+host takes components from 0 to 1. Now `border_color` clamps each to 0..1, a NaN giving 0, and says the first border
+it changes once at INFO (`samplers: a border colour outside 0..1 brought into it`). Test
+`sampler::tests::border_colours_are_clamped_to_what_the_host_takes`: (2, -1, NaN, 0.5) comes out (1, 0, 0, 0.5), a
+border within 0..1 as given.
