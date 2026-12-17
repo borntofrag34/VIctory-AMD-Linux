@@ -6076,3 +6076,19 @@ host takes components from 0 to 1. Now `border_color` clamps each to 0..1, a NaN
 it changes once at INFO (`samplers: a border colour outside 0..1 brought into it`). Test
 `sampler::tests::border_colours_are_clamped_to_what_the_host_takes`: (2, -1, NaN, 0.5) comes out (1, 0, 0, 0.5), a
 border within 0..1 as given.
+
+**Tests and the run.** Each new test was run under Wine in the tests' own prefix with its fix undone (red, as written
+under each point) and with it (green). The three crates' full library tests (READ, `agents/fx179/f-*.out`):
+victory-loader 132 passed; victory-hle 336 passed, 1 failed; victory-gpu 586 passed, 4 failed; victory-gpu with
+`diagnostics` 655 passed, 5 failed. Those six failing tests (`xgamesave` `a_kept_blob_past_the_link_limit_is_copied`,
+`views_are_made_beside_the_heap_and_copied_in`, `real_waits_are_recorded_with_who_ended_them` and three `watch` tests)
+fail the same way on the base `b546db3ffc`. The translator's Windows-only modules and `tests/replay*.rs` were not
+run. Clippy `-D warnings` for the Windows target, with and without `--all-features`: clean. xtask's tests pass.
+
+One boat-save round through `wc/turns.sh` (diag build of this branch, ray tracing on, filmed, 165 s; MEASURED, runs
+fx1791-off and fx1791-on, the same build twice since none of the four has a switch): no amdgpu line; no WARN or ERROR
+message that the base runs wn1-nores and tx3-base lack; **0 depth clears of no plane** on every counters line of both
+runs (so point 3 has no switch, and its count stays); no border colour clamped (the line is said once and never came,
+so point 4 has no switch either); no request panicked. The pool varied 35.6 to 41.5 fps between the two runs of one
+build, the first one colder: the run says nothing about fps. Not checked: a scene in town, a new game's first loading,
+a real panic in a DirectStorage request (only the unit test makes one), a crash report written in the game.
