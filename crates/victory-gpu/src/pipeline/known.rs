@@ -446,6 +446,12 @@ impl GraphicsState {
                 out.extend(v.to_le_bytes());
             }
         }
+        // Last and only when set, so that a reader from before it (which
+        // stops after the input elements) reads the rest as it was: the
+        // title's depth was one of the console's 16-bit formats (issue #180).
+        if self.depth_d16 {
+            out.push(1);
+        }
     }
 
     fn get(bytes: &[u8]) -> Option<GraphicsState> {
@@ -478,6 +484,7 @@ impl GraphicsState {
             }
             elements.push((CString::new(name).ok()?, v));
         }
+        g.depth_d16 = rest.first() == Some(&1);
         g.names = elements.iter().map(|e| e.0.clone()).collect();
         g.inputs = g
             .names
@@ -597,6 +604,48 @@ mod tests {
         assert_eq!(back.describe(), g.describe());
         assert!(GraphicsState::get(&bytes[..bytes.len() - 1]).is_none());
         assert!(GraphicsState::get(&bytes[..9]).is_none());
+    }
+
+    #[test]
+    fn the_16_bit_depth_comes_back_and_older_entries_read_as_before() {
+        let mut g = GraphicsState { depth_d16: true, ..Default::default() };
+        g.rasterizer.DepthBias = 4;
+        g.depth_format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        let mut bytes = Vec::new();
+        g.put(&mut bytes);
+        let back = GraphicsState::get(&bytes).expect("whole");
+        assert!(back.depth_d16);
+        // The title's bias is what is kept, not the host's.
+        assert_eq!(back.rasterizer.DepthBias, 4);
+        assert_eq!(back.describe(), g.describe());
+        // A state not on 16-bit depth writes nothing more: the bytes an
+        // older build writes for it.
+        let mut plain = Vec::new();
+        GraphicsState { depth_d16: false, ..g }.put(&mut plain);
+        assert_eq!(plain, bytes[..bytes.len() - 1]);
+    }
+
+    #[test]
+    fn an_old_book_reads_as_before_without_the_16_bit_origin() {
+        // An entry from a build before the byte: the input elements end it.
+        let mut g = GraphicsState { depth_d16: true, ..Default::default() };
+        g.rasterizer.DepthBias = 4;
+        g.depth_format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        g.names = vec![CString::new("POSITION").unwrap()];
+        g.inputs = vec![D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(g.names[0].as_ptr().cast()),
+            Format: DXGI_FORMAT_R32G32B32_FLOAT,
+            ..Default::default()
+        }];
+        let mut new = Vec::new();
+        g.put(&mut new);
+        let old = &new[..new.len() - 1];
+        let back = GraphicsState::get(old).expect("an old entry reads whole");
+        assert!(!back.depth_d16);
+        // Same state, same key across runs: nothing is made anew for it.
+        assert_eq!(back.describe(), g.describe());
+        assert_eq!(back.rasterizer.DepthBias, 4);
+        assert_eq!(back.inputs.len(), 1);
     }
 
     #[test]

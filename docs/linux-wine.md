@@ -6092,3 +6092,82 @@ runs (so point 3 has no switch, and its count stays); no border colour clamped (
 so point 4 has no switch either); no request panicked. The pool varied 35.6 to 41.5 fps between the two runs of one
 build, the first one colder: the run says nothing about fps. Not checked: a scene in town, a new game's first loading,
 a real panic in a DirectStorage request (only the unit test makes one), a crash report written in the game.
+
+### The console's 16-bit depth bias at the host's 24-bit scale (`VICTORY_D16_BIAS`, on; issue #180, 2026-12-17)
+
+Ported by hand from ka1qux/clancy-larp `87084edf`, its first half only. That commit's second half, the sampler's
+secondary level bias, is our `VICTORY_SECONDARY_BIAS` of #66, merged off. clancy-larp had it from ByBogdy/victory-bogdy
+v2.4.0, which had it from hodenbaer's PR #1578 to VODKA (README Credits). Merged **on as a safety that acts nowhere
+measured**: no pipeline in the two scenes counted needs it.
+
+**What it does.** The console's 16-bit depth-stencil formats (118-120) are held in D24S8 on the host (`resource::pc_format`).
+On a depth of N-bit unsigned normalized values, D3D12 adds `DepthBias * 2^-N`, so the title's constant bias would be
+256 times too small here. `GraphicsState` keeps where the depth came from (`depth_d16`, set at subobject 16 before the
+mapping). `host_rasterizer` multiplies `DepthBias` by 256, with saturation, at the three places the host's rasterizer
+is given (the plain graphics description and both mesh streams). The slope-scaled bias and the clamp are in depth
+units and are left as they are. The library's name for such a pipeline gains " d16 bias x256", so a pipeline stored
+before is not loaded for it. `describe()`, the key a title pipeline has across runs, keeps the title's value.
+`VICTORY_D16_BIAS=0` gives the host the title's bias as given. A line at the host's start says which
+("16-bit depth bias: scaled by 256 ..." / "... as the title gives it").
+
+The pipeline book (`known-pipelines.bin`) gets one byte after the input elements, only for a pipeline on 16-bit depth,
+so that `victory warm` makes the same host pipeline:
+- an older build's reader stops after the input elements, and entries are length-prefixed, so it reads a new entry as
+  before;
+- this build reads an old entry with no byte as not on 16-bit depth.
+
+Either way the state and its key are unchanged, and no pipeline is made anew.
+
+**Premise, READ IN CODE.**
+- vkd3d-proton (source read: lobomfz/VIctory-xmem's `deps/vkd3d` at `71cae09`, 2026-11-25, after 3.1):
+  - on AMD it holds D24S8 as D32F_S8 (`libs/vkd3d/utils.c:730-742`);
+  - for a DSV of `D16_UNORM` or `D24_UNORM_S8_UINT` it asks for `VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT`
+    (`vkd3d_private.h:6962-6975`), at pipeline creation (`state.c:6070-6085`) and for dynamic bias (`command.c:8557`).
+- RADV 26.3.1 (`radv_cmd_buffer.c:4651-4659`, the same in our patched RADV tree): `FORCE_UNORM` on a D32F attachment
+  programs `POLY_OFFSET_NEG_NUM_DB_BITS(-24)`, a step of 2^-24. So the factor is 256.
+- ASSUMED: Proton Experimental 11.0-20261203b has the same code. Its `d3d12core.dll` holds the extension's and the
+  D24-to-D32F mapping's strings, but its exact commit was not read.
+
+**Count, MEASURED, one run each, ray tracing on.** A diagnostics-only counter (`pipeline::host::d16_count`) counts
+title pipelines on 16-bit depth where the title creates them, those with a non-zero `DepthBias`, and, against a
+vacuous zero, those with a bias on any depth. Totals are logged at powers of two.
+
+| run | scene | on 16-bit depth | with a bias on 16-bit depth | with a bias, any depth |
+|---|---|---|---|---|
+| `fx180c1-cnt` | boat save, 165 s | 512-1023 | 0 | (not yet counted) |
+| `fx180p1-cnt` | car park, 110 s, `=0` | 512-1023 | 0 | 4096-8191, all on D32S8 (20) and D32 (40): `DepthBias 1`, slope 1.0, clamp 0 |
+
+The title's biased passes draw into 32-bit float depth, which takes no scaling. Nothing else brings a rasterizer state
+(READ IN CODE):
+- the stream reader knows only subobject 10, and neither log has an "unknown size" line;
+- plain-description pipelines refused 0 times in both logs;
+- our lists have no dynamic depth bias.
+
+So the shadow acne the issue expected cannot come from this cause in these scenes, nor #114's grain.
+
+**Tests.** `pipeline::host::tests`:
+- `the_16_bit_depth_bias_is_scaled_to_the_hosts_24_bits`: 4 -> 1024, -3 -> -768, 4 with the switch off; slope and
+  clamp kept;
+- `other_depths_keep_their_bias`: D24S8, D32, D32S8, D16, none;
+- `the_scaled_bias_saturates`: `i32::MAX`, `i32::MIN`;
+- `the_key_stays_and_the_library_name_changes`.
+
+`pipeline::known::tests`:
+- `the_16_bit_depth_comes_back_and_older_entries_read_as_before`;
+- `an_old_book_reads_as_before_without_the_16_bit_origin`.
+
+Red, then green: with the scaling undone, the three scaling tests failed (6 passed, 3 failed). With it back, 9 passed
+of the 9 selected, under Wine in the tests' own prefix, one binary each, exit 0, with and without diagnostics.
+
+**The merged build, MEASURED, one boat-save run** (`fx180m1-on`, 165 s, ray tracing on, system RADV, unfilmed):
+- the start line says the switch is on;
+- `created_d16` 512-1023, `created_with_bias` 0;
+- "host pipelines all made made=0 loaded=4612", against tx3-base's 4612, so nothing was made anew;
+- no WARN or ERROR line new against wn1-nores and tx3-base;
+- 0 amdgpu lines.
+
+**Not checked.**
+- Other scenes: interiors, cut-scenes, the road drive of #114.
+- A pipeline the title creates only outside the runs above.
+- The exact vkd3d-proton commit of Proton Experimental.
+- No film: nothing to see where nothing changes.

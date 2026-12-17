@@ -83,6 +83,10 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        #[cfg(feature = "diagnostics")]
+        if let Some(g) = &graphics {
+            super::host::d16_count::created(g);
+        }
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
             compute: matches!(shaders.as_slice(), [cs] if cs.stage == "compute"),
