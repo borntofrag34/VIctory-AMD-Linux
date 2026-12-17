@@ -319,7 +319,7 @@ impl Trace {
                     trace.spans.entry(e.thread).or_default().push(i);
                 }
                 Kind::Frame => trace.frames.push((e.t1, e.thread)),
-                Kind::Told | Kind::Poll | Kind::Sample => {}
+                Kind::Told | Kind::Poll | Kind::Sample | Kind::Note => {}
             }
         }
         for waits in trace.waits.values_mut() {
@@ -747,6 +747,13 @@ pub(super) fn chrome(
                 e.a,
                 e.b
             )?,
+            Kind::Note => write!(
+                out,
+                ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"note\",\"name\":\"{}\",\"args\":{{\"a\":{},\"b\":{}}}}}",
+                escaped(e.name),
+                e.a,
+                e.b
+            )?,
             Kind::Sample => {
                 let stack = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or(&[][..], |s| &s[..]);
                 let stack: Vec<String> = stack.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect();
@@ -970,6 +977,7 @@ mod tests {
     fn real_waits_are_recorded_with_who_ended_them() {
         use super::super::{hooks, record, span};
         use std::sync::{Arc, Condvar, Mutex};
+        let _one = record::IN_TEST.lock().unwrap_or_else(|e| e.into_inner());
         hooks::wrap_own();
         record::make_room();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));

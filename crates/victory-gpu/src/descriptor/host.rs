@@ -1127,6 +1127,7 @@ pub(crate) fn remapped(at: usize, len: usize) {
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
+    crate::remapparts::count(crate::remapparts::Count::PlacedRanges, 1);
     let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
     STALE[1].fetch_add(1, Relaxed);
     // Pages are mapped one after the other.

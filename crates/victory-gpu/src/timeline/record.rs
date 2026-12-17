@@ -34,6 +34,9 @@ pub(super) enum Kind {
     /// Where a thread of the title's was: `a` the instruction, the stack
     /// what on its stack may be return addresses.
     Sample,
+    /// Two numbers of ours under a name, `a` and `b`, at a moment
+    /// ([`noted`]).
+    Note,
 }
 
 /// The `b` of a wait for the card's copy queue.
@@ -213,6 +216,33 @@ impl Drop for Span {
         }
     }
 }
+
+/// A span of ours named `name` that ends now and lasted `took`, timed by a
+/// clock of the caller's (`crate::clock`, which is no system call under
+/// Wine: for parts too many to read this module's clock twice each).
+#[inline]
+pub(crate) fn lasted(name: &'static str, took: std::time::Duration) {
+    if !on() || took.as_micros() < u128::from(SHORTEST) {
+        return;
+    }
+    let inside = (took.as_nanos() as u64).saturating_mul(frequency()) / 1_000_000_000;
+    let t1 = ticks();
+    put(Kind::Span, name, (t1.saturating_sub(inside), t1), 0, 0, 0);
+}
+
+/// Two numbers of ours under `name`, now ([`Kind::Note`]).
+#[inline]
+pub(crate) fn noted(name: &'static str, a: u64, b: u64) {
+    if on() {
+        let t = ticks();
+        put(Kind::Note, name, (t, t), a, b, 0);
+    }
+}
+
+/// For tests that record: one at a time (the events are in one buffer, and
+/// the end of a recording takes them all).
+#[cfg(test)]
+pub(super) static IN_TEST: Mutex<()> = Mutex::new(());
 
 /// List calls closer than this (microseconds) are one event.
 const RUN_GAP: u64 = 10;

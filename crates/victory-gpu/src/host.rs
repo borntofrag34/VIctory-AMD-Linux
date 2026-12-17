@@ -1512,6 +1512,7 @@ fn create() -> windows::core::Result<Host> {
         tracing::info!("host D3D12 device ready");
         crate::draw::quad_mask::say_once();
         crate::pipeline::host::say_d16_bias_once();
+        crate::texback::say_by_address_once();
         Ok(Host {
             device,
             queue,
@@ -12392,6 +12393,8 @@ impl Meter {
                     );
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            crate::remapparts::line(frames);
             {
                 let [own, asking, still, all] =
                     [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
