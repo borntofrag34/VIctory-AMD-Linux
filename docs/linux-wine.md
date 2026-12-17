@@ -6048,3 +6048,14 @@ message (`dstorage: a request panicked`), later ones at each power of two (`pani
 reads again. Test `dstorage::tests::a_request_that_panics_fails_and_the_workers_go_on`: 2 x workers + 1 requests that
 panic (a test-only tag), then a read, each batch behind a status entry: the first entry ends `E_FAIL`, the second
 `S_OK` with the right bytes. Without the fix the test fails (the status never completes).
+
+**2. Crash reports written in one piece** (no switch: robustness only; from `98dbb10a`, clancy-larp #987). Symptom
+(READ IN CODE, not seen here): `append_to_log` (`crates/victory-loader/src/crash.rs`) wrote each report with
+`write!` on the file, which writes the format's pieces one by one; two threads failing at once (a panic and an
+unhandled exception, or two panics) could interleave their pieces in the crash log. Now the report is formatted into
+one `String` and written with a single `write_all` on a file opened for appending (`append_report`). That alone was
+not enough under Wine: the test below still found two reports mixed (MEASURED, one test run) with one write each, two
+handles appending at once; so this process's reports are also written one at a time, under a lock (an adaptation of
+ours, not in clancy-larp). Test
+`crash::tests::reports_written_at_once_stay_whole`: two threads append 300 reports of 2,000 bytes each at once; every
+header is followed by its own whole text, 600 reports in all.

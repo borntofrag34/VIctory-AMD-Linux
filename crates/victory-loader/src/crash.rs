@@ -71,14 +71,26 @@ pub fn log_crash(text: &str) {
 }
 
 fn append_to_log(text: &str) {
-    use std::io::Write;
     let Some(file) = LOG.get() else { return };
+    append_report(file, text);
+}
+
+/// Appends one report to `file` in a single write: `write!` on the file
+/// wrote each piece apart, and two threads failing at once interleaved
+/// them. After ka1qux/clancy-larp `98dbb10a` (#987). Under Wine one write
+/// is not enough: two handles appending at once still mixed their reports
+/// (the test below), so this process's reports also go one at a time.
+fn append_report(file: &std::path::Path, text: &str) {
+    use std::io::Write;
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    let report = format!("unix time {now}, process {}\n{text}\n", std::process::id());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
     if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+        let _ = f.write_all(report.as_bytes());
     }
 }
 
@@ -844,6 +856,37 @@ fn memory_at(address: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two threads appending reports at once give whole reports: each
+    /// report's header is followed by its own text, never by the other
+    /// thread's.
+    #[test]
+    fn reports_written_at_once_stay_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("crash.log");
+        const REPORTS: usize = 300;
+        let text = |who: char| std::iter::repeat_n(who, 2000).collect::<String>();
+        std::thread::scope(|s| {
+            for who in ['a', 'b'] {
+                let (file, text) = (&file, text(who));
+                s.spawn(move || {
+                    for _ in 0..REPORTS {
+                        append_report(file, &text);
+                    }
+                });
+            }
+        });
+        let log = std::fs::read_to_string(&file).unwrap();
+        let mut whole = 0;
+        let mut lines = log.lines();
+        while let Some(header) = lines.next() {
+            assert!(header.starts_with("unix time "), "a report cut by another: {:.80}", header);
+            let body = lines.next().expect("a header without its text");
+            assert!(body == text('a') || body == text('b'), "a report mixed with another: {:.80}", body);
+            whole += 1;
+        }
+        assert_eq!(whole, 2 * REPORTS);
+    }
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
     };
