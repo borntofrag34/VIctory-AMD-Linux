@@ -143,17 +143,23 @@ fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     ticket
 }
 
-fn invalidate(matches: impl Fn(&Ticket) -> bool) {
+/// Ends the tickets that `matches`; how many were looked at, and how many of
+/// them it ended (for `crate::remapparts`).
+fn invalidate(matches: impl Fn(&Ticket) -> bool) -> (u64, u64) {
     if !TRACKING.load(Ordering::Relaxed) {
-        return;
+        return (0, 0);
     }
+    let (mut looked, mut ended) = (0, 0);
     TRACKED.lock().unwrap_or_else(|e| e.into_inner()).tickets.retain(|weak| {
+        looked += 1;
         let Some(ticket) = weak.upgrade() else { return false };
         if matches(&ticket) {
             ticket.valid.store(false, Ordering::Release);
+            ended += 1;
         }
         true
     });
+    (looked, ended)
 }
 
 pub(crate) fn released(owner: usize) {
@@ -165,8 +171,11 @@ pub(crate) fn replaced(at: usize) {
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
+    use crate::remapparts::{Count, count};
     let end = at.saturating_add(len);
-    invalidate(|ticket| at < ticket.end && ticket.at < end);
+    let (looked, ended) = invalidate(|ticket| at < ticket.end && ticket.at < end);
+    count(Count::Tickets, looked);
+    count(Count::TicketsEnded, ended);
 }
 
 pub(crate) struct Target {

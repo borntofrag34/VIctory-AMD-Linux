@@ -354,7 +354,9 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    use crate::remapparts::{Part, part};
     {
+        let _noted = part(Part::ViewNoted);
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
         #[cfg(feature = "diagnostics")]
@@ -377,6 +379,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
+    let _others = part(Part::OtherViews);
     crate::watch::views_mapped(section, offset, len);
 }
 
@@ -399,9 +402,11 @@ pub(crate) fn views_gone(at: usize, len: usize) {
         add(C::ViewsGonePages, pages);
         add(C::ViewsGoneScanned, scanned);
         note_longest(longest);
+        crate::remapparts::count(crate::remapparts::Count::InPlacePages, pages);
         return;
     }
-    forget_views(&mut views_mut(), at, len);
+    let (pages, ..) = forget_views(&mut views_mut(), at, len);
+    crate::remapparts::count(crate::remapparts::Count::InPlacePages, pages);
 }
 
 /// [`views_gone`] under the views' lock: the pages whose lists of views

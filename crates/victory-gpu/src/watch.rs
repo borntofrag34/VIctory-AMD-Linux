@@ -1495,6 +1495,7 @@ fn invalidate_res_range(at: usize, len: usize) {
         stale.push(base);
     }
     if !stale.is_empty() {
+        crate::remapparts::count(crate::remapparts::Count::Reservations, stale.len() as u64);
         for base in stale {
             map.remove(&base);
         }
@@ -5480,6 +5481,7 @@ fn map_keeps_guards() -> bool {
 /// ([`views_mapped`]). What is guarded of its pages at other views is opened,
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
+    let _splitting = crate::remapparts::part(crate::remapparts::Part::Splitting);
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     if others.is_empty() {
         return;
@@ -5522,6 +5524,7 @@ pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()
 
 impl Drop for Remapping {
     fn drop(&mut self) {
+        let _ending = crate::remapparts::part(crate::remapparts::Part::Ending);
         // The change is done: what is there now may be guarded.
         if CHANGING.replace((false, false)).1 {
             clear_changing_ranges();
@@ -5673,6 +5676,7 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
+    let _readers = crate::remapparts::part(crate::remapparts::Part::Readers);
     // For the title's own threads ([`came_back`]).
     install();
     let met = MET.load(std::sync::atomic::Ordering::Relaxed);
@@ -5724,14 +5728,18 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Mapped, at / BLOCK, at.saturating_add(len).div_ceil(BLOCK), 0);
-    forget_directly(at, len);
-    invalidate_res_range(at, len);
-    crate::texback::remapped(at, len);
+    // (The parts and counts: diagnostics, inside a page-mapping copy of the
+    // title's alone, `crate::remapparts`.)
+    use crate::remapparts::{Count, Part, count, part, timed};
+    timed(Part::Direct, || forget_directly(at, len));
+    timed(Part::Reservations, || invalidate_res_range(at, len));
+    timed(Part::ReadBacks, || crate::texback::remapped(at, len));
     let end = at.saturating_add(len);
     if guards_skip() {
-        crate::descriptor::host::remapped(at, len);
-        crate::inplace::views_gone(at, len);
-        crate::inplace::title_memory_freeing(at, len);
+        timed(Part::Placed, || crate::descriptor::host::remapped(at, len));
+        timed(Part::InPlaceViews, || crate::inplace::views_gone(at, len));
+        timed(Part::InPlace, || crate::inplace::title_memory_freeing(at, len));
+        let _guards = part(Part::Guards);
         let range = at / BLOCK..end.div_ceil(BLOCK);
         if range.start >= range.end {
             return;
@@ -5740,11 +5748,13 @@ pub fn title_memory_remapped(at: usize, len: usize) {
             let g = guards_shared();
             if !needs_write_in(&g, range.start, range.end) {
                 clear_shared_metadata(&g, range.clone());
+                count(Count::GuardsNone, 1);
                 false
             } else if port_guard()
                 && range.end.saturating_sub(range.start) <= 64
                 && g.foreign.range(range.clone()).next().is_none()
             {
+                count(Count::GuardsClaimed, 1);
                 clear_shared_metadata(&g, range.clone());
                 for block in range.clone() {
                     if !PROTECTED.any(block, block + 1) && !g.protected.contains(block) && !g.aliased.contains(block) {
@@ -5752,7 +5762,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
                     }
                     let _claim = Claims::wait_for(&[block]);
                     g.aliased.remove(block);
-                    open_given(&g, block * BLOCK, (block + 1) * BLOCK, Some(&[block]));
+                    let opened = open_given(&g, block * BLOCK, (block + 1) * BLOCK, Some(&[block]));
+                    count(Count::GuardedBlocks, opened as u64);
                 }
                 false
             } else {
@@ -5762,12 +5773,18 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         if !need_write {
             return;
         }
+        count(Count::GuardsAlone, 1);
         let mut g = guards();
         clear_changed(&mut g, range);
-        open(&g, at, end);
+        let opened = open(&g, at, end);
+        count(Count::GuardedBlocks, opened as u64);
         return;
     }
-    open(&title_memory_changed(at, len), at, end);
+    let g = title_memory_changed(at, len);
+    let _guards = part(Part::Guards);
+    count(Count::GuardsAlone, 1);
+    let opened = open(&g, at, end);
+    count(Count::GuardedBlocks, opened as u64);
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -5778,20 +5795,27 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 pub fn title_memory_unmapping(at: usize, len: usize) {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Unmapped, at / BLOCK, at.saturating_add(len).div_ceil(BLOCK), 0);
-    forget_directly(at, len);
-    invalidate_res_range(at, len);
-    crate::texback::remapped(at, len);
+    // (The parts and counts: diagnostics, inside a page-mapping copy of the
+    // title's alone, `crate::remapparts`.)
+    use crate::remapparts::{Count, Part, count, part, timed};
+    timed(Part::Direct, || forget_directly(at, len));
+    timed(Part::Reservations, || invalidate_res_range(at, len));
+    timed(Part::ReadBacks, || crate::texback::remapped(at, len));
     let end = at.saturating_add(len);
     let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
-    forget_views(first, last);
-    if CHANGING.get().0 && len != 0 {
-        CHANGING.set((true, true));
-        push_changing_range(first, last);
+    {
+        let _bits = part(Part::ViewBits);
+        forget_views(first, last);
+        if CHANGING.get().0 && len != 0 {
+            CHANGING.set((true, true));
+            push_changing_range(first, last);
+        }
     }
     if guards_skip() {
-        crate::descriptor::host::remapped(at, len);
-        crate::inplace::views_gone(at, len);
-        crate::inplace::title_memory_freeing(at, len);
+        timed(Part::Placed, || crate::descriptor::host::remapped(at, len));
+        timed(Part::InPlaceViews, || crate::inplace::views_gone(at, len));
+        timed(Part::InPlace, || crate::inplace::title_memory_freeing(at, len));
+        let _guards = part(Part::Guards);
         if first >= last {
             return;
         }
@@ -5799,11 +5823,13 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
             let g = guards_shared();
             if !needs_write_in(&g, first, last) {
                 clear_shared_metadata(&g, first..last);
+                count(Count::GuardsNone, 1);
                 false
             } else if port_guard()
                 && last.saturating_sub(first) <= 64
                 && g.foreign.range(first..last).next().is_none()
             {
+                count(Count::GuardsClaimed, 1);
                 clear_shared_metadata(&g, first..last);
                 for block in first..last {
                     if !PROTECTED.any(block, block + 1) && !g.protected.contains(block) && !g.aliased.contains(block) {
@@ -5815,6 +5841,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
                     g.clean.remove(block);
                     PUBLISHED.clear(block);
                     PROTECTED.clear(block);
+                    count(Count::GuardedBlocks, 1);
                 }
                 false
             } else {
@@ -5824,9 +5851,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         if !need_write {
             return;
         }
+        count(Count::GuardsAlone, 1);
         let mut g = guards();
         clear_changed(&mut g, first..last);
         let blocks: Vec<usize> = g.protected.range(first..last).collect();
+        count(Count::GuardedBlocks, blocks.len() as u64);
         for block in blocks {
             g.protected.remove(block);
             g.clean.remove(block);
@@ -5836,7 +5865,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         return;
     }
     let g = title_memory_changed(at, len);
+    let _guards = part(Part::Guards);
+    count(Count::GuardsAlone, 1);
     let blocks: Vec<usize> = g.protected.range(first..last).collect();
+    count(Count::GuardedBlocks, blocks.len() as u64);
     for block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
@@ -6042,13 +6074,15 @@ fn clear_changed(g: &mut Guards, range: std::ops::Range<usize>) {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+    use crate::remapparts::{Part, part, timed};
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
-    crate::descriptor::host::remapped(at, len);
+    timed(Part::Placed, || crate::descriptor::host::remapped(at, len));
     // The views the runtime told us of there are no longer what it shows.
-    crate::inplace::views_gone(at, len);
+    timed(Part::InPlaceViews, || crate::inplace::views_gone(at, len));
     // And nothing stays in place over it.
-    crate::inplace::title_memory_freeing(at, len);
+    timed(Part::InPlace, || crate::inplace::title_memory_freeing(at, len));
+    let _guards = part(Part::Guards);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     clear_changed(&mut g, range);

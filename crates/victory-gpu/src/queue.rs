@@ -1254,6 +1254,8 @@ extern "system" fn copy_page_mappings(
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's CopyPageMappings");
+    // Diagnostics: the call's parts, timed and counted (`crate::remapparts`).
+    let _parts = crate::remapparts::call();
     // With the switch: what the title sent before runs first (see above).
     #[cfg(windows)]
     if remap_sync() {
@@ -1274,7 +1276,7 @@ extern "system" fn copy_page_mappings(
         // SAFETY: each batch holds `count` ranges.
         let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
         let len: u64 = ranges.iter().map(|r| u64::from(r.count) * PAGE).sum();
-        crate::host::land_before_remap(b.destination, len);
+        crate::remapparts::timed(crate::remapparts::Part::Landing, || crate::host::land_before_remap(b.destination, len));
     }
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
@@ -1297,6 +1299,19 @@ extern "system" fn copy_page_mappings(
             let len = u64::from(r.count) * PAGE;
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
+            {
+                use crate::remapparts::{Count, count};
+                let kind = match r.kind {
+                    0 => Count::RangesPool,
+                    1 => Count::RangesEach,
+                    2 => Count::RangesUnmapped,
+                    _ => Count::RangesLeft,
+                };
+                count(kind, 1);
+                if r.kind < 3 {
+                    count(Count::PagesAsked, u64::from(r.count));
+                }
+            }
             ok &= match r.kind {
                 0 if inside(r.count) => map(at, source, len),
                 1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
@@ -1315,6 +1330,28 @@ extern "system" fn copy_page_mappings(
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
     }
     S_OK
+}
+
+/// For tests of `crate::remapparts`: a range, a batch, and the page-mapping
+/// copy of `batches` from `pool`, its parts kept whatever the switch says.
+#[cfg(all(test, windows, feature = "diagnostics"))]
+impl PageRange {
+    pub(crate) fn new(kind: u32, start: u32, count: u32) -> PageRange {
+        PageRange { kind, start, count }
+    }
+}
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+impl PageBatch {
+    pub(crate) fn new(destination: u64, ranges: &[PageRange]) -> PageBatch {
+        PageBatch { destination, count: ranges.len() as u32, ranges: ranges.as_ptr() }
+    }
+}
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+pub(crate) fn copy_page_mappings_kept(batches: &[PageBatch], pool: u64, pool_pages: u32) -> HRESULT {
+    let _parts = crate::remapparts::call_kept();
+    copy_page_mappings(std::ptr::null_mut(), batches.len() as u32, batches.as_ptr(), pool, pool_pages, 0)
 }
 
 /// Suspend (0xb8 in newer queues): the title calls it on its way to being

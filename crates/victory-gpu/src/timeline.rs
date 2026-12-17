@@ -32,7 +32,24 @@ pub use hooks::import;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use record::{Span, span};
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) use record::{called, card_wait, on, polled, presented, sent, ticks, title_thread, told};
+pub(crate) use record::{called, card_wait, lasted, noted, on, polled, presented, sent, ticks, title_thread, told};
+
+/// For tests: what this thread records while `f` runs, each event as its
+/// kind's name, its own name, its microseconds, and its two numbers.
+#[cfg(all(test, windows, feature = "diagnostics"))]
+pub(crate) fn recorded_in_test(f: impl FnOnce()) -> Vec<(String, &'static str, u64, u64, u64)> {
+    let _one = record::IN_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    record::make_room();
+    record::begin();
+    f();
+    let data = record::end();
+    let me = record::thread();
+    data.events
+        .iter()
+        .filter(|e| e.thread == me)
+        .map(|e| (format!("{:?}", e.kind), e.name, record::micros(e.t1 - e.t0), e.a, e.b))
+        .collect()
+}
 
 /// A span of ours: from where it is made until it is dropped.
 #[cfg(not(all(windows, feature = "diagnostics")))]

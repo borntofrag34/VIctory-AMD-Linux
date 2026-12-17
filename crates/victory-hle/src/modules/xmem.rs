@@ -1710,13 +1710,16 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. If a source page is missing, the destination is left as it was.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
+    // (The parts and counts: diagnostics, `victory_gpu::remapparts`.)
+    use victory_gpu::remapparts::{Count, Part, count, part, timed};
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
-    let mut physical = physical();
+    let mut physical = timed(Part::PagesLock, physical);
     let sources = if from == 0 {
         Vec::new()
     } else {
+        let _sources = part(Part::Sources);
         // Keep the section references if the destination overlaps the source.
         let Some(slices) = (0..len)
             .step_by(PAGE)
@@ -1731,6 +1734,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     // the copy asks for (`crate::one_window`).
     if crate::one_window::joined() && shown_already(&physical, to, len, &sources) {
         left_shown(len.div_ceil(PAGE));
+        count(Count::PagesKept, len.div_ceil(PAGE) as u64);
         return true;
     }
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
@@ -1753,6 +1757,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }
+    use victory_gpu::remapparts::{Count, Part, count, timed};
     let one = crate::one_window::joined();
     let mut ranges = ranges
         .iter()
@@ -1762,7 +1767,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         .peekable();
     while ranges.peek().is_some() {
         let _busy = Busy::begin();
-        let mut physical = physical();
+        let mut physical = timed(Part::PagesLock, physical);
         let mut ops = Vec::new();
         let mut touched = std::collections::HashSet::new();
         let mut valid = true;
@@ -1799,6 +1804,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             }
             if valid {
                 left_shown(shown);
+                count(Count::PagesKept, shown as u64);
             }
             if !valid {
                 ops.truncate(first);
@@ -2028,6 +2034,7 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    use victory_gpu::remapparts::{Count, Part, count, timed};
     for op in &mut ops {
         let there = physical
             .views
@@ -2038,8 +2045,9 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         match there {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
-                    shown_mut().forget(op.at, size, &slice);
+                    timed(Part::Shown, || shown_mut().forget(op.at, size, &slice));
                 }
+                count(Count::Views, 1);
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
                 (op.had, op.own) = (true, lean());
@@ -2062,13 +2070,14 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             op.own = true;
         }
     }
-    let done = pool::all(ops);
+    let done = timed(Part::SideBySide, || pool::all(ops));
     let mut ok = true;
     for (op, done) in done {
         match op.slice {
             Some(slice) if done => {
                 // As in `map`.
-                shown_mut().note(op.at, PAGE, &slice);
+                timed(Part::Shown, || shown_mut().note(op.at, PAGE, &slice));
+                count(Count::PagesShown, 1);
                 victory_gpu::title_memory_remapped(op.at, PAGE);
                 victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
                 physical.views.insert(op.at, (PAGE, slice));
@@ -2205,14 +2214,16 @@ mod pool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    use victory_gpu::remapparts::{Count, Part, count, timed};
     let own = physical.holes.remove(&base) == Some(len) && lean();
-    if !show(base, len, &slice, own) {
+    if !timed(Part::Show, || show(base, len, &slice, own)) {
         return false;
     }
+    count(Count::PagesShown, (len / PAGE) as u64);
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
     // without notice at these addresses ([`pages_written`]), are there by
     // the time the copies of them go.
-    shown_mut().note(base, len, &slice);
+    timed(Part::Shown, || shown_mut().note(base, len, &slice));
     // New contents, read-write: the GPU side's copies no longer guard it.
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
@@ -2388,6 +2399,7 @@ fn commit_limit_message(
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
 fn unmap(physical: &mut Physical, base: usize, len: usize) {
+    use victory_gpu::remapparts::{Count, Part, count, timed};
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
@@ -2411,13 +2423,15 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
-        shown_mut().forget(at, size, &slice);
+        timed(Part::Shown, || shown_mut().forget(at, size, &slice));
+        count(Count::Views, 1);
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
+            count(Count::ViewsCut, 1);
             victory_gpu::title_memory_splitting(at, size);
         }
         victory_gpu::title_memory_unmapping(at, size);
-        let gone = counted(Call::Unmap, || hide(at, size));
+        let gone = counted(Call::Unmap, || timed(Part::Hide, || hide(at, size)));
         if gone && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
