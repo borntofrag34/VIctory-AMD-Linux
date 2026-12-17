@@ -628,6 +628,17 @@ pub(super) fn needs_every_lane(what: &str) -> bool {
     what.ends_with("where not every lane runs") || what == MASK_ELSEWHERE
 }
 
+/// A row permutation that fetches from lanes a host branch has taken elsewhere: their
+/// registers cannot be read there. In a block every lane runs they can.
+pub(super) const FETCH_OUTSIDE: Why = "a permlane fetch from lanes outside the host branch";
+
+/// As [`needs_every_lane`] for a host whose waves are the console's (`emit`'s last try,
+/// `VICTORY_WAVE64_RETRY`): also the one refusal of that kind such a host gives without two
+/// host waves to a console wave ([`FETCH_OUTSIDE`]).
+pub(super) fn every_lane_helps(what: &str) -> bool {
+    needs_every_lane(what) || what == FETCH_OUTSIDE
+}
+
 /// The blocks where the last lowering on this thread wanted every lane and did not have it
 /// (its "... where not every lane runs" refusals), which it forgets.
 pub(super) fn take_needs() -> Vec<usize> {
@@ -784,7 +795,12 @@ fn lane_uniform(
                     continue;
                 }
                 // Implicit VGPR inputs include accumulators and the other side of a swap.
-                let implicit_alike = !(name == "v_swap_b32" || name.contains("mac_"))
+                // (`v_dot2c_f32_f16` and `v_dot4c_i32_i8` add to their destination too:
+                // Mhyster/vodka-linux-amd 9159b25b, issue #181. The three-operand dot
+                // products name their accumulator among their sources.)
+                let implicit_alike = !(name == "v_swap_b32"
+                    || name.contains("mac_")
+                    || matches!(name, "v_dot2c_f32_f16" | "v_dot4c_i32_i8"))
                     || inst
                         .reads
                         .iter()
@@ -1742,6 +1758,11 @@ pub(super) fn with_mask_ops_on_numbers<R>(translate: impl FnOnce() -> R) -> R {
     let result = translate();
     MASK_OPS_ON_NUMBERS.set(before);
     result
+}
+
+/// Whether this thread translates with [`with_mask_ops_on_numbers`].
+pub(super) fn mask_ops_on_numbers() -> bool {
+    MASK_OPS_ON_NUMBERS.get()
 }
 
 pub(super) fn host_max_wave() -> u32 {
@@ -10186,7 +10207,7 @@ impl<'a> Lower<'a> {
                 {
                     // DXIL cannot read the last VGPR value of a host invocation
                     // that has left through a lane branch. A guard keeps it here.
-                    return Err("a permlane fetch from lanes outside the host branch");
+                    return Err(FETCH_OUTSIDE);
                 }
                 let (x, lo, hi) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let lane = self.lane_index();

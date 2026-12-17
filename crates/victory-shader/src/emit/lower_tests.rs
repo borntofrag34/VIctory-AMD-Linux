@@ -43,6 +43,36 @@ fn a_swap_also_depends_on_its_old_destination() {
     assert!(!uniform.contains(&new_v1));
 }
 
+/// `v_dot4c_i32_i8` and `v_dot2c_f32_f16` add a dot product to their destination: what they
+/// write is the same in every lane only if what the destination held was (issue #181, after
+/// Mhyster/vodka-linux-amd 9159b25b). Over the thread id (v0 on entry) it is not; over a
+/// constant it is.
+#[test]
+fn a_dot_product_that_accumulates_also_depends_on_its_old_destination() {
+    use crate::ir::Reg;
+    for (name, dot) in [
+        ("v_dot4c_i32_i8", 0x1A00_0301u32), // v_dot4c_i32_i8 v0, v1, v1
+        ("v_dot2c_f32_f16", 0x0400_0301),   // v_dot2c_f32_f16 v0, v1, v1
+    ] {
+        for accumulator_alike in [false, true] {
+            let mut words = vec![0x7E02_0280]; // v_mov_b32 v1, 0
+            if accumulator_alike {
+                words.push(0x7E00_0280); // v_mov_b32 v0, 0
+            }
+            words.extend([dot, S_ENDPGM]);
+            let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let p = ir::build(&code, true, 8).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let inst = p.blocks[0].insts.iter().find(|i| i.name() == name).expect(name);
+            let old_v0 = inst.read(Reg::V(0)).unwrap();
+            let new_v0 = inst.write(Reg::V(0)).unwrap();
+            let uniform = super::lane_uniform(&p, &st, &[true], None);
+            assert_eq!(uniform.contains(&old_v0), accumulator_alike, "{name}: the accumulator");
+            assert_eq!(uniform.contains(&new_v0), accumulator_alike, "{name}: the sum");
+        }
+    }
+}
+
 #[test]
 fn packed_pixel_inputs_find_their_second_row() {
     use super::super::container::SigElement;

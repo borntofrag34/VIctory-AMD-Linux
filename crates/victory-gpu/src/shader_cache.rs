@@ -173,6 +173,12 @@ fn build() -> [u8; 32] {
         if !victory_shader::emit::sampler_once() {
             bytes.extend_from_slice(b"VICTORY_SAMPLER_ONCE=0\0");
         }
+        // A console wave64 compute program's last try on a host whose waves are the console's
+        // (`VICTORY_WAVE64_RETRY`, on; issue #181): only when off, so the default's
+        // translations keep their key.
+        if !victory_shader::emit::wave64_retry() {
+            bytes.extend_from_slice(b"VICTORY_WAVE64_RETRY=0\0");
+        }
         // The same for a pixel program's kill as a discard (`VICTORY_KILL_CONTINUE=1`): unset
         // and `=0` are one set of translations.
         if victory_shader::emit::kill_continue() {

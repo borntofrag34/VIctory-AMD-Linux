@@ -122,8 +122,15 @@ pub mod structure;
 /// iceboerg00/larp-amd), cached under a converter of its own: against
 /// 0x4c00_0028 the 25,694 plain translations come out the same, 195 refused as
 /// before, and the 12,056 pixel programs' variants all translate (counted on
-/// 0x4c00_0028, `VICTORY_QUAD_MASK_ALL=1`).)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_0029;
+/// 0x4c00_0028, `VICTORY_QUAD_MASK_ALL=1`);
+/// 0x4c00_002e (issue #181, after Mhyster/vodka-linux-amd 9159b25b): a console
+/// wave64 compute program refused for code that needs every lane where it
+/// stands tried without its early-outs and skips on a host of 64-lane waves
+/// too (`VICTORY_WAVE64_RETRY`), and `v_dot2c_f32_f16` / `v_dot4c_i32_i8`
+/// accumulators in the lane-uniform proof: counted on 0x4c00_0029, the 25,694
+/// translations come out the same and the 195 refusals stay, no program of
+/// the archive reaches either.)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_002e;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

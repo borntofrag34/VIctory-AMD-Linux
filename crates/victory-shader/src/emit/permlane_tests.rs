@@ -142,6 +142,134 @@ fn permlane_fetch_inactive_outside_the_host_branch_is_rejected() {
     ));
 }
 
+/// [`native`] (wave64, fetching from inactive lanes) with the permutation behind a skip:
+/// `s_cbranch_execz` over it, to the restore of EXEC.
+fn behind_a_skip(cross: bool) -> NativeProgram {
+    let mut native = native(cross, true, false, false, true);
+    let mut words: Vec<u32> = native
+        .code
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    assert_eq!(words[7], 0xBEFE_0402); // s_mov_b64 exec, s[2:3]
+    words.insert(8, 0xBF88_0002); // s_cbranch_execz +2 (to the EXEC restore)
+    native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    native
+}
+
+/// [`super::emit`] of `native` on a host of 64-lane waves, with `VICTORY_WAVE64_RETRY` as
+/// `retry`; and the per-lane form of `native` without its skips.
+fn emitted_on_64(native: &NativeProgram, retry: bool) -> (Result<HostShader, ShaderError>, Vec<u8>) {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+    let io = io::raise(&p, native).expect("io");
+    let container = crate::dxbc::build(&[]);
+    let c = crate::dxbc::Container::parse(&container).unwrap();
+    let form = ir::without_skips(&p, false).expect("the skip is left out");
+    let form_st = structure::structure(&form).expect("structure");
+    let form_res = resource::track(&form, &native.layout, native.stage, Some(&form_st)).expect("resources");
+    let form_io = io::raise(&form, native).expect("io");
+    let was = lower::TEST_HOST_WAVE.replace(Some(64));
+    let before = super::TEST_WAVE64_RETRY.replace(Some(retry));
+    let emitted = super::emit(&c, native, &p, &st, &io, &res);
+    let without = super::emit_program(&c, native, &form, &form_st, &form_io, &form_res);
+    super::TEST_WAVE64_RETRY.set(before);
+    lower::TEST_HOST_WAVE.set(was);
+    (emitted, without.expect("the form without the skip").0.dxil)
+}
+
+/// Issue #181 (after Mhyster/vodka-linux-amd 9159b25b): on a host whose waves are the
+/// console's 64 lanes, a wave64 compute program refused for code that needs every lane
+/// where it stands is translated without its skips. Here a row permutation that fetches
+/// from inactive lanes, behind `s_cbranch_execz`: a lane that took the skip on its own
+/// cannot be read from, so the program is refused; without the skip every lane walks the
+/// permutation with its EXEC bit, as on the console, which skips only when no lane is left.
+/// `VICTORY_WAVE64_RETRY=0`: refused as before. On the card: each lane whose EXEC bit is set
+/// gets the lane the selectors name, whether that lane's bit is set or not (RDNA2 ISA
+/// 12.12, FI), the others keep what they had.
+#[test]
+fn a_permlane_fetch_behind_a_skip_is_translated_without_the_skip_on_64_lane_waves() {
+    for cross in [false, true] {
+        let native = behind_a_skip(cross);
+        let (off, _) = emitted_on_64(&native, false);
+        assert!(
+            matches!(&off, Err(ShaderError::Unsupported { what, .. }) if *what == lower::FETCH_OUTSIDE),
+            "cross={cross}: {:?}",
+            off.map(|_| ())
+        );
+        let (on, without) = emitted_on_64(&native, true);
+        let shader = on.unwrap_or_else(|e| panic!("cross={cross}: {e}"));
+        assert_eq!(shader.dxil, without, "cross={cross}: the form without the skip");
+        match validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            Ok(mut v) => {
+                let mut copy = shader.dxil.clone();
+                v.validate(&mut copy).expect("DXIL validation");
+            }
+            Err(e) => eprintln!("DXIL validator unavailable: {e}"),
+        }
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; the card check is skipped");
+        return;
+    };
+    let mut options = windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: options is the correctly sized output for this feature query.
+    unsafe {
+        host.device
+            .CheckFeatureSupport(
+                windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+            .expect("wave capabilities");
+    }
+    if !(options.WaveLaneCountMin..=options.WaveLaneCountMax).contains(&64) {
+        eprintln!(
+            "the hardware device has no 64-lane waves ({}..{}); the card check is skipped",
+            options.WaveLaneCountMin, options.WaveLaneCountMax
+        );
+        return;
+    }
+    for cross in [false, true] {
+        let (on, _) = emitted_on_64(&behind_a_skip(cross), true);
+        let shader = on.expect("translated");
+        let (root, pso) = host.compute_pipeline(&shader).expect("permlane pipeline");
+        let selectors = [0xF10E_2D3Cu32, 0x4B5A_6978];
+        // (0: no lane is left, the console skips; the others: some lanes walk it)
+        for mask in [u32::MAX, 0x5555_5555, 0xFFFF_0000, 1, 0] {
+            let constants = [selectors[0], selectors[1], mask, mask];
+            let mut ud = vec![0; shader.user_data_dwords() as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = if u.root == RootType::Constants { constants[u.dword as usize] } else { 0 };
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &[View::RawUav(THREADS)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .expect("dispatch permlane");
+            for t in 0..THREADS {
+                let packed = u64::from(selectors[0]) | u64::from(selectors[1]) << 32;
+                let pick = (packed >> (4 * (t % 16))) as u32 & 15;
+                let src = ((t & !15) ^ if cross { 16 } else { 0 }) | pick;
+                let want = if mask >> (t % 32) & 1 == 0 { OLD } else { BASE + src };
+                assert_eq!(out[0][t as usize], want, "cross={cross} mask={mask:x} lane={t}");
+            }
+        }
+    }
+    eprintln!("ran on the hardware device: the permutation behind a skip, on 64-lane waves");
+}
+
 #[test]
 fn permlane_rows_and_inactive_sources() {
     let _one = super::valu_tests::ONE_AT_A_TIME
