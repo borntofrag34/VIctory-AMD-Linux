@@ -6030,3 +6030,65 @@ No fps lost; the differences are within the runs' spread.
 Not checked: a scene in town; the variants on
 the system RADV over more than one run; the pipeline count on the picture while variants are made at a first launch
 on the new version.
+
+### Four small robustness fixes from clancy-larp (issue #179, 2026-12-17)
+
+Read against ours from the watch's 2026-12-16 pass and ported by hand from ka1qux/clancy-larp (no common history;
+README Credits). Their later commits on the same files (to `main`) were read: none changes the parts taken. One commit
+per point.
+
+**1. A DirectStorage read that panics ends as `E_FAIL`** (no switch: robustness only; from `424ce1bc`). Symptom
+(READ IN CODE, not seen here): `work` (`crates/victory-hle/src/modules/dstorage.rs`) called `execute` with no
+`catch_unwind`, so a panic inside a request ended its worker thread before `Lanes::finish`; the request stayed
+`running` for good, its status entry and every later one of its queue were never written, the title waited on them
+forever, and `close_lane` waited too. Now `execute_caught` runs it under `catch_unwind`: the request ends with
+`E_FAIL` (0x80004005), its lane finishes, the worker takes the next one. The first panic is logged at ERROR with its
+message (`dstorage: a request panicked`), later ones at each power of two (`panicked = n`). Only the panic part of
+`424ce1bc` is taken: its retries of reads short of resources are left out, our `read_into` already tries failed
+reads again. Test `dstorage::tests::a_request_that_panics_fails_and_the_workers_go_on`: 2 x workers + 1 requests that
+panic (a test-only tag), then a read, each batch behind a status entry: the first entry ends `E_FAIL`, the second
+`S_OK` with the right bytes. Without the fix the test fails (the status never completes).
+
+**2. Crash reports written in one piece** (no switch: robustness only; from `98dbb10a`, clancy-larp #987). Symptom
+(READ IN CODE, not seen here): `append_to_log` (`crates/victory-loader/src/crash.rs`) wrote each report with
+`write!` on the file, which writes the format's pieces one by one; two threads failing at once (a panic and an
+unhandled exception, or two panics) could interleave their pieces in the crash log. Now the report is formatted into
+one `String` and written with a single `write_all` on a file opened for appending (`append_report`). That alone was
+not enough under Wine: the test below still found two reports mixed (MEASURED, one test run) with one write each, two
+handles appending at once; so this process's reports are also written one at a time, under a lock (an adaptation of
+ours, not in clancy-larp). Test
+`crash::tests::reports_written_at_once_stay_whole`: two threads append 300 reports of 2,000 bytes each at once; every
+header is followed by its own whole text, 600 reports in all.
+
+**3. A depth clear of no plane is left out and counted** (no switch: see the count below; from `d82cc405`, its one
+part we lacked). `clear_dsv` (`crates/victory-gpu/src/list.rs`) passed `flags & 3` to the host's
+`ClearDepthStencilView` even when it was 0, a clear of neither depth nor stencil that D3D12 calls invalid; it also
+moved the texture to the depth-write state and made a view for it. Now, after `kind!` and before any state change, a
+clear with `flags & 3 == 0` returns and adds to `EMPTY_DEPTH_CLEARS`, printed on the periodic counters line ("depth
+clears of no plane left out: N"). The rest of `d82cc405` was already ours (self-copies, query and indirect bounds).
+Test `list::tests::an_empty_depth_clear_is_counted_and_left_out`: flags 0 and 4 are counted, 1, 2 and 3 are not
+(with no list they stop there, so no device is needed).
+
+**4. A sampler's border colour clamped to 0..1** (from `d6e5fa8b`, its one part we lacked: address modes, finite
+level bounds, the clamped bias and comparison only for comparison samplers were already ours). `Fields::host`
+(`crates/victory-gpu/src/sampler.rs`) passed the console description's border colour (words 17-20) as it came; the
+host takes components from 0 to 1. Now `border_color` clamps each to 0..1, a NaN giving 0, and says the first border
+it changes once at INFO (`samplers: a border colour outside 0..1 brought into it`). Test
+`sampler::tests::border_colours_are_clamped_to_what_the_host_takes`: (2, -1, NaN, 0.5) comes out (1, 0, 0, 0.5), a
+border within 0..1 as given.
+
+**Tests and the run.** Each new test was run under Wine in the tests' own prefix with its fix undone (red, as written
+under each point) and with it (green). The three crates' full library tests (READ, `agents/fx179/f-*.out`):
+victory-loader 132 passed; victory-hle 336 passed, 1 failed; victory-gpu 586 passed, 4 failed; victory-gpu with
+`diagnostics` 655 passed, 5 failed. Those six failing tests (`xgamesave` `a_kept_blob_past_the_link_limit_is_copied`,
+`views_are_made_beside_the_heap_and_copied_in`, `real_waits_are_recorded_with_who_ended_them` and three `watch` tests)
+fail the same way on the base `b546db3ffc`. The translator's Windows-only modules and `tests/replay*.rs` were not
+run. Clippy `-D warnings` for the Windows target, with and without `--all-features`: clean. xtask's tests pass.
+
+One boat-save round through `wc/turns.sh` (diag build of this branch, ray tracing on, filmed, 165 s; MEASURED, runs
+fx1791-off and fx1791-on, the same build twice since none of the four has a switch): no amdgpu line; no WARN or ERROR
+message that the base runs wn1-nores and tx3-base lack; **0 depth clears of no plane** on every counters line of both
+runs (so point 3 has no switch, and its count stays); no border colour clamped (the line is said once and never came,
+so point 4 has no switch either); no request panicked. The pool varied 35.6 to 41.5 fps between the two runs of one
+build, the first one colder: the run says nothing about fps. Not checked: a scene in town, a new game's first loading,
+a real panic in a DirectStorage request (only the unit test makes one), a crash report written in the game.

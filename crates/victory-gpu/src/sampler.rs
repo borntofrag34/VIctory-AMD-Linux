@@ -83,11 +83,31 @@ impl Fields {
             } else {
                 D3D12_COMPARISON_FUNC_NEVER
             },
-            BorderColor: self.border,
+            BorderColor: border_color(self.border),
             MinLOD: min_lod,
             MaxLOD: max_lod,
         }
     }
+}
+
+/// The host takes border colour components from 0 to 1: each is clamped
+/// there, a NaN giving 0 (ka1qux/clancy-larp `d6e5fa8b`). The first border
+/// that changes is said once, with the title's values.
+fn border_color(border: [f32; 4]) -> [f32; 4] {
+    let clamped = border.map(|c| {
+        if c.is_nan() {
+            0.0
+        } else {
+            c.clamp(D3D12_MIN_BORDER_COLOR_COMPONENT, D3D12_MAX_BORDER_COLOR_COMPONENT)
+        }
+    });
+    if clamped.map(f32::to_bits) != border.map(f32::to_bits) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(?border, ?clamped, "samplers: a border colour outside 0..1 brought into it (said once)");
+        });
+    }
+    clamped
 }
 
 /// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.
@@ -231,6 +251,18 @@ mod tests {
         assert_eq!(console(&w, true).ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
         w[16] = 1;
         assert_eq!(console(&w, true).Filter.0, 0x5);
+    }
+
+    /// Border colour components come out within 0..1, a NaN as 0.
+    #[test]
+    fn border_colours_are_clamped_to_what_the_host_takes() {
+        let mut w = [0u32; 27];
+        for (i, c) in [2.0f32, -1.0, f32::NAN, 0.5].into_iter().enumerate() {
+            w[17 + i] = c.to_bits();
+        }
+        assert_eq!(console(&w, true).BorderColor, [1.0, 0.0, 0.0, 0.5]);
+        w[17..21].copy_from_slice(&[0.25f32, 1.0, 0.0, 0.75].map(f32::to_bits));
+        assert_eq!(console(&w, true).BorderColor, [0.25, 1.0, 0.0, 0.75], "within 0..1: as given");
     }
 
     /// Anisotropic samplers keep their mip filter: point mips where the

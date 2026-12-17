@@ -12548,7 +12548,7 @@ impl Meter {
                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
                      {picked_waiting} waiting, {picked_away} passed over unmapped, {picked_changed} found changed \
-                     after their upload and uploaded again ({picked_same} looked at again and found the same); depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                     after their upload and uploaded again ({picked_same} looked at again and found the same); depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; depth clears of no plane left out: {empty_clears}; buffer views left null as the host would refuse them: {refused}",
                     picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                     picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                     picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
@@ -12559,6 +12559,7 @@ impl Meter {
                     du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                     du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                     du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
+                    empty_clears = crate::list::EMPTY_DEPTH_CLEARS.load(Ordering::Relaxed),
                     refused = format!(
                         "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass, {} drawn at once before a use (VICTORY_PLANE_NOW); buffer views given a margin past their last element: {} ({} with no room for one, VICTORY_TYPED_VIEW_MARGIN)",
                         crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
