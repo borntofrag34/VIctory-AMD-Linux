@@ -32,7 +32,10 @@ pub use hooks::import;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use record::{Span, span};
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) use record::{called, card_wait, lasted, noted, on, polled, presented, sent, ticks, title_thread, told};
+pub(crate) use record::{called, card_wait, lasted, noted, on, ours, polled, presented, sent, ticks, title_thread, told};
+#[cfg(all(windows, feature = "diagnostics"))]
+#[allow(unused_imports)]
+pub(crate) use record::{Ours, ours_done};
 
 /// For tests: what this thread records while `f` runs, each event as its
 /// kind's name, its own name, its microseconds, and its two numbers.
@@ -72,3 +75,55 @@ impl Span {
 pub fn span(_name: &'static str) -> Span {
     Span
 }
+
+/// Our short calls that the title's threads make many times a frame, by
+/// kind: in a timeline each is timed and joined into runs (`ours`), so that a
+/// frame's chain names them where it went through the title's threads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
+pub(crate) enum OurKind {
+    /// A list call written down for our threads to translate (`VICTORY_THIN`).
+    Written,
+    /// A view made by the title's `Create*View` calls (descriptor records and
+    /// their mirroring).
+    Views,
+    /// The title's `CopyDescriptors*` calls.
+    Copies,
+    /// Our look at what the title's `memcpy`/`memmove` copied into its view
+    /// heap (`VICTORY_PORT_DESCRIPTORS`), the copy itself left out.
+    HeapCopies,
+}
+
+#[allow(dead_code)]
+impl OurKind {
+    pub(crate) const COUNT: usize = 4;
+    pub(crate) const ALL: [OurKind; Self::COUNT] = [OurKind::Written, OurKind::Views, OurKind::Copies, OurKind::HeapCopies];
+
+    /// The cause a run of them is in a chain, and one long call's span.
+    pub(crate) fn names(self) -> (&'static str, &'static str) {
+        match self {
+            OurKind::Written => ("ours: list calls written down", "ours: a long list call written down"),
+            OurKind::Views => ("ours: views made", "ours: a long view made"),
+            OurKind::Copies => ("ours: descriptor copies", "ours: a long descriptor copy"),
+            OurKind::HeapCopies => ("ours: the title's copies into its view heap looked at", "ours: a long look at a copy into the view heap"),
+        }
+    }
+}
+
+/// One of our short calls made many times a frame (see the diagnostics
+/// build's `record::Ours`): nothing here.
+#[cfg(not(all(windows, feature = "diagnostics")))]
+pub(crate) struct Ours;
+
+/// See [`Ours`].
+#[cfg(not(all(windows, feature = "diagnostics")))]
+#[inline(always)]
+pub(crate) fn ours(_kind: OurKind) -> Ours {
+    Ours
+}
+
+/// See [`Ours`].
+#[cfg(not(all(windows, feature = "diagnostics")))]
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn ours_done() {}

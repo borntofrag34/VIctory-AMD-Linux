@@ -37,6 +37,9 @@ pub(super) enum Kind {
     /// Two numbers of ours under a name, `a` and `b`, at a moment
     /// ([`noted`]).
     Note,
+    /// A run of our short calls of one kind on a thread ([`ours`]): `a`
+    /// calls, `b` ticks inside them.
+    Ours,
 }
 
 /// The `b` of a wait for the card's copy queue.
@@ -272,6 +275,147 @@ pub(crate) fn called(took: std::time::Duration) {
     });
     if micros(inside) >= DEEP {
         put(Kind::Span, "a long list call", (t0, t1), 0, 0, stack());
+    }
+}
+
+/// A run of our short calls on a thread, timed by `crate::clock` (no system
+/// call under Wine: these calls are made thousands of times a frame): from,
+/// to, and by kind ([`super::OurKind`]) calls and nanoseconds inside them.
+#[derive(Clone, Copy)]
+struct OurRun {
+    from: crate::clock::Instant,
+    to: crate::clock::Instant,
+    calls: [u64; super::OurKind::COUNT],
+    inside: [u64; super::OurKind::COUNT],
+}
+
+thread_local! {
+    /// The run of [`Ours`] calls under way on this thread.
+    static OUR_RUN: Cell<Option<OurRun>> = const { Cell::new(None) };
+    /// How deep in such calls this thread is now.
+    static OUR_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Our short calls closer than this (microseconds) are one run ([`Ours`]):
+/// wider than list calls' [`RUN_GAP`], as the title's threads make tens of
+/// thousands a frame and the events are few; what lies between them stays
+/// the caller's in a chain all the same (a run says how much was inside).
+const OUR_GAP: u64 = 100;
+
+/// When the recording under way began ([`ticks`]): runs of [`Ours`] calls
+/// from before it are not put down.
+static BEGAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One of our calls of a kind the title's threads make many times a frame (a
+/// view made, our look at the title's copy into its view heap, a list call
+/// written down): from [`ours`] until dropped. Calls closer than
+/// [`OUR_GAP`] on a thread are one run, as list calls are, put down as one
+/// event per kind in it ([`Kind::Ours`], all with the run's times: `a` calls
+/// of the kind, `b` ticks inside them). A call of [`DEEP`] or more is a span
+/// of its own (the kind's long name) and ends the run; so does a wait of the
+/// thread's. Only the outermost of nested calls counts. With no timeline
+/// recording: a load of a flag.
+pub(crate) struct Ours {
+    kind: super::OurKind,
+    /// When it began (`None`: nested).
+    began: Option<crate::clock::Instant>,
+    /// It counts in this thread's depth (a recording was on at its start).
+    counted: bool,
+}
+
+/// See [`Ours`].
+#[inline(always)]
+pub(crate) fn ours(kind: super::OurKind) -> Ours {
+    if !on() {
+        return Ours { kind, began: None, counted: false };
+    }
+    let outer = OUR_DEPTH.with(|d| d.replace(d.get() + 1)) == 0;
+    Ours {
+        kind,
+        began: outer.then(crate::clock::Instant::now),
+        counted: true,
+    }
+}
+
+/// Puts `run` down, its times turned into [`ticks`]: an event for each kind
+/// it holds.
+fn put_run(run: OurRun) {
+    let (now, at) = (ticks(), crate::clock::Instant::now());
+    let back = |i: crate::clock::Instant| {
+        now.saturating_sub((at.duration_since(i).as_nanos() as u64).saturating_mul(frequency()) / 1_000_000_000)
+    };
+    let (from, to) = (back(run.from), back(run.to));
+    if from < BEGAN.load(Ordering::Relaxed) {
+        return;
+    }
+    let to = to.max(from);
+    for kind in super::OurKind::ALL {
+        let k = kind as usize;
+        if run.calls[k] > 0 {
+            let inside = run.inside[k].saturating_mul(frequency()) / 1_000_000_000;
+            put(Kind::Ours, kind.names().0, (from, to), run.calls[k], inside.min(to - from), 0);
+        }
+    }
+}
+
+impl Drop for Ours {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if !self.counted {
+            return;
+        }
+        OUR_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        let Some(began) = self.began else { return };
+        if !on() {
+            return;
+        }
+        let end = crate::clock::Instant::now();
+        let inside = end.duration_since(began).as_nanos() as u64;
+        let k = self.kind as usize;
+        let long = inside >= DEEP * 1000;
+        let joined = OUR_RUN.with(|r| match r.get() {
+            Some(mut run) if !long && began.duration_since(run.to).as_micros() < u128::from(OUR_GAP) => {
+                run.to = end;
+                run.calls[k] += 1;
+                run.inside[k] += inside;
+                r.set(Some(run));
+                true
+            }
+            before => {
+                if let Some(run) = before {
+                    put_run(run);
+                }
+                r.set(None);
+                false
+            }
+        });
+        if joined {
+            return;
+        }
+        if long {
+            // A long one: a span of its own, as a long list call is.
+            let t1 = ticks();
+            let t0 = t1.saturating_sub(inside.saturating_mul(frequency()) / 1_000_000_000);
+            put(Kind::Span, self.kind.names().1, (t0, t1), 0, 0, stack());
+            return;
+        }
+        let mut run = OurRun { from: began, to: end, calls: [0; super::OurKind::COUNT], inside: [0; super::OurKind::COUNT] };
+        run.calls[k] = 1;
+        run.inside[k] = inside;
+        OUR_RUN.with(|r| r.set(Some(run)));
+    }
+}
+
+/// The run of [`Ours`] calls this thread has under way is put down now: the
+/// thread is about to wait (a run is put down at the thread's next call of
+/// ours after a gap, else).
+pub(crate) fn ours_done() {
+    if !on() {
+        return;
+    }
+    // (`try_with`: a wait may come while the thread's locals go.)
+    if let Ok(Some(run)) = OUR_RUN.try_with(Cell::take) {
+        put_run(run);
     }
 }
 
@@ -623,6 +767,7 @@ pub(super) fn make_room() {
 
 /// Recording starts.
 pub(super) fn begin() {
+    BEGAN.store(ticks(), Ordering::Relaxed);
     ON.store(true, Ordering::SeqCst);
 }
 
@@ -697,6 +842,58 @@ pub(super) fn stood_at(object: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::parse;
+
+    /// Spins for `us` microseconds.
+    fn spin(us: u64) {
+        let t = crate::clock::Instant::now();
+        while t.elapsed().as_micros() < u128::from(us) {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Our short calls close together are one run, an event for each kind in
+    /// it with the run's times; a nested call counts nothing of its own; a
+    /// long call is a span of its own and no part of a run; a wait ends a run.
+    #[test]
+    fn our_short_calls_are_runs_and_a_long_one_a_span() {
+        use super::super::{OurKind, recorded_in_test};
+        let found = recorded_in_test(|| {
+            for _ in 0..3 {
+                let _view = super::ours(OurKind::Views);
+                spin(2);
+            }
+            {
+                let _copy = super::ours(OurKind::Copies);
+                let _nested = super::ours(OurKind::Views);
+                spin(2);
+            }
+            // (As a wait does.)
+            super::ours_done();
+            {
+                let _long = super::ours(OurKind::Views);
+                spin(super::DEEP + 30);
+            }
+            let _after = super::ours(OurKind::Written);
+            drop(_after);
+            super::ours_done();
+        });
+        let ours: Vec<_> = found.iter().filter(|e| e.0 == "Ours").collect();
+        assert_eq!(ours.len(), 3, "{found:?}");
+        let views = ours.iter().find(|e| e.1 == OurKind::Views.names().0).expect("the views' event");
+        let copies = ours.iter().find(|e| e.1 == OurKind::Copies.names().0).expect("the copies' event");
+        assert_eq!((views.3, copies.3), (3, 1), "{found:?}");
+        // One run: the same times for both, and inside it no more than it.
+        assert_eq!(views.2, copies.2);
+        let ticks_in = |us: u64| us * super::frequency() / 1_000_000;
+        assert!(views.4 + copies.4 <= ticks_in(views.2 + 1), "{found:?}");
+        assert!(views.4 >= ticks_in(6) && copies.4 >= ticks_in(2), "{found:?}");
+        // The long one: a span, in no run.
+        let long: Vec<_> = found.iter().filter(|e| e.0 == "Span" && e.1 == OurKind::Views.names().1).collect();
+        assert_eq!(long.len(), 1, "{found:?}");
+        assert!(long[0].2 >= super::DEEP + 30, "{found:?}");
+        // The call after it is a run of its own.
+        assert!(ours.iter().any(|e| e.1 == OurKind::Written.names().0 && e.3 == 1), "{found:?}");
+    }
 
     #[test]
     fn a_timeline_is_asked_for_by_seconds_frames_and_a_file() {

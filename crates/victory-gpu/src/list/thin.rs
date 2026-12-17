@@ -186,6 +186,7 @@ impl Front {
         let Some(recording) = self.recording.clone() else { return };
         self.hand_over();
         let began = crate::clock::Instant::now();
+        recording.help();
         recording.caught_up();
         let waited = began.elapsed().as_micros() as u64;
         self.here = true;
@@ -214,6 +215,7 @@ impl Front {
         let Some(recording) = self.recording.clone() else { return };
         self.hand_over();
         let began = crate::clock::Instant::now();
+        recording.help();
         let live: Vec<Arc<Recording>> = held(&LIVE).iter().filter_map(std::sync::Weak::upgrade).collect();
         for other in live.iter().filter(|r| !Arc::ptr_eq(r, &recording)) {
             other.caught_up();
@@ -255,6 +257,10 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        // Diagnostics: a list call written down, timed in a timeline (the
+        // title's threads make tens of thousands a frame, under no span); one
+        // translated at the call is timed as list calls are.
+        let _written = (!self.here).then(|| crate::timeline::ours(crate::timeline::OurKind::Written));
         #[cfg(feature = "diagnostics")]
         self.phase_word();
         self.words.push(op | (args.len() as u64) << 16);
@@ -271,6 +277,8 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        // Diagnostics: as in `put`.
+        let _written = (!self.here).then(|| crate::timeline::ours(crate::timeline::OurKind::Written));
         #[cfg(feature = "diagnostics")]
         self.phase_word();
         let at = self.words.len();
@@ -354,6 +362,33 @@ static SKIN_SPANS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static PARKS: AtomicU64 = AtomicU64::new(0);
+/// Since the last line of the log: the recordings a title's thread took out
+/// of [`READY`] and translated itself ([`Recording::help`]), and the
+/// microseconds that took.
+static HELPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether a title's thread that is about to wait for its own list's calls
+/// to be translated translates them itself when no thread of ours has taken
+/// them yet ([`Recording::help`]; `VICTORY_WAITER_TRANSLATES=1`; off by
+/// default).
+///
+/// Why it was tried: at the pool's shot cuts the threads of ours are all
+/// busy, and the upscaler's list (one piece of under [`CHUNK`] words, handed
+/// over at the FidelityFX call) waited in [`READY`] behind other lists'
+/// pieces before anyone translated it, while the title's thread stood
+/// waiting for it in [`for_external`]: 3.5 ms a frame on a slow frame after
+/// a cut, 1.6 on the others, and as long again for the binds that wait for
+/// their list ([`Front::bind`], [`Front::bound`]) (timelines dq1-tlb/tlc,
+/// #148).
+///
+/// Why it is off: those waits go (none of the upscaler's in timeline
+/// dq2-tlc), and the frame waits as long at its present instead, for the
+/// line of submissions, which waits for the same backlog of the threads of
+/// ours; the slow frames after a cut grew in number in three pairs of runs
+/// out of three and their p90 low fell (series dqs1-dqs3, #148).
+fn waiter_translates() -> bool {
+    crate::titlewrite::asked_for!("VICTORY_WAITER_TRANSLATES")
+}
 
 fn descriptor_gate() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -509,8 +544,49 @@ impl Recording {
         }
     }
 
+    /// Before a title's thread waits for what was handed over of this
+    /// recording to be translated ([`for_external`], [`Front::bind`],
+    /// [`Front::bound`]): if it is in [`READY`], no thread of ours has taken
+    /// it yet, and this thread takes it out and translates it here, as a
+    /// thread of ours would ([`Self::run`]). One that a thread of ours runs
+    /// is left to it (`VICTORY_WAITER_TRANSLATES=1`, [`waiter_translates`];
+    /// off by default).
+    fn help(self: &Arc<Self>) {
+        self.help_if(waiter_translates());
+    }
+
+    /// [`Self::help`] with the switch `on`: whether it was translated here.
+    fn help_if(self: &Arc<Self>, on: bool) -> bool {
+        if !on {
+            return false;
+        }
+        let Some(recording) = self.taken_from_ready() else { return false };
+        // Diagnostics: named so in a timeline's chains.
+        let _span = crate::timeline::span(
+            "ours: a title's thread translates its own list's calls before it would wait for them (VICTORY_WAITER_TRANSLATES)",
+        );
+        let began = crate::clock::Instant::now();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+            crate::host::fail(format_args!("a title's thread that translated its own list's calls panicked"));
+        }
+        HELPED[0].fetch_add(1, Relaxed);
+        HELPED[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        true
+    }
+
+    /// This recording, taken out of [`READY`] if it is there: then nobody
+    /// translates it (a thread of ours takes it out before it runs it, and a
+    /// recording is in [`READY`] once at most, [`Front::hand_over`]).
+    fn taken_from_ready(self: &Arc<Self>) -> Option<Arc<Recording>> {
+        let mut work = held(&READY);
+        let at = work.ready.iter().position(|r| Arc::ptr_eq(r, self))?;
+        work.ready.remove(at)
+    }
+
     /// Waits until all that was handed over of it by now is translated.
     fn caught_up(&self) {
+        // Diagnostics: a wait in it is named so in a timeline's chains.
+        let _span = crate::timeline::span("ours: a list's calls handed over are translated first (a skinning or bake pipeline bound)");
         // (Parked by `VICTORY_THIN_GATE`, it would wait for room the title's
         // submissions make, and the title waits here.)
         self.prefer();
@@ -684,6 +760,11 @@ fn start() {
         }
     }
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    if waiter_translates() {
+        tracing::info!("a title's thread that waits for its own list's calls to be translated translates them itself when no thread of ours has taken them yet (VICTORY_WAITER_TRANSLATES=1; unset or 0: it waits)");
+    } else {
+        tracing::info!("a title's thread that waits for its own list's calls to be translated waits for a thread of ours (VICTORY_WAITER_TRANSLATES unset or 0; 1: it translates them itself)");
+    }
     if descriptor_gate() {
         tracing::info!("thin list translation reserves descriptor space for work the queue needs (VICTORY_THIN_GATE=1)");
     }
@@ -723,6 +804,14 @@ pub(crate) fn line(frames: f64) {
         s[5] / 1000.0,
         u8::from(crate::draw::thin_bake())
     );
+    if waiter_translates() {
+        let (n, us) = (HELPED[0].swap(0, Relaxed), HELPED[1].swap(0, Relaxed));
+        tracing::info!(
+            "recordings a title's thread translated itself before it would wait for them, per frame: {:.2} in {:.2} ms (VICTORY_WAITER_TRANSLATES=1)",
+            n as f64 / frames,
+            us as f64 / 1000.0 / frames
+        );
+    }
     if descriptor_gate() {
         let parks = PARKS.swap(0, Relaxed);
         tracing::info!(parks, "thin recordings deferred since the last frame-rate report");
@@ -742,6 +831,11 @@ fn front<'a>(this: This) -> &'a mut Front {
 /// The caller is the sole writer of this list until its API call returns.
 /// Only preceding chunks of this recording have to finish translation.
 pub(crate) fn for_external(this: This) -> Option<This> {
+    for_external_with(this, waiter_translates())
+}
+
+/// [`for_external`] with `VICTORY_WAITER_TRANSLATES` `helps` ([`Recording::help_if`]).
+fn for_external_with(this: This, helps: bool) -> Option<This> {
     if this.is_null() {
         return None;
     }
@@ -754,8 +848,15 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     }
     front.hand_over();
     let recording = front.recording.as_ref()?;
+    recording.help_if(helps);
     let mut inner = held(&recording.inner);
     if inner.scheduled {
+        // Diagnostics: the wait is named so in a timeline's chains, and how
+        // much of the list was still to translate when it began (pieces
+        // handed over and not translated, and those translated).
+        let _span = crate::timeline::span("ours: the FSR pass waits for the list's earlier calls to be translated");
+        #[cfg(feature = "diagnostics")]
+        crate::timeline::noted("ours: the FSR pass waited for pieces (left, translated)", inner.handed - inner.translated, inner.translated);
         recording.waiting_for_back.store(true, Release);
         if descriptor_gate() {
             WORK.notify_all();
@@ -1336,6 +1437,9 @@ const MINE: [(usize, *const ()); 50] = [
 mod tests {
     use super::*;
 
+    /// The tests that use [`READY`], one at a time.
+    static QUEUE_TESTS: Mutex<()> = Mutex::new(());
+
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
     #[test]
@@ -1437,6 +1541,128 @@ mod tests {
             assert!(work.take(true).is_none());
         }
         assert!(Arc::ptr_eq(&work.take(false).unwrap(), &older));
+    }
+
+    /// A recording the threads of ours have not taken yet: handed over as a
+    /// title's thread hands it over ([`Front::hand_over`]), and so put in
+    /// [`READY`] (the threads of ours are not started in tests).
+    fn handed_over(words: &[u64]) -> (Front, Arc<Recording>) {
+        let mut f = Front::default();
+        let recording = Arc::new(Recording::new(0));
+        f.recording = Some(recording.clone());
+        f.words.extend_from_slice(words);
+        f.hand_over();
+        (f, recording)
+    }
+
+    /// The waiter takes its own recording out of the queue, and only its own:
+    /// the others' stay where they were, in their order. One that is not in
+    /// the queue (a thread of ours has it) is left alone; so is everything
+    /// with the switch off.
+    #[test]
+    fn a_waiter_takes_only_its_own_recording_out_of_the_queue() {
+        let _serial = held(&QUEUE_TESTS);
+        held(&READY).ready.clear();
+        let (_a, before) = handed_over(&[1]);
+        let (_b, mine) = handed_over(&[2]);
+        let (_c, after) = handed_over(&[3]);
+        assert!(held(&mine.inner).scheduled);
+        // Off: nothing moves, and it says it did nothing.
+        assert!(!mine.help_if(false));
+        assert_eq!(held(&READY).ready.len(), 3);
+        let taken = mine.taken_from_ready().expect("it was in the queue");
+        assert!(Arc::ptr_eq(&taken, &mine));
+        {
+            let work = held(&READY);
+            assert_eq!(work.ready.len(), 2);
+            assert!(Arc::ptr_eq(&work.ready[0], &before));
+            assert!(Arc::ptr_eq(&work.ready[1], &after));
+        }
+        // Taken by a thread of ours (out of the queue, still scheduled):
+        // not taken again.
+        assert!(mine.taken_from_ready().is_none());
+        assert!(!mine.help_if(true));
+        assert!(held(&mine.inner).scheduled);
+        held(&READY).ready.clear();
+    }
+
+    /// What the waiter translates itself ends as a thread of ours would
+    /// leave it: every piece translated, in order, not scheduled any more,
+    /// so that the wait behind it ([`for_external`], [`Recording::caught_up`])
+    /// returns at once. A second piece handed over after that is scheduled
+    /// again and taken again: the first help left no state behind that
+    /// would keep the next one in the queue or out of it.
+    #[test]
+    fn a_waiter_translates_its_own_pieces_and_a_later_piece_is_scheduled_again() {
+        let _serial = held(&QUEUE_TESTS);
+        held(&READY).ready.clear();
+        // (A list that would be closed only: its pieces are words no
+        // translation knows, as `translate` leaves them, on a list of ours.)
+        let (mut f, mine) = handed_over(&[u64::from(u16::MAX)]);
+        // (Its list of ours, with no host list: nothing goes to a device.)
+        let back = Box::into_raw(super::super::boxed(0, std::ptr::null(), true, None));
+        held(&mine.inner).back = back as usize;
+        f.words.push(u64::from(u16::MAX));
+        f.hand_over();
+        assert_eq!(held(&mine.inner).handed, 2);
+        assert_eq!(held(&READY).ready.len(), 1, "a scheduled recording is in the queue once");
+        assert!(mine.help_if(true));
+        {
+            let inner = held(&mine.inner);
+            assert_eq!((inner.translated, inner.scheduled), (2, false));
+            assert!(inner.chunks.is_empty());
+            assert_eq!(inner.back, back as usize);
+        }
+        assert!(held(&READY).ready.is_empty());
+        // The second event: more of the same list, after the first help.
+        f.words.push(u64::from(u16::MAX));
+        f.hand_over();
+        assert!(held(&mine.inner).scheduled);
+        assert_eq!(held(&READY).ready.len(), 1);
+        assert!(mine.help_if(true));
+        let inner = held(&mine.inner);
+        assert_eq!((inner.handed, inner.translated, inner.scheduled), (3, 3, false));
+        drop(inner);
+        assert!(held(&READY).ready.is_empty());
+    }
+
+    /// The FidelityFX pass's way in ([`for_external`]): with the switch on
+    /// the title's thread does not wait for a thread of ours when none has
+    /// taken its list (none runs in tests: without the switch it would wait
+    /// for good). It gets the list of ours, and the list's next piece goes
+    /// to the queue as before. Bounded: a call that does not return within
+    /// 10 s fails the test. The switch is off unless asked for.
+    #[test]
+    fn the_upscaler_pass_does_not_wait_for_a_thread_of_ours_that_has_not_taken_its_list() {
+        let _serial = held(&QUEUE_TESTS);
+        held(&READY).ready.clear();
+        assert!(!waiter_translates(), "off unless VICTORY_WAITER_TRANSLATES=1");
+        let title: &'static mut List = Box::leak(super::super::boxed(0, std::ptr::null(), true, None));
+        let back = Box::into_raw(super::super::boxed(0, std::ptr::null(), true, None)) as usize;
+        let recording = Arc::new(Recording::new(0));
+        held(&recording.inner).back = back;
+        title.thin.recording = Some(recording.clone());
+        title.thin.words.push(u64::from(u16::MAX));
+        let this = std::ptr::from_mut(&mut *title) as usize;
+        let (said, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let got = for_external_with(this as This, true).map(|l| l as usize);
+            let _ = said.send(got);
+        });
+        let got = heard.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(got, Ok(Some(back)), "for_external returned the list of ours, without a thread of ours");
+        {
+            let inner = held(&recording.inner);
+            assert_eq!((inner.handed, inner.translated, inner.scheduled), (1, 1, false));
+        }
+        assert!(held(&READY).ready.is_empty());
+        // The second event: the title records on after the pass, and its
+        // next piece is handed over to the threads of ours as before.
+        title.thin.words.push(u64::from(u16::MAX));
+        title.thin.hand_over();
+        assert!(held(&recording.inner).scheduled);
+        assert_eq!(held(&READY).ready.len(), 1);
+        held(&READY).ready.clear();
     }
 
     #[test]

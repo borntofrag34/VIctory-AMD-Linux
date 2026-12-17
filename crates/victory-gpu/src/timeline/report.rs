@@ -225,6 +225,18 @@ pub(super) struct Part {
     pub(super) cause: String,
 }
 
+/// A wait a chain went through to the thread (or the card) that ended it:
+/// the place in the chain's parts from which on it was reached through this
+/// wait, the waiting thread, the innermost span of ours it was in, and the
+/// wait's event.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Hop {
+    pub(super) at: usize,
+    pub(super) thread: u32,
+    pub(super) span: Option<&'static str>,
+    pub(super) event: usize,
+}
+
 /// A wait that ended, as the chains see it.
 #[derive(Clone, Copy, Debug)]
 struct Wait {
@@ -298,7 +310,7 @@ impl Trace {
         };
         for (i, e) in events.iter().enumerate() {
             match e.kind {
-                Kind::Span | Kind::Calls | Kind::Kernel => trace.spans.entry(e.thread).or_default().push(i),
+                Kind::Span | Kind::Calls | Kind::Kernel | Kind::Ours => trace.spans.entry(e.thread).or_default().push(i),
                 Kind::Wait => trace.waits.entry(e.thread).or_default().push(Wait {
                     t0: e.t0,
                     t1: e.t1,
@@ -369,6 +381,35 @@ impl Trace {
         for pair in edges.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             let inner = touching.iter().filter(|e| e.t0 <= a && e.t1 >= b).max_by_key(|e| (e.t0, std::cmp::Reverse(e.t1)));
+            if let Some(e) = inner.filter(|e| e.kind == Kind::Ours) {
+                // A run of our short calls: of its time, each kind's share
+                // inside them is that kind's, the rest the caller's (the
+                // title's code between our calls: outside our spans).
+                let run: Vec<&&Event> = touching.iter().filter(|o| o.kind == Kind::Ours && (o.t0, o.t1) == (e.t0, e.t1)).collect();
+                let whole = (e.t1 - e.t0).max(1);
+                let mut at = a;
+                for o in &run {
+                    let share = (b - a) * o.b.min(whole) / whole;
+                    if share > 0 {
+                        parts.push(Part { from: at, to: at + share, thread, cause: o.name.to_string() });
+                        at += share;
+                    }
+                }
+                if at < b {
+                    // The rest is what holds the run: a span of ours around
+                    // it, or the caller's own code.
+                    let around = touching
+                        .iter()
+                        .filter(|o| o.kind == Kind::Span && o.t0 <= a && o.t1 >= b)
+                        .max_by_key(|o| (o.t0, std::cmp::Reverse(o.t1)))
+                        .map_or(OUTSIDE.to_string(), |o| o.name.to_string());
+                    match parts.last_mut() {
+                        Some(last) if last.cause == around && last.to == at => last.to = b,
+                        _ => parts.push(Part { from: at, to: b, thread, cause: around }),
+                    }
+                }
+                continue;
+            }
             let cause = match inner {
                 Some(e) if e.kind == Kind::Calls => {
                     // Of a run of list calls, the part that was ours.
@@ -402,7 +443,27 @@ impl Trace {
     /// The chain that ended at `t` on `thread`, back to `until`: what that
     /// thread did since its last wait ended, then what the thread that ended
     /// the wait had done, or the card, and so on. Newest first, end to end.
-    pub(super) fn chain(&self, mut thread: u32, mut t: u64, until: u64) -> Vec<Part> {
+    pub(super) fn chain(&self, thread: u32, t: u64, until: u64) -> Vec<Part> {
+        self.chain_through(thread, t, until).0
+    }
+
+    /// The innermost span of ours on `thread` that holds `[t0, t1]`: what a
+    /// wait there was for.
+    fn span_around(&self, thread: u32, t0: u64, t1: u64) -> Option<&'static str> {
+        let spans = self.spans.get(&thread)?;
+        let end = spans.partition_point(|&i| self.events[i].t0 <= t0);
+        spans[..end]
+            .iter()
+            .map(|&i| &self.events[i])
+            .filter(|e| e.kind == Kind::Span && e.t1 >= t1)
+            .max_by_key(|e| e.t0)
+            .map(|e| e.name)
+    }
+
+    /// [`Self::chain`], and the waits it went through to the threads (or the
+    /// card) that ended them ([`Hop`]), in the order it crossed them.
+    pub(super) fn chain_through(&self, mut thread: u32, mut t: u64, until: u64) -> (Vec<Part>, Vec<Hop>) {
+        let mut hops = Vec::new();
         let mut out = Vec::new();
         for _ in 0..200_000 {
             if t <= until {
@@ -416,18 +477,31 @@ impl Trace {
             };
             self.doing(thread, w.t1, t, &mut out);
             let name = self.events[w.event].name;
+            // Where the chain goes on through this wait, from here on.
+            let hop = Hop {
+                at: out.len(),
+                thread,
+                span: self.span_around(thread, w.t0, w.t1),
+                event: w.event,
+            };
             if w.fence != 0 && w.fence != COPY_QUEUE {
+                let before = out.len();
                 match self.card(w.fence, w.t1, until, &mut out) {
                     Some((sender, at)) if at < t => {
+                        hops.push(Hop { at: before, ..hop });
                         (thread, t) = (sender, at);
                         continue;
                     }
                     Some(_) => {}
-                    None => break,
+                    None => {
+                        hops.push(Hop { at: before, ..hop });
+                        break;
+                    }
                 }
             }
             match self.waker(thread, &w) {
                 Some((other, at)) if at < t && w.fence == 0 => {
+                    hops.push(hop);
                     out.push(Part {
                         from: at.max(until),
                         to: w.t1,
@@ -452,8 +526,22 @@ impl Trace {
                 }
             }
         }
-        out.retain(|p| p.from < p.to);
-        out
+        // (Empty parts out, the hops' places kept.)
+        let mut kept = Vec::with_capacity(out.len());
+        let mut hop = 0;
+        for (i, p) in out.into_iter().enumerate() {
+            while hop < hops.len() && hops[hop].at == i {
+                hops[hop].at = kept.len();
+                hop += 1;
+            }
+            if p.from < p.to {
+                kept.push(p);
+            }
+        }
+        for h in &mut hops[hop..] {
+            h.at = kept.len();
+        }
+        (kept, hops)
     }
 
     /// The card's part of a chain: it reached `fence` by `t`. Back through
@@ -520,6 +608,25 @@ fn by_cause(parts: &[Part], label: &dyn Fn(u32) -> String) -> Vec<(String, u64)>
     sums
 }
 
+/// Of a chain's `parts`, the time reached through the waits it went through
+/// (`hops`, from [`Trace::chain_through`]): a part counts for the last wait
+/// crossed before it that a thread `counts` made (so the frame is shared out
+/// whole), named by `what`; parts before any are the chain's own. Largest
+/// first.
+fn under_waits(parts: &[Part], hops: &[Hop], counts: &dyn Fn(u32) -> bool, what: &mut dyn FnMut(&Hop) -> String) -> Vec<(String, u64)> {
+    let mut sums: BTreeMap<String, u64> = BTreeMap::new();
+    for (i, p) in parts.iter().enumerate() {
+        let via = match hops.iter().rev().find(|h| h.at <= i && counts(h.thread)) {
+            Some(h) => what(h),
+            None => "no wait of theirs crossed yet".into(),
+        };
+        *sums.entry(via).or_default() += p.to - p.from;
+    }
+    let mut sums: Vec<(String, u64)> = sums.into_iter().collect();
+    sums.sort_by_key(|s| std::cmp::Reverse(s.1));
+    sums
+}
+
 /// The summary.
 pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]], before: &Threads, after: &Threads) -> String {
     let mut text = String::new();
@@ -543,10 +650,29 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
     // The chains.
     let mut all: Vec<Part> = Vec::new();
     for pair in trace.frames.windows(2) {
-        let chain = trace.chain(pair[1].1, pair[1].0, pair[0].0);
+        let (chain, hops) = trace.chain_through(pair[1].1, pair[1].0, pair[0].0);
         let _ = writeln!(text, "\nframe of {:.1} ms, present on {}: the chain it came out of, by cause", ms(pair[1].0 - pair[0].0), label(pair[1].1));
         for (cause, sum) in by_cause(&chain, &label).into_iter().take(24) {
             let _ = writeln!(text, "  {:7.2} ms  {cause}", ms(sum));
+        }
+        // (Written so that the lines above stay the frame's only "<ms> ms  <cause>" ones.)
+        let mut what = |h: &Hop| {
+            let e = &trace.events[h.event];
+            let place = match h.span {
+                Some(span) => span.to_string(),
+                None => {
+                    let site = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or(String::new(), |s| names.site(s));
+                    format!("{} at {site}", e.name)
+                }
+            };
+            format!("{place} | {}", label(h.thread))
+        };
+        // The waits of the title's threads the chain went through: what came
+        // to it through each (a wait of ours there, as the FSR pass's for the
+        // list's translation, carries what our threads did meanwhile).
+        let title = |id: u32| labels.get(&id).is_some_and(|l| l.contains("victory-image-") || l.contains("title-main"));
+        for (via, sum) in under_waits(&chain, &hops, &title, &mut what).into_iter().take(12) {
+            let _ = writeln!(text, "    via {:.2} ms: {via}", ms(sum));
         }
         all.extend(chain);
     }
@@ -652,6 +778,19 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
     let _ = writeln!(text, "\nspans and kernel calls, all threads, per frame (a span counts what lies in it)");
     for (name, (sum, n, most)) in sums.into_iter().take(80) {
         let _ = writeln!(text, "  {:8.2} ms in {:8.1}, longest {:6.2}  {name}", ms(sum) / frames, n as f64 / frames, ms(most));
+    }
+
+    // Our short calls on threads ([`Kind::Ours`]), by kind and thread.
+    let mut ours: BTreeMap<(&str, u32), (u64, u64)> = BTreeMap::new();
+    for e in trace.events.iter().filter(|e| e.kind == Kind::Ours && e.t1 > start && e.t0 < stop) {
+        let o = ours.entry((e.name, e.thread)).or_default();
+        *o = (o.0 + e.b, o.1 + e.a);
+    }
+    let mut ours: Vec<_> = ours.into_iter().collect();
+    ours.sort_by_key(|o| std::cmp::Reverse(o.1.0));
+    let _ = writeln!(text, "\nour short calls made many times a frame (ours: ...), per frame: ms inside them, calls; by thread");
+    for ((name, thread), (inside, n)) in ours.into_iter().take(40) {
+        let _ = writeln!(text, "  {:8.3} ms in {:8.1}  {name} | {}", ms(inside) / frames, n as f64 / frames, label(thread));
     }
 
     // Waits: who, where, for whom.
@@ -947,6 +1086,67 @@ mod tests {
         let trace = Trace::new(events, &stamps);
         assert_eq!(trace.card_ahead, 290);
         assert_eq!(trace.runs[0].on, (2020, 2060));
+    }
+
+    /// A run of our short calls on a thread: of its time, each kind's share
+    /// inside them is that kind's, the rest the caller's (outside our spans,
+    /// or the span of ours around the run).
+    #[test]
+    fn a_run_of_our_short_calls_is_shared_by_what_lay_inside_it() {
+        let events = vec![
+            // 100 ticks: views 30 inside, list calls written down 10; the rest the title's.
+            event(Kind::Ours, "ours: views made", 1, (100, 200), 3, 30),
+            event(Kind::Ours, "ours: list calls written down", 1, (100, 200), 5, 10),
+            // Another run under a span of ours: the rest is that span's.
+            event(Kind::Span, "a span around", 1, (300, 400), 0, 0),
+            event(Kind::Ours, "ours: views made", 1, (320, 370), 1, 25),
+        ];
+        let trace = Trace::new(events, &[]);
+        let chain = trace.chain(1, 400, 0);
+        let mut sums: BTreeMap<&str, u64> = BTreeMap::new();
+        for p in &chain {
+            *sums.entry(p.cause.as_str()).or_default() += p.to - p.from;
+        }
+        assert_eq!(sums.get("ours: views made"), Some(&(30 + 25)));
+        assert_eq!(sums.get("ours: list calls written down"), Some(&10));
+        // 100 before the first run, 60 of it, 100 between the two.
+        assert_eq!(sums.get(OUTSIDE), Some(&(100 + 60 + 100)));
+        // 20 + 30 around the second run, and 25 of it.
+        assert_eq!(sums.get("a span around"), Some(&(20 + 30 + 25)));
+        assert!(chain.windows(2).all(|p| p[0].from == p[1].to));
+        assert_eq!(chain.iter().map(|p| p.to - p.from).sum::<u64>(), 400);
+    }
+
+    /// The waits a chain went through name where it was reached from: a
+    /// title thread's wait in a span of ours carries what the thread that
+    /// ended it did; a wait nobody was seen to end is no way through.
+    #[test]
+    fn a_chain_says_through_which_waits_it_went() {
+        let events = vec![
+            event(Kind::Frame, "present", 1, (0, 0), 0, 0),
+            event(Kind::Frame, "present", 1, (1000, 1000), 0, 0),
+            // The presenting thread 1 (the title's) waited in the FSR pass's
+            // span for object 5, which thread 2 (ours) released at 800.
+            event(Kind::Span, "the FSR pass waits", 1, (500, 820), 0, 0),
+            event(Kind::Wait, "WaitOnAddress", 1, (510, 810), 5, 0),
+            event(Kind::Wake, "WakeByAddressAll", 2, (800, 800), 5, 0),
+            event(Kind::Span, "translating", 2, (600, 800), 0, 0),
+            // Thread 2 had slept on a timer nobody ended before.
+            event(Kind::Wait, "Sleep", 2, (300, 600), 0, 0),
+        ];
+        let trace = Trace::new(events, &[]);
+        let (chain, hops) = trace.chain_through(1, 1000, 0);
+        assert_eq!(hops.len(), 1, "{hops:?}");
+        assert_eq!((hops[0].thread, hops[0].span), (1, Some("the FSR pass waits")));
+        let title = |id: u32| id == 1;
+        let mut what = |h: &Hop| format!("{} | {}", h.span.unwrap_or("?"), h.thread);
+        let via: BTreeMap<String, u64> = under_waits(&chain, &hops, &title, &mut what).into_iter().collect();
+        // Thread 1's own 180 after its span and 10 in it after the wait;
+        // through the wait: its 10 woken and not running yet, thread 2's 200
+        // translating, its 300 asleep, and the 300 before.
+        assert_eq!(via.get("no wait of theirs crossed yet"), Some(&(180 + 10)));
+        assert_eq!(via.get("the FSR pass waits | 1"), Some(&(10 + 200 + 300 + 300)));
+        assert_eq!(chain.iter().map(|p| p.to - p.from).sum::<u64>(), 1000);
     }
 
     /// A wait nobody was seen to end (a timer) is a cause of its own, and
