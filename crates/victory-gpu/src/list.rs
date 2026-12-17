@@ -1815,6 +1815,11 @@ extern "system" fn clear_rtv(
     let _ = (this, handle, color, count, rects);
 }
 
+/// Depth clears the title asked of neither depth nor stencil, left out
+/// ([`clear_dsv`]), since the start.
+#[cfg(windows)]
+pub(crate) static EMPTY_DEPTH_CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
 extern "system" fn clear_dsv(
@@ -1830,6 +1835,12 @@ extern "system" fn clear_dsv(
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+        // A clear of neither plane: D3D12 rejects it, and there is nothing
+        // to clear (ka1qux/clancy-larp d82cc405). Counted, and left out.
+        if flags & 3 == 0 {
+            EMPTY_DEPTH_CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
         else {
             return;
@@ -3197,6 +3208,21 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// A depth clear of neither plane is counted and goes no further; one
+    /// of a plane is not counted (with no list it stops at the list).
+    #[test]
+    fn an_empty_depth_clear_is_counted_and_left_out() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = EMPTY_DEPTH_CLEARS.load(Relaxed);
+        clear_dsv(std::ptr::null(), 0, 0, 1.0, 0, 0, std::ptr::null());
+        clear_dsv(std::ptr::null(), 0, 4, 1.0, 0, 0, std::ptr::null());
+        assert_eq!(EMPTY_DEPTH_CLEARS.load(Relaxed), before + 2, "flags 0 and 4 name no plane");
+        for flags in [1, 2, 3] {
+            clear_dsv(std::ptr::null(), 0, flags, 1.0, 0, 0, std::ptr::null());
+        }
+        assert_eq!(EMPTY_DEPTH_CLEARS.load(Relaxed), before + 2);
+    }
 
     /// A 2D texture's [`Shape`].
     fn flat(format: u32, side: u32, levels: u32) -> Shape {

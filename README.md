@@ -349,7 +349,7 @@ what was read and not taken is in [docs/linux-wine.md](docs/linux-wine.md).
 - **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)**: a lifted ray query's ray
   not traced when its origin or direction is infinite or its direction goes nowhere (34c733f0;
   `VICTORY_HWRT_RAY_FINITE`, on; issue #166).
-- **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)** (ka1qux), issue #179: a DirectStorage request that panics ends as E_FAIL and its worker goes on (424ce1bc); crash reports written in one piece (98dbb10a, #987).
+- **[ka1qux/clancy-larp](https://github.com/ka1qux/clancy-larp)** (ka1qux), issue #179: a DirectStorage request that panics ends as E_FAIL and its worker goes on (424ce1bc); crash reports written in one piece (98dbb10a, #987); depth clears of no plane left out (d82cc405).
 - **[luannzin/port-gellhorn](https://github.com/luannzin/port-gellhorn)**: the timing of the
   title's render phases (`VICTORY_PHASE_TIMES`) and the heaviest queued phase taken first by the
   recording threads (`VICTORY_PHASE_ORDER`), c4dd2f22 and a298260.

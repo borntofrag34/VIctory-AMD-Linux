@@ -6059,3 +6059,12 @@ handles appending at once; so this process's reports are also written one at a t
 ours, not in clancy-larp). Test
 `crash::tests::reports_written_at_once_stay_whole`: two threads append 300 reports of 2,000 bytes each at once; every
 header is followed by its own whole text, 600 reports in all.
+
+**3. A depth clear of no plane is left out and counted** (no switch: see the count below; from `d82cc405`, its one
+part we lacked). `clear_dsv` (`crates/victory-gpu/src/list.rs`) passed `flags & 3` to the host's
+`ClearDepthStencilView` even when it was 0, a clear of neither depth nor stencil that D3D12 calls invalid; it also
+moved the texture to the depth-write state and made a view for it. Now, after `kind!` and before any state change, a
+clear with `flags & 3 == 0` returns and adds to `EMPTY_DEPTH_CLEARS`, printed on the periodic counters line ("depth
+clears of no plane left out: N"). The rest of `d82cc405` was already ours (self-copies, query and indirect bounds).
+Test `list::tests::an_empty_depth_clear_is_counted_and_left_out`: flags 0 and 4 are counted, 1, 2 and 3 are not
+(with no list they stop there, so no device is needed).
