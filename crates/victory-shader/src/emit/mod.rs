@@ -215,6 +215,27 @@ pub fn sampler_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_WAVE64_RETRY` (on unless `0`, issue #181): a console wave64 compute program that
+/// a host whose waves are the console's refuses for code that needs every lane of the wave
+/// where it stands is tried once more without its early-outs, then without its skips
+/// ([`emit`]'s last try; Mhyster/vodka-linux-amd 9159b25b). `0`: refused, as before. Only a
+/// program nothing else translates gets there, so no translation there was changes. In the
+/// shader cache's key when off.
+pub fn wave64_retry() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WAVE64_RETRY.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE64_RETRY").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A test's choice for [`wave64_retry`], for its thread only.
+    pub(crate) static TEST_WAVE64_RETRY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether a translated program's f32 adds, subtracts and multiplies are written with LLVM's
 /// `fast` flags (`VICTORY_FAST_FP`; on, on a host whose shaders run on AMD RDNA hardware;
 /// `0`: no flags, as before). Without flags, vkd3d-proton's dxil-spirv decorates every float
@@ -855,7 +876,72 @@ fn scalar_execz_arms(p: &ir::Program, st: &structure::Structured) -> Vec<usize> 
 }
 
 /// Emits a program whose earlier stages already ran.
+///
+/// Last of all (`VICTORY_WAVE64_RETRY`, on; issue #181, after Mhyster/vodka-linux-amd
+/// 9159b25b): a console wave64 compute program on a host whose waves are the console's
+/// (any host but one of 32-lane waves, which has its own tries in [`emit_forms`]), refused
+/// by everything before for code that needs every lane of the wave where it stands
+/// (`lower::every_lane_helps`), is tried without its early-outs, then without its skips
+/// ([`ir::without_early_outs`], [`ir::without_skips`]; the last with scalars followed unless
+/// `VICTORY_WAVE_DEEP_SKIPS=0`): the lanes that would have left walk on with EXEC clear, and
+/// the code that wanted them stands where every lane runs. Only a refusal gets here, and a
+/// refusal for a mask with lanes elsewhere only once [`translate`]'s own second try
+/// (`lower::with_mask_ops_on_numbers`) has failed too: a program that translated before
+/// comes out as it did. Still refused: the first refusal, as before.
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    let first = emit_forms(c, native, p, st, io, res);
+    let Err(ShaderError::Unsupported { what, .. }) = &first else {
+        return first;
+    };
+    if !(native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() != 32
+        && lower::every_lane_helps(what)
+        && (*what != lower::MASK_ELSEWHERE || lower::mask_ops_on_numbers())
+        && wave64_retry())
+    {
+        return first;
+    }
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    if why {
+        eprintln!("WAVE64-RETRY64 refused: {what}");
+    }
+    let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+    type Form = fn(&ir::Program) -> Option<ir::Program>;
+    let forms: [(&str, Form); 3] = [
+        ("without early-outs", ir::without_early_outs),
+        ("without skips", |p| ir::without_skips(p, false)),
+        ("without skips, scalars followed", |p| ir::without_skips(p, true)),
+    ];
+    for (name, form) in forms.into_iter().take(if deep_on { 3 } else { 2 }) {
+        let Some(p) = form(p) else { continue };
+        let Ok(st) = structure::structure(&p) else { continue };
+        let Ok(io) = io::raise_structured(&p, native, Some(&st)) else { continue };
+        let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else { continue };
+        lower::take_needs();
+        let again = emit_program(c, native, &p, &st, &io, &res);
+        if why {
+            match &again {
+                Ok((_, wave)) => eprintln!("WAVE64-RETRY64 {name}: wave {wave:?}"),
+                Err(e) => eprintln!("WAVE64-RETRY64 {name}: {e}"),
+            }
+        }
+        if let Ok((shader, _)) = again {
+            return Ok(shader);
+        }
+    }
+    first
+}
+
+/// [`emit`]: every form tried before its last try.
+fn emit_forms(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,

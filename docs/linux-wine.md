@@ -6306,3 +6306,125 @@ over 100 ms): it judges nothing else.
 
 Not checked: a remap that does end a ticket, in the game (none happened in five runs; the tests cover it); where
 the tickets' addresses lie (the counts say only that no page was near one); a town scene; the patched RADV.
+
+### The wave64 retry on a host of 64-lane waves, and `v_dot*c` accumulators (`VICTORY_WAVE64_RETRY`, on; issue #181, 2026-12-17; no program of the archive changes)
+
+Two points from Mhyster/vodka-linux-amd 9159b25b (VODKA under Linux, RADV and GE-Proton on an RX 9070 XT), read in
+its `crates/larp-shader/src/emit/mod.rs` and `lower.rs`, ported by hand. `TRANSLATOR_VERSION` 0x4c00_002e.
+
+**The premise, checked first: there is nothing to win back here.** The source says about 14 compute dispatches a
+frame, for faces and water, were dropped on its card because wave64 compute programs were refused "where not every
+lane runs".
+- MEASURED (whole archive, `agents/w64/count-base.out`, linux-wine deabb94fb0 at 0x4c00_0029, the count's own log
+  line `host wave lanes min=32 max=64`): 25,694 shaders translate and 195 do not, all 195 "a container without a
+  vertex, pixel, compute or mesh program", with `VICTORY_HWRT=1` and with `VICTORY_HWRT=0`. No refusal names a lane.
+- MEASURED (game logs): of 1,630 logs in the runs' folder, 1,550 hold a `victory_gpu::pipeline` `shader translated`
+  line (our build's, 2026-12-08 to 12-17, and a few builds of the same line compared here) and none holds its
+  `shader does not translate` or `quad mask variant does not translate` line. The search can find such lines: 35
+  logs of the larp build on this card hold 140 refusals of this family, 35 for each of four compute
+  programs (`compute_graph_ops:CS_TransposeVecMatMulOperation` and `...AlignedOperation`, "a wave sum of 16-bit
+  floats where not every lane runs"; `water_shading:CS_TransmissionVolumetrics` and `...Submerged`, "a lane mask
+  holding lanes elsewhere read as data"). Ours translates all four: `victory translate --list` emits each as for
+  64-lane waves, and the archive count refuses none. READ IN CODE: what lifts those two refusals on a 64-lane host is
+  389db9efb2's 16-bit wave sum with lanes elsewhere and `translate`'s second try with mask operations on numbers;
+  which form each of the four takes was not traced. ASSUMED: these four are the source's "faces and water".
+- READ IN CODE, why the count is 0 and stays 0 for these messages: every "... where not every lane runs" refusal
+  (`emit/lower.rs:2774`, `:2873`, `:2944`, `:4508`, `:5343`, `:5353`, `:10299`, `:10388`) stands behind `exchange`,
+  the two host waves of 32 that stand for one console wave, which is made only when `host_max_wave() == 32`
+  (`:2082`, `:2133`). On a host of 64-lane waves two refusals of that family are left: a lane mask holding lanes
+  elsewhere read as data (`:4474`), which `translate` already tries again (`emit/mod.rs:614`), and a row permutation
+  that fetches from lanes a host branch took elsewhere (`:10210`).
+- READ IN CODE, other paths: `emit::translate` and `translate_quad_masked` are called from `shader_cache.rs` alone
+  (and the app's replay tool), so a run translates what the count translates, through `host_shader`
+  (`pipeline.rs:320`) and `host_shader_quad_masked`; the quad mask variants are pixel programs, and
+  `VICTORY_HWRT_SKIN_HERE` moves when a dispatch is recorded, not how its program is translated. No counter of
+  refusals exists beside the log line above.
+
+By the issue's rule point 1 would stop there. It is written all the same, by the merge rule for a harmless fix
+that may serve another card or a later title build: it changes no program that translates.
+
+**Point 1.** `emit` (`emit/mod.rs:891`) keeps everything it did as `emit_forms`, and adds a last try: a console
+wave64 compute program, on any host but one of 32-lane waves (which has its own tries), refused by everything before
+for code that needs every lane of the wave where it stands, is tried without its early-outs, then without its skips,
+then without its skips with scalars followed (`ir::without_early_outs`, `ir::without_skips`; the third not with
+`VICTORY_WAVE_DEEP_SKIPS=0`). The first form that translates is taken; none: the first refusal, as before.
+`VICTORY_WAVE64_RETRY=0` refuses as before, and is in the shader cache's key when off
+(`shader_cache.rs:180`). The switch is read as the translator's other switches are (once, on unless `0`); the
+`toggled!` macro is `victory-gpu`'s and `VICTORY_AB` cannot flip a cached translation anyway. `VICTORY_WAVE_WHY=1`
+prints a `WAVE64-RETRY64` line for each program that gets there and each form tried.
+Differences from the source:
+- theirs runs before the 32-lane tries and before `translate`'s own; ours runs last, and for a mask with lanes
+  elsewhere only once the second try with mask operations on numbers has failed too (the source has no such try):
+  a program that translated before cannot come out different;
+- the permutation's refusal counts too (`lower::every_lane_helps`): it is the one refusal of the family a 64-lane
+  host gives without help, and what the tests run. Not in the source.
+Left out, as the issue says: their forced 32-lane retranslation and its DPP fix, their native wave32 occupancy
+switch, their replacement shaders.
+
+**The source's own follow-up** (READ IN CODE, the mirror's first-parent history from 9159b25b to its `main`,
+`agents/w64/follow.sh`): both passages are in the source from 9159b25b (2026-12-11) to f005407, and gone from
+f071543 (2026-12-12, its merge of upstream skuza-oss/vodka v0.7.0) on: there `emit/mod.rs` and `emit/lower.rs` are
+upstream's files, blob for blob. Upstream v0.7.0 keeps the forced 32-lane retranslation of a refused program (on AMD
+hosts), and has neither this retry nor the accumulator rule. No message says why; the merge took upstream's side of
+both files. So the source no longer ships either point, and nothing of it was measured there. That does not make
+the two changes wrong (the tests below stand on the instructions' definitions), but it removes the one field report
+behind point 1.
+
+**Point 2.** `lane_uniform`'s `implicit_alike` (`emit/lower.rs:801`) counts the destination of `v_dot2c_f32_f16`
+and `v_dot4c_i32_i8` among what they read, as it did for `v_swap_b32` and the `mac_` forms: both add a dot product
+to what their destination held, so their result is alike across a console wave only if that was. Exactly the two
+`c` forms: the three-operand dot products name their accumulator among their sources, which the proof already
+checks. The proof is used only where two host waves of 32 exchange (`:2364`): never on our card.
+
+**Counts** (MEASURED, `agents/w64/count-new.out`, the branch's diag exe still at 0x4c00_0029 over the base's caches,
+same settings):
+
+| | refused | translated again | came out different | programs at the last try |
+| --- | --- | --- | --- | --- |
+| base, `VICTORY_HWRT=1` | 195 | | | |
+| branch, `VICTORY_HWRT=1` | 195 | 25,694 of 25,694 | 0 | 0 |
+| base, `VICTORY_HWRT=0` | 195 | | | |
+| branch, `VICTORY_HWRT=0` | 195 | 25,694 of 25,694 | 0 | 0 |
+| branch, `VICTORY_WAVE64_RETRY=0`, empty cache | 195 | a set of its own | | 0 |
+
+With `=0` none of the 25,694 entry names is one of the default's: the switch is in the key. Programs changed: none.
+The committed tree at 0x4c00_002e over an empty cache (`count-final.out`; a new version, nothing to compare): 25,694
+translate, 195 refused, the same message, 0 at the last try.
+For point 2 on a host of 32-lane waves (`victory translate --list` with `VICTORY_HOST_WAVE=32`, a hash of each
+emitted module, base against branch): 25,681 modules, 0 different; the override acts (the base's own 64-lane list
+differs from its 32-lane one in 362 compute programs). `shader-info --disasm` over the archive finds no `v_dot`
+instruction at all (4,203,713 `v_fmac_f32`, 250,033 `v_mac_f32`, 654 `v_fmac_f16`, 44 `v_swap_b32`, 9,021
+`v_permlanex16_b32`), so point 2 has nothing to change in this title build.
+
+**Tests** (under Wine in the tests' own prefix, `agents/w64/wine-tests-final.out`: one test binary and the doc
+tests, two `test result:` lines, read):
+- `lower::tests::a_dot_product_that_accumulates_also_depends_on_its_old_destination`: both instructions over the
+  thread id (not alike) and over a constant (alike). Red, then green: with the condition taken out the test fails
+  (`left: true, right: false`), with it back it passes.
+- `permlane_tests::a_permlane_fetch_behind_a_skip_is_translated_without_the_skip_on_64_lane_waves`: a wave64
+  program whose `v_permlane16_b32` / `v_permlanex16_b32` with fetch-inactive sits behind `s_cbranch_execz`. With
+  the switch off it is refused as before; on, it comes out as the module of the form without its skip, byte for
+  byte; and on the card (64-lane waves, 128 threads, five EXEC masks, 0 among them) each lane whose bit is set gets
+  the lane its selector names whether that lane's bit is set or not, the others keep what they had (RDNA2 ISA
+  12.12, FI: the expected values are the instruction's definition). The run printed its `ran on the hardware
+  device` line. Red, then green: with the last try disabled the test fails at its `translated` step, with it back
+  it passes.
+- The whole `victory-shader` suite: 369 passed, 2 failed, 4 ignored, the Windows-only modules among them (valu 44,
+  wave64 22, waterfall 5, size 8, intersect 7, diff 4, permlane 3, cube 1; probe is a tool, ignored). The two
+  failures (`emit::tests::stub_pipeline_is_created`, `ray_query_tests::emitted_ray_query_validates_and_runs_on_rt_cores`)
+  fail the same on the untouched base (`wine-tests-base2.out`): no `dxil.dll` under Wine, and vkd3d-proton takes a
+  module without its hash.
+- `victory-gpu`'s five `shader_cache` tests and the app's `translate_host_wave` pass; clippy `-D warnings` for the
+  Windows target with and without `--all-features`; the xtask tests (9).
+
+**Runs.** None: no program that runs changes (0 of 25,694 came out different, 0 at the last try), so there is no
+new form to look at and no cost to measure. The picture and the fps are those of deabb94fb0.
+
+The test's two modules, written out once, pass DXC's validator on Linux (`dxv`: "Validation succeeded", exit 0, for
+both); under Wine the test's own validation step finds no `dxil.dll` and says so.
+
+Not checked: the last try on a program of the title (none reaches it: the tests' program is synthetic); the
+test's validation step on Windows (the CI's runner has `dxil.dll`, and no card); the `emit_with_retries`
+path of `victory translate` beyond the 32-lane list; the archive as for a host of unknown wave size; a 32-lane card
+(nothing of its path changes, by the list); the source's claim of 14 dispatches a frame on its card; whether a
+later title build or another title's archive has such programs.
