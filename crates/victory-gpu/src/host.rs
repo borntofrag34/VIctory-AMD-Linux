@@ -7309,6 +7309,18 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
+        // The lists of texture passes made beside the title's lists run
+        // first (`crate::texlist`).
+        let (mut lists, mut order) = (lists, order);
+        let moved;
+        let parts = match crate::texlist::in_front(&mut lists, &order, parts) {
+            Some((with, places)) => {
+                order = with;
+                moved = places;
+                &moved[..]
+            }
+            None => parts,
+        };
         late_threads();
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();

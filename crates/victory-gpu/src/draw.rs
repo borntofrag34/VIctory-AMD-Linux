@@ -3126,7 +3126,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let refreshed = crate::clock::Instant::now();
         stage.next("the heap pass: textures");
-        self.heap_textures(list, heap, host);
+        // (Beside the lists, `crate::texlist`: asked for here.)
+        if !crate::texlist::ask(heap) {
+            self.heap_textures(list, heap, host);
+        }
         stage.end();
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -3179,6 +3182,14 @@ impl State {
             return;
         };
         let bake = bake && left > 0;
+        // Beside the lists (`crate::texlist`): asked for here, at the frame's
+        // first draw. A bake's pass stays in its list, and what a pass that
+        // runs there has staged goes to the card in front of the bake.
+        if bake {
+            crate::texlist::bake();
+        } else if crate::texlist::ask(heap) {
+            return;
+        }
         if bake && !first && bake_exact() {
             let (writes, noted) = host.texture_news();
             if !noted && BAKE_SERVED.load(Ordering::Relaxed) == writes + 1 {
@@ -3204,8 +3215,22 @@ impl State {
         crate::texture::BAKING.set(false);
         PASS_BUDGET.set(None);
         if bake {
+            // (One begun while this one ran, too.)
+            crate::texlist::bake();
+        }
+        if bake {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
         }
+    }
+
+    /// [`State::heap_textures`] into a list of ours, on a thread of ours
+    /// ([`crate::texlist`]): the pass reads nothing a title's list has set.
+    pub(crate) fn texture_pass(
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+    ) {
+        Self::default().heap_textures(list, heap, host);
     }
 
     /// The queue's side of the card accounting line

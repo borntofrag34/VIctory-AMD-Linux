@@ -6625,3 +6625,75 @@ Not checked: the palm shadows of the town by eye (the films' dark-pixel shares a
 scene; the patched RADV; the whole workspace's tests (`draw::`, `list::thin::`, `texture::`, `shadow::`,
 `descriptor::` and `timeline::` were run, with the two failures the base has); the release build; another title
 build whose culling list could reach sixteen views early.
+
+### The card starved behind our submit path at the pool's cuts, and the textures' pass beside the lists (`VICTORY_TEXTURE_PASS_BESIDE`, off: tried and measured, no gain; issue #148, 2026-12-18)
+
+**What was found (agent hd, six timelines hk4/hk5/dq1, windows at 150.0 and 152.9 s of the boat save).** In a frame
+of the tail after a shot cut, the title's lead thread spins on our fence's value while the card sits idle: by fence
+cycle, 41.5 ms against 20.9 once the cut is over, the card busy 21.9 against 19.4 and idle 19.7 against 1.6. Our
+submit path is what idles it: the line prepares a submission only when every list of it is translated
+(`queue/behind.rs`, `Ask::Lists`), and the pass that uploads textures picked by index (`State::heap_textures`, once a
+frame, 25-40 ms at a cut) runs inside one list of the frame's first submission. The model, assumed: the title keeps
+two frames in flight, so the tail's period is (record + our lag + card) / 2, and each ms of lag costs half a ms.
+
+**The check (timing only).** Main checkout at `57135cd447`, diag exe, system RADV (`VICTORY_RADV_KEEP_CHUNKS=0`),
+unfilmed, a warm-up run, then `VICTORY_HEAP_TEXTURES=0` against the default with a 60-frame `VICTORY_TIMELINE` at
+150.0 and at 152.9 s, order off-default-default-off (runs svc1-wu/h0b/dfb/dfc/h0c). With the pass off the picture is
+wrong: this arm is a measurement, never a proposal. Each arm is read in its own log ("textures picked by index: N
+uploaded so far": 190,260 and 190,457 by default, 0 and 0 with the pass off). MEASURED, two runs an arm, ms a fence
+cycle, tail | recovered:
+
+| | default (20 \| 77 cycles) | pass off (3 \| 119 cycles) |
+|---|---|---|
+| cycle | 46.7 \| 20.9 | 34.8 \| 19.5 |
+| card idle | 26.0 \| 1.7 | 13.0 \| 1.5 |
+| card busy | 20.8 \| 19.3 | 21.8 \| 18.0 |
+
+Frames over 33 ms after a cut's spike: 28 and 7 by default (23 in the warm-up), 2 and 1 with the pass off; the
+slowest 8 s: 29.4 and 34.9 fps (p90 low 21.7, 26.2) against 46.0 and 50.3 (37.9, 41.6). What is left of the idle with
+the pass off is the submit thread's own preparation (11.8 of 13.0 ms: 5.3 preparing, 3.3 refreshes ahead of writes,
+3.1 other waits). The check cannot tell "the pass moved out of the list" from "the pass's work gone": it removes
+both.
+
+**The step: the pass beside the lists (`crate::texlist`).** The pass is asked for where it ran (the heap pass, and
+the frame's first draw with a view heap), and runs on a thread of ours ("victory-textures") into a list of ours.
+Nothing waits for it: the list of a pass that is over goes in front of the next submission the line prepares
+(`Host::execute_parts`), as the card steps' list does; a pass asked for while one runs follows it. It needs
+`VICTORY_SHOW_AFTER=1` (the launcher's: a slot shows a texture once the list holding its upload has run, whatever
+list that is) and flights sent ahead; without them the pass stays in its list. A bake draw keeps its own pass in its
+list, and a submission prepared while a pass a bake fell into still runs waits for it, 2 s at most, with a warning.
+The title's heap is kept by a reference of ours for the pass (`descriptor::hold_heap`), not by the heaps' lock.
+A line at the start says which way; a line at 1, 2, 4, ... lists sent gives the passes run, the lists sent, the
+askings that found a pass running and the submissions that waited for a bake.
+
+**Tests.** `texlist::tests` (five, on the pure part: one pass a frame and its list taken once; a pass asked for
+while one runs follows it, with a third asking after the first pass ended; a pass that recorded nothing sends
+nothing; a bake that falls into a pass holds submissions until that pass is over, and a second bake in the pass that
+followed; the lists of ours run first and the parts keep their lists). Red, then green: with four places undone (a
+frame's second asking begins a pass, a pass asked for meanwhile is forgotten, our lists run last, a bake holds with
+no pass running) four of the five fail by name, and pass again with the file restored. Run under Wine in the tests'
+own prefix, one thread, with and without `--features diagnostics` (one binary, one result line each); CI's two
+clippy commands pass. The thread, the list of ours and `in_front` have no test with a device.
+
+**Measured: no gain.** Worktree at the step's commit, one diag exe for both arms, each arm's line read in its log.
+- First run (svf1-on, system RADV, a timeline at 150.0 s): exit 0, no card line, 11,303 passes, 8,192 lists sent,
+  89 askings that found a pass running, 10 submissions that waited for a bake, none given up. The tail cycles are no
+  shorter (one timeline, 16 cycles): cycle 54.8 ms, card idle 30.3. The 9.1 ms of idle that stood under "a heap pass
+  runs on a list thread" are gone, and 13.8 ms stand under "list threads busy, the submit thread waits for lists":
+  the list threads wait 13.3 ms a frame more in `shadow::lookup_reaching` and 5.9 ms where a list's close waits for
+  the heap's buffer views, whose pass on the aside thread went from 3.0 to 9.1 ms a frame (74 ms at most). The
+  textures' pass itself: 8.3 -> 10.7 ms a frame of its thread. Why these waits grow is not established.
+- By turns, filmed, the patched RADV (svt1-off, svt1-on; the series stopped after the first pair by its rule): pool
+  43.2 -> 38.1 fps (p90 low 31.2 -> 28.6), slowest 8 s 40.7 -> 35.6 fps (p90 low 28.3 -> 26.2), café 63.7 -> 64.7,
+  interview 88.1 -> 88.7; frames over 33 ms after the cuts' spikes 5 -> 7, the spikes themselves longer (frames of
+  266 and 352 ms). MEASURED, one pair: enough to refuse it as a default, not to state its cost.
+
+Off unless `VICTORY_TEXTURE_PASS_BESIDE=1`. The lever stands (the check), this form of it does not: the pass leaves
+the list, and the lists then wait on what the pass and the buffer views' pass hold. Next lead: what the list threads
+wait for in `shadow::lookup_reaching` while the pass runs, and the submit thread's 11.8 ms of preparation with the
+card idle, which the check left standing.
+
+Not checked: the picture of the "on" films (`film-svt1-on.mkv` was not read frame by frame: late or missing
+textures around the pool are possible and nobody looked); more than one pair; the town; the release build; the whole
+workspace's tests; a timeline of the "on" arm with the patched RADV; preparing the first submission while its lists
+are still translated, the other form of the step, which was not written.

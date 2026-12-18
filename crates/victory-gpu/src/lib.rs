@@ -21,6 +21,7 @@ mod ambient;
 mod lightprobe;
 #[cfg(windows)]
 mod texlate;
+mod texlist;
 #[cfg(windows)]
 mod texstore;
 #[cfg(all(windows, feature = "diagnostics"))]
