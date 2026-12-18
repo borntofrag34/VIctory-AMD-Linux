@@ -74,6 +74,10 @@ pub(super) trait Work: Send {
     }
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
+    /// The line's oldest entry stands at `ask`, and nothing is free to go:
+    /// what can be done for it meanwhile (on the line's thread; it is
+    /// looked at again right after).
+    fn meanwhile(_: &Self::Ask) {}
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
     fn take_along(&mut self, next: Self) -> Result<bool, Self>
@@ -374,6 +378,10 @@ impl<W: Work> Lane<W> {
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
             None => {
+                // (The oldest of all, which goes first once it can.)
+                if let Some(ask) = &heads[0].2 {
+                    W::meanwhile(ask);
+                }
                 // Nothing is free to run. With a present in the line the
                 // oldest goes on regardless: a wait is not kept across
                 // frames (`super::present`). (Not while there is work whose
@@ -546,6 +554,12 @@ impl Work for Job {
     fn settle(ask: &Ask) {
         if let Ask::Lists(recordings) = ask {
             recordings.iter().for_each(|r| r.wait());
+        }
+    }
+
+    fn meanwhile(ask: &Ask) {
+        if let Ask::Lists(recordings) = ask {
+            crate::host::early_refresh(recordings);
         }
     }
 
@@ -1056,6 +1070,9 @@ mod tests {
         fn met(ask: &(usize, u64)) -> bool {
             crate::fence::completed(ask.0 as This) >= ask.1
         }
+        fn meanwhile(ask: &(usize, u64)) {
+            MEANWHILE.with(|m| m.borrow_mut().push(*ask));
+        }
         fn shows(&self) -> bool {
             matches!(self, T::Present(..))
         }
@@ -1129,6 +1146,37 @@ mod tests {
         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// The marks submissions were done with, by name.
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// What [`Work::meanwhile`] was told, in order.
+        static MEANWHILE: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// While nothing is free to go, the oldest entry's wait is told, so
+    /// that work for it can be done meanwhile; not a younger one's, and
+    /// not while something else can go.
+    #[test]
+    fn the_oldest_wait_is_told_while_nothing_can_go() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let (f, g) = (fence(), fence());
+        lane.push(1, [T::Wait(f, 1), T::Run("behind f", log.clone())]);
+        lane.push(2, [T::Wait(g, 1), T::Run("behind g", log.clone())]);
+        look(&lane);
+        assert_eq!(MEANWHILE.take(), [(f, 1)]);
+        // Another queue's work is free: it goes, and nothing is told
+        // until the line stands again.
+        lane.push(3, [T::Run("free", log.clone())]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["free"]);
+        assert_eq!(MEANWHILE.take(), [(f, 1)], "told once, after the free one went");
+        // A second submission's wait comes to the head once the first went.
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["free", "behind f"]);
+        assert_eq!(MEANWHILE.take(), [(g, 1)]);
+        crate::fence::set(g as This, 1);
+        look(&lane);
+        assert!(MEANWHILE.take().is_empty());
+        assert_eq!(*log.lock().unwrap(), ["free", "behind f", "behind g"]);
     }
 
     /// Renderer port #7: a submission is done with the mark taken when it

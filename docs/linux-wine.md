@@ -6758,3 +6758,73 @@ The maintainer looked at the films and said go: `VICTORY_TEXTURE_PASS_BESIDE` is
 the frame's first list that needs it, as before). The tail is shorter, not gone: the submit thread's preparation
 with the card idle is still there. Not checked: the town, the release build, `VICTORY_STAGING_MADE_FREE` alone with
 the pass in the first list.
+
+#### Preparing a submission's copies while its last lists are translated (`VICTORY_EARLY_REFRESH=1`, off: tried and measured, no gain; issue #148, 2026-12-18)
+
+**The start point (agent pf, timeline `pfe1-df.150`, v0.4.0 `87a88c8357`, system RADV, unfilmed, a warm-up first).**
+After a shot cut at the boat save's pool the card idles while our submit thread prepares a submission: ms a fence
+cycle, tail (n=7) | recovered (n=53), cycle 39.35 | 22.40, card busy 24.67 | 21.42, card idle 14.71 | 1.02; of the
+idle, on the submit thread 8.27 (rest of preparing a send 3.97, refreshes ahead of writes 2.56, other waits inside
+the line 1.74), list threads busy 4.09, nothing of ours 2.29. By stage (pf/stages2.py): outside the line 6.37,
+refreshes ahead of writes 3.74, the lists' steps 2.47, asking the write watch 0.79, copies in card memory 0.73. The
+line asks for a submission only when every list of it is translated (`queue/behind.rs`, `Ask::Lists`), and only then
+prepares it (`host.rs`: the write-watch ask, the guards, "title bytes under flights' writes", refreshes ahead of
+writes, then `run_deferred` per list).
+
+**The step (`crate::host::early`, and `Work::meanwhile` in `queue/behind.rs:80,383,560`).** While the line's oldest
+entry is a `Job::Lists` not yet met and nothing is free to run, the line's own thread refreshes the front copies of
+the submission's lists already translated: the done prefix before the first list that waits for a memory value
+(`list::cut_list`), each list looked at once per submission (a memo keyed by the head's `Weak` identity, so an
+address reused by another submission begins again), under a `try_lock` of the submission lock (skipped while another
+submission is prepared; the real preparation holds it from prepare to copy-back, `host.rs:7673`). Left to the real
+preparation, as before: a copy a flight in the air may write (`Shadow::writes_pending`, `shadow.rs:4293`; the pending
+ranges are held until after the copy-back, `copy_back_done` `shadow.rs:4216`), a copy the card writes in an earlier
+list of the same submission (remembered by address across looks), the lists from the first cut list on, the textures'
+staging, and the whole submission when `late_blocked` names it (`host.rs:4132`; `late()` is on in game runs, the
+relay being on by default, `shadow.rs:1295`). The write watch is asked (`watch::ask_once`, `guard_ahead`) and the
+spans refreshed through the same `Batch::refresh_spans` the preparation uses, on a recycled batch (thread-local,
+cleared on take and on drop, `host.rs:10560-10587`); nothing goes to the card from here and no list step runs. The
+real preparation is unchanged: what was copied early and not written since is found unchanged by the write watch's
+journal (`shadow.rs`, `copy_stale` :4882, `nothing_new_with` :4717), as for two submissions in a row that read the
+same copy, and what the title wrote in between is copied again there. The back lists read are ours, the title never
+sees them (`list/thin.rs:13-15`), and they are recycled only after their submission ran (`list.rs`, `recycle` :413,
+`detach` at the unfold :656); `meanwhile` and the unfold both run on the one line thread (`behind.rs`, `step`: "Only
+one thread calls this"), outside the lane's lock. `VICTORY_EARLY_REFRESH` is read through `asked_for!` (off unless
+`=1`), with a line at the start that says which, and a line at 1, 2, 4, ... looks that refreshed something (looks,
+lists looked at, spans refreshed, lists left whole for flights, looks put off).
+
+**Tests.** `host::early::tests` (five, on the pure part: the translated prefix before a wait; each list looked at
+once; a second submission begins again and what the card wrote in the first one's lists is not carried over; a copy
+written in an earlier list is left out later, within one look too; spans joined per copy) and
+`queue::behind::tests::the_oldest_wait_is_told_while_nothing_can_go` (the oldest wait is told while nothing can go,
+not a younger one's, and not while another queue's work is free). Red, then green: with the fix undone, six fail by
+name; restored, all pass. Run under Wine in the tests' own prefix, one thread, with and without `--features
+diagnostics` (one binary, one result line each, 13 passed each over `host::early::`, `queue::behind::`,
+`host::aside::`); CI's two clippy commands with `-D warnings`; xtask 9 passed including
+`switches::documented_switches_are_read`; policy ok. The glue (`meanwhile` itself: gathering `front_copies` from
+real summaries, the watch asks, the refresh on a recycled batch) has no test with a device; the game runs below
+exercise it.
+
+**Measured: no gain; the switch is left off.** One exe for both arms (the worktree at this step's commit), each
+arm's own switch line read in its log, no run abnormal (frames over 100 ms 3-4 a run, over 33 ms 522-574).
+- Timeline (system RADV, `VICTORY_RADV_KEEP_CHUNKS=0`, unfilmed, a warm-up, one 60-frame timeline at 150.0 s an
+  arm, `pfe2-off` against `pfe2-on`): ms a cycle, tail | recovered, cycle 40.55 | 22.50 against 36.69 | 22.19, card
+  idle 16.73 | 1.29 against 14.10 | 0.98 (n=3 and 4 tail cycles; the start point above had n=7); slowest 8 s 44.8
+  fps (p90 low 35.7) against 46.1 (37.4). One timeline an arm: the idle falls, the fps signal is one run.
+- Filmed, by turns (the launcher's default RADV, ray tracing on, 165 s, a warm-up of each arm unfilmed, then 3 pairs
+  in balanced order off-on, on-off, off-on, `vab1`-`vab3`): pool fps (p90 low) 45.2 (35.5), 45.7 (34.9), 44.7 (34.6)
+  with the early refresh off against 43.8 (35.5), 45.0 (35.1), 44.8 (35.5) on: means 45.2 against 44.5, on ahead in
+  no pair; slowest 8 s 44.5, 44.7, 44.1 against 43.4, 44.1, 44.4 (means 44.4 against 44.0); café 65.7, 65.2, 66.0
+  against 66.0, 65.3, 65.5; interview 90.5, 89.2, 90.6 against 91.1, 89.5, 90.3; the cuts' spikes' excess 149, 165,
+  175 ms against 317, 170, 161; tails 9, 7, 6 frames against 4, 8, 8. MEASURED, 3 pairs. The early refresh acts
+  (`pfe2-on`'s counters at the end: 256 looks, 187,071 lists looked at, 66,182 spans refreshed, 184,778 lists left
+  whole for flights, 0 looks put off), yet no gain follows; why the timeline's idle falls without the fps following
+  is not established.
+- The films at the pool (film time 118-135 s) were read at 118, 124 and 130 s in `film-vab1-on.mkv`,
+  `film-vab2-on.mkv`, `film-vab3-on.mkv`, with `film-vab3-off.mkv` as the witness: no stale or broken picture seen.
+
+The arms were measured with the switch on (then the default) against `=0`; the switch is now off by default (`=1`
+turns it on), and the flip changes only which env var selects the two code paths measured, so no run was redone.
+Not checked: the town, the release build, the whole workspace's tests (only victory-gpu's lib tests, filtered to
+`host::early::`, `queue::behind::`, `host::aside::`), more than one timeline an arm, the films frame by frame beyond
+the window read above, a run of the flipped default itself.
