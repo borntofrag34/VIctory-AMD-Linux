@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod made;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -392,6 +393,32 @@ unsafe impl Send for Staging {}
 unsafe impl Sync for Staging {}
 
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+/// Textures whose staging buffer is being made with [`STAGING`] let go
+/// ([`made`]). Locked after `STAGING`, never before it.
+static STAGING_MAKING: Mutex<made::Pending> = Mutex::new(made::Pending::new());
+
+/// Whether a staging buffer is made with the table let go ([`made`]): on
+/// unless `VICTORY_STAGING_MADE_FREE=0`.
+fn staging_made_free() -> bool {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let free = crate::toggled!("VICTORY_STAGING_MADE_FREE");
+    SAID.call_once(|| {
+        tracing::info!(
+            free,
+            "staging buffers of title textures: made with the table let go (VICTORY_STAGING_MADE_FREE; =0: under its lock, as before)"
+        );
+    });
+    free
+}
+
+/// [`STAGING`]'s entry for `resource` goes, and a make of it under way is
+/// not put back ([`made`]).
+fn staging_forget(map: &mut Option<HashMap<usize, Arc<Staging>>>, resource: usize) {
+    if let Some(map) = map.as_mut() {
+        map.remove(&resource);
+    }
+    STAGING_MAKING.lock().unwrap_or_else(|e| e.into_inner()).cancel(resource);
+}
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -924,9 +951,8 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&resource);
-    }
+    staging_forget(&mut map, resource);
+    drop(map);
     let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
@@ -2015,9 +2041,7 @@ impl Staging {
 /// anew.
 pub(crate) fn unstage(resource: This) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
-    }
+    staging_forget(&mut map, resource as usize);
 }
 
 /// Where a staged title texture's memory is: address and bytes.
@@ -2319,18 +2343,23 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
-    let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
-    if let Some(s) = map.get(&(resource as usize))
-        && s.first <= first.max(copy.base)
-        && s.serial == copy.serial
-    {
-        return Some(s.clone());
-    }
+    let fits = |s: &Arc<Staging>| s.first <= first.max(copy.base) && s.serial == copy.serial;
+    made::get_or_make(&STAGING, &STAGING_MAKING, staging_made_free(), resource as usize, fits, || {
+        make_staging(resource, copy, first, on_demand)
+    })
+}
+
+/// A title texture's staging state, made anew ([`staging`]).
+fn make_staging(
+    resource: This,
+    copy: &crate::resource::HostTexture,
+    first: u32,
+    on_demand: bool,
+) -> Option<Arc<Staging>> {
+    let texture = &copy.texture;
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
     else {
@@ -2427,7 +2456,6 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         present: std::sync::atomic::AtomicU32::new(NEVER_READ),
         filled_from: copy.filled_from.clone(),
     });
-    map.insert(resource as usize, s.clone());
     Some(s)
 }
 

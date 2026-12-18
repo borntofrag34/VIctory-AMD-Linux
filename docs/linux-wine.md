@@ -6697,3 +6697,43 @@ Not checked: the picture of the "on" films (`film-svt1-on.mkv` was not read fram
 textures around the pool are possible and nobody looked); more than one pair; the town; the release build; the whole
 workspace's tests; a timeline of the "on" arm with the patched RADV; preparing the first submission while its lists
 are still translated, the other form of the step, which was not written.
+
+#### Staging buffers made with the table let go (`VICTORY_STAGING_MADE_FREE`, on; issue #148, 2026-12-18)
+
+What the list threads waited for when the pass ran beside them (timeline `svf1-on.150`, read by the waits'
+call chains and by the thread whose wake ended each wait):
+
+- `texture.rs` `staging`'s lock, 28.5 ms a frame: **one** hold. All eight list threads waited 208-209 ms together
+  behind the textures' thread, inside one 226 ms pass that recorded no wait of its own. The textures' thread let
+  go and woke the first list thread, which woke the next, and so on. MEASURED, one timeline. READ IN CODE:
+  `staging()` kept the table of staging buffers locked from its look-up to its insert. That span covered
+  `GetCopyableFootprints` and the staging buffer's making: `pool::staging` (a new 64 MiB block of upload memory,
+  made resident and mapped, under the pool's own lock) or `Host::upload_buffer`.
+- `shadow::lookup_reaching` (`loose` -> `Making::claim`), 12.9 ms a frame: seven list threads waited about 110 ms
+  for a window list-4 was making. The textures' thread sat idle on its channel then. Not the pass.
+- A list's close waiting for the heap's buffer views, 6.1 ms a frame: woken by the aside thread at the end of its
+  views pass. No lock of the pass's is held there.
+
+Now a staging buffer is made with the table let go (crate `texture::made`). The texture is marked as being made,
+the table unlocked, the buffer made, and the table locked again. If the texture was released or its buffer let
+go in the meantime, the new buffer still serves the upload that asked for it but does not go back in the table.
+If another thread put a fitting one there meanwhile, that one is taken. `VICTORY_STAGING_MADE_FREE=0`: under the
+lock, as before (its line in the log says which). Tests in `texture::made` show another thread's look-up running
+during a slow make, a release during the make, a race won by another maker, and a make that fails. They fail with
+the make back under the lock, or with the release ignored.
+
+- One timeline with the pass beside the lists (`lkf1-on.150`, system RADV): the staging waits are gone (none
+  among the list threads' top waits). The card idle of a tail cycle does not fall (46.6 ms, 22 cycles; one run).
+  The aside thread's views pass is now the long one (16.6 ms a frame, landing jobs up to 214 ms), its workers
+  waiting on one another's window makes while the textures' thread is idle. The kernel's memory calls take 6-33 ms
+  each in that run (`VirtualQuery`, `VirtualAlloc`), against about 0.1 ms in the default arm. Not a lock of ours.
+  The cause (ASSUMED): the process's memory map is contended when several of our threads make memory at once.
+- By turns, filmed, patched RADV, 3 pairs in balanced order, `VICTORY_TEXTURE_PASS_BESIDE=1` against `=0`, both
+  with this on (`lkt1`-`lkt3`): pool 38.2 -> 41.6 fps (+6.4, +1.6, +2.3 in the pairs), p90 low 29.2 -> 31.9;
+  slowest 8 s 28.3 -> 35.1 fps (p90 low 21.6 -> 27.9); frames over 33 ms after the cuts' spikes 51 -> 32; café
+  64.1 -> 64.2, interview 88.7 -> 88.7. MEASURED, 3 pairs. In this series the "off" arm reads lower than sv's
+  single pair did (36.5-41.0 against 43.2).
+
+Not checked: this change alone, with the pass in the frame's first list (the default); a timeline of the series'
+arms; the films frame by frame beyond the pool's first second; the town; the release build; the whole
+workspace's tests.
