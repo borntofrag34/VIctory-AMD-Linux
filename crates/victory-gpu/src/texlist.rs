@@ -1,9 +1,10 @@
 //! The pass that uploads textures picked by index, beside the lists
-//! (`VICTORY_TEXTURE_PASS_BESIDE=1`; off: in the frame's first list that
-//! needs it, as before). Off because it loses at the boat save's pool
-//! (one pair, 43.2 -> 38.1 fps: `docs/linux-wine.md`): the pass no longer
-//! holds a list, but the threads that translate the lists then wait on what
-//! it holds.
+//! (`VICTORY_TEXTURE_PASS_BESIDE`, on; `=0`: in the frame's first list that
+//! needs it, as before). Alone it lost at the boat save's pool (one pair,
+//! 43.2 -> 38.1 fps): the threads that translate the lists then waited on the
+//! staging table the pass held. With that table let go during a make
+//! (`VICTORY_STAGING_MADE_FREE`), it beats the pass in the first list: pool
+//! 43.9 -> 45.7 fps over 3 pairs (`docs/linux-wine.md`).
 //!
 //! The pass (`crate::draw`'s `heap_textures`) ran once a frame on the thread
 //! that translates one list of the frame's first submission. Our submit path
@@ -145,20 +146,20 @@ mod beside {
     /// Whether the pass runs beside the lists.
     fn on() -> bool {
         static SAID: std::sync::Once = std::sync::Once::new();
-        let asked = crate::titlewrite::asked_for!("VICTORY_TEXTURE_PASS_BESIDE");
+        let asked = crate::toggled!("VICTORY_TEXTURE_PASS_BESIDE");
         // (Flights sent ahead: the carriers go with them. And see the
         // module's text for the slots.)
         let can = crate::host::late() && crate::descriptor::host::show_after();
         SAID.call_once(|| {
             if asked && can {
                 tracing::info!(
-                    "textures picked by index: the pass runs beside the lists, on a thread of ours, into a list sent in front of the next submission (VICTORY_TEXTURE_PASS_BESIDE=1; unset or 0: in the frame's first list that needs it)"
+                    "textures picked by index: the pass runs beside the lists, on a thread of ours, into a list sent in front of the next submission (VICTORY_TEXTURE_PASS_BESIDE, on; =0: in the frame's first list that needs it)"
                 );
             } else {
                 tracing::info!(
                     switch = asked,
                     flights_and_slots_shown_after_their_upload = can,
-                    "textures picked by index: the pass runs in the frame's first list that needs it (VICTORY_TEXTURE_PASS_BESIDE unset or 0, or =1 without what it needs)"
+                    "textures picked by index: the pass runs in the frame's first list that needs it (VICTORY_TEXTURE_PASS_BESIDE=0, or on without what it needs)"
                 );
             }
         });

@@ -6626,7 +6626,7 @@ scene; the patched RADV; the whole workspace's tests (`draw::`, `list::thin::`, 
 `descriptor::` and `timeline::` were run, with the two failures the base has); the release build; another title
 build whose culling list could reach sixteen views early.
 
-### The card starved behind our submit path at the pool's cuts, and the textures' pass beside the lists (`VICTORY_TEXTURE_PASS_BESIDE`, off: tried and measured, no gain; issue #148, 2026-12-18)
+### The card starved behind our submit path at the pool's cuts, and the textures' pass beside the lists (`VICTORY_TEXTURE_PASS_BESIDE`, on since the stack below; issue #148, 2026-12-18)
 
 **What was found (agent hd, six timelines hk4/hk5/dq1, windows at 150.0 and 152.9 s of the boat save).** In a frame
 of the tail after a shot cut, the title's lead thread spins on our fence's value while the card sits idle: by fence
@@ -6688,7 +6688,7 @@ clippy commands pass. The thread, the list of ours and `in_front` have no test w
   interview 88.1 -> 88.7; frames over 33 ms after the cuts' spikes 5 -> 7, the spikes themselves longer (frames of
   266 and 352 ms). MEASURED, one pair: enough to refuse it as a default, not to state its cost.
 
-Off unless `VICTORY_TEXTURE_PASS_BESIDE=1`. The lever stands (the check), this form of it does not: the pass leaves
+Then off unless `VICTORY_TEXTURE_PASS_BESIDE=1` (on since the stack below). The lever stands (the check), this form of it does not: the pass leaves
 the list, and the lists then wait on what the pass and the buffer views' pass hold. Next lead: what the list threads
 wait for in `shadow::lookup_reaching` while the pass runs, and the submit thread's 11.8 ms of preparation with the
 card idle, which the check left standing.
@@ -6737,3 +6737,24 @@ the make back under the lock, or with the release ignored.
 Not checked: this change alone, with the pass in the frame's first list (the default); a timeline of the series'
 arms; the films frame by frame beyond the pool's first second; the town; the release build; the whole
 workspace's tests.
+
+#### The stack against plain linux-wine, and on by default (2026-12-18)
+
+Plain `linux-wine` at `57135cd447` against this branch with `VICTORY_TEXTURE_PASS_BESIDE=1` and
+`VICTORY_STAGING_MADE_FREE` on: boat save, ray tracing on, filmed, the patched RADV, a warm-up run of each exe (the
+machine had just restarted), then 3 pairs by turns in balanced order (`stk1`-`stk3`). Each arm read in its log: the
+stack's runs say the pass runs beside the lists and `free=true`, with 5,922-5,966 passes, 4,096 lists sent and no
+wait given up; the base's runs have neither line. MEASURED, 3 pairs, the stack ahead in each:
+
+| | `linux-wine` | the stack |
+|---|---|---|
+| pool fps (p90 low) | 43.9 (33.1) | 45.7 (36.0) |
+| slowest 8 s | 42.0 | 44.7 |
+| café / interview | 64.3 / 88.5 | 65.4 / 89.7 |
+| the cuts' spikes, excess over 16.7 ms | 252 / 282 / 200 ms | 147 / 205 / 131 ms |
+| frames over 33 ms after the spikes | 8 / 6 / 14 | 8 / 6 / 7 |
+
+The maintainer looked at the films and said go: `VICTORY_TEXTURE_PASS_BESIDE` is on by default (`=0`: the pass in
+the frame's first list that needs it, as before). The tail is shorter, not gone: the submit thread's preparation
+with the card idle is still there. Not checked: the town, the release build, `VICTORY_STAGING_MADE_FREE` alone with
+the pass in the first list.
