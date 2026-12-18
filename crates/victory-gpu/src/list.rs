@@ -255,6 +255,20 @@ impl Detached {
     }
 }
 
+/// A host list of ours, open, for a pass recorded beside the title's lists
+/// ([`crate::texlist`]).
+#[cfg(windows)]
+pub(crate) fn carrier() -> Option<crate::host::HostList> {
+    fresh_list()
+}
+
+/// [`carrier`]'s list, closed, as one of a submission's: it comes back as a
+/// title's does when it has run ([`recycle`]).
+#[cfg(windows)]
+pub(crate) fn carrier_closed(host: crate::host::HostList) -> Detached {
+    Detached { host, _uploads: Vec::new(), _state: Default::default() }
+}
+
 /// A host list that has run and waits to be used again, and the bytes of
 /// upload memory it keeps.
 #[cfg(windows)]

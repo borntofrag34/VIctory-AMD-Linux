@@ -864,6 +864,38 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
+/// A reference of ours to one of the title's shader-visible heaps
+/// ([`hold_heap`]), given back when this goes.
+#[cfg(windows)]
+pub(crate) struct HeldHeap(usize);
+
+#[cfg(windows)]
+impl HeldHeap {
+    pub(crate) fn heap(&self) -> &Heap {
+        // SAFETY: our reference keeps the heap alive.
+        unsafe { &*(self.0 as *const Heap) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HeldHeap {
+    fn drop(&mut self) {
+        release(self.0 as This);
+    }
+}
+
+/// The heap at `heap`, if it is still one of the title's shader-visible
+/// heaps, kept alive for work that lasts: [`with_heap`] holds the heaps'
+/// lock shared for as long, and a heap made or dropped meanwhile would make
+/// every thread that writes descriptors wait behind it.
+#[cfg(windows)]
+pub(crate) fn hold_heap(heap: usize) -> Option<HeldHeap> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    // (Registered: not freed yet, its drop takes the lock alone first. It
+    // may be at its last release, which the count says.)
+    (heaps.iter().any(|&(_, _, h)| h == heap) && object::add_ref_alive(heap as This)).then_some(HeldHeap(heap))
+}
+
 /// Gives back a list's `(title heap, first, count)` runs, one hold of each
 /// heap's dynamic lock per contiguous run of the same heap instead of one
 /// per slot group: a list's tables are cut from one heap, and a frame of the
