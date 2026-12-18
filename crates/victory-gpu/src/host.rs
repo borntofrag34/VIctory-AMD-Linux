@@ -5435,6 +5435,8 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod cardwait;
+mod early;
+pub(crate) use early::meanwhile as early_refresh;
 pub(crate) mod awake;
 mod card_steps;
 mod inflight;
